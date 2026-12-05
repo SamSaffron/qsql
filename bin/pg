@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# A throwaway PostgreSQL for tests and benchmarks, on a private socket under tmp/.
+#   eval "$(bin/pg start)"   start it and export PGHOST, PGPORT, PGDATABASE
+#   bin/pg stop
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD/tmp/pg"; data="$root/data"; port="${QSQL_PG_PORT:-55440}"
+case "${1:-}" in
+  start)
+    mkdir -p "$root"; chmod 700 "$root"
+    [ -f "$data/PG_VERSION" ] || initdb -D "$data" -A trust -U "$(id -un)" --no-instructions >/dev/null
+    pg_ctl -D "$data" status >/dev/null 2>&1 || pg_ctl -D "$data" -w -o "-k $root -h '' -p $port" -l "$root/postgres.log" start >/dev/null 2>&1
+    PGHOST="$root" PGPORT="$port" createdb qsql 2>/dev/null || true
+    echo "export PGHOST=$root PGPORT=$port PGDATABASE=qsql PGUSER=$(id -un)"
+    ;;
+  stop) [ ! -f "$data/postmaster.pid" ] || pg_ctl -D "$data" -m fast stop >/dev/null ;;
+  *) echo "usage: bin/pg start|stop" >&2; exit 2 ;;
+esac

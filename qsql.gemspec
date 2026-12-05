@@ -1,0 +1,19 @@
+# frozen_string_literal: true
+
+require_relative "lib/qsql/version"
+
+Gem::Specification.new do |spec|
+  spec.name = "qsql"
+  spec.version = Q::VERSION
+  spec.authors = ["Sam Saffron"]
+  spec.summary = "Q: a fast, agent-first data access layer for PostgreSQL"
+  spec.description = "Named SQL statements, checked against the schema and compiled once into prepared statements and generated row classes."
+  spec.homepage = "https://github.com/sam-saffron-jarvis/qsql"
+  spec.license = "MIT"
+  spec.required_ruby_version = ">= 3.3"
+  spec.metadata["source_code_uri"] = spec.homepage
+  spec.files = Dir["lib/**/*.rb", "exe/*", "README.md", "LICENSE"]
+  spec.bindir = "exe"
+  spec.executables = ["qsql"]
+  spec.add_dependency "pg", ">= 1.5"
+end
