@@ -55,33 +55,41 @@ module Qsql
 
     def compile!(db)
       return self if compiled?
+      sql, names, write_reason, pg_name = LOCK.synchronize do
+        return self if compiled?
+        @query.seal!
+        @compile_input ||= begin
+          body, binds = SQL.number_binds(@query.sql_for(@parts))
+          # The name leads the text, so it shows up in pg_stat_statements and the slow query log.
+          @sql = "/* #{label} */ #{body}"
+          [@sql, binds, SQL.write_reason(body), "q_#{Digest::SHA1.hexdigest(@sql)[0, 16]}"]
+        end
+      end
+
+      # A frontend waiting for a backend must not block compilation on a frontend that
+      # already holds one. Cold callers may race on I/O; only one installs the compiled code.
+      described = db.describe(sql)
+      signature = described.nfields.times.map { |i| [described.fname(i), described.ftype(i)] }
+      param_map = PG::TypeMapByColumn.new(names.each_index.map { |i| db.types.encoder(described.paramtype(i)) })
+      format, result_map = db.types.decoders(described)
+      columns = Schema.columns(db, self, described, sql)
+      params = names.each_index.map { |i| Param.new(names[i], db.types.name(described.paramtype(i))) }
       LOCK.synchronize do
         next if compiled?
-        @query.seal!
-        body, names = SQL.number_binds(@query.sql_for(@parts))
-        # The name leads the text, so it shows up in pg_stat_statements and the slow query log.
-        @sql = "/* #{label} */ #{body}"
-        @write_reason = SQL.write_reason(body)
-        @pg_name = "q_#{Digest::SHA1.hexdigest(@sql)[0, 16]}"
-        @key = @pg_name.to_sym
-
-        described = db.describe(@sql)
-        @signature = described.nfields.times.map { |i| [described.fname(i), described.ftype(i)] }
-        @param_map = PG::TypeMapByColumn.new(names.each_index.map { |i| db.types.encoder(described.paramtype(i)) })
-        @format, @result_map = db.types.decoders(described)
-        @columns = Schema.columns(db, self, described)
+        @write_reason, @pg_name, @key = write_reason, pg_name, pg_name.to_sym
+        @signature, @param_map, @format, @result_map, @columns = signature, param_map, format, result_map, columns
         check_arity
         @row_class = @query.row_class_for(self)
-        params = names.each_index.map { |i| Param.new(names[i], db.types.name(described.paramtype(i))) }
         define_call(params)
+        @compile_input = nil
         @params = params
-      ensure
-        described&.clear
       end
       self
     rescue DefinitionError => e
       raise if e.message.start_with?(label)
       raise DefinitionError, "#{label} (#{@query.location}): #{e.message}"
+    ensure
+      described&.clear
     end
 
     def fail!(message)
@@ -313,14 +321,16 @@ module Qsql
     end
 
     def compile!(db)
+      return self if @compiled
+      @statement.compile!(db)
+      %i[many one].include?(@statement.query.arity) or @statement.fail!("associations need a many or one query")
+      @statement.fail!("association load plans need an unkeyed query; remove index_by or group_by") if @statement.query.keyed
+      @associations.each { |association| association.compile_child!(db) }
       LOCK.synchronize do
         next if @compiled
-        @statement.compile!(db)
-        %i[many one].include?(@statement.query.arity) or @statement.fail!("associations need a many or one query")
-        @statement.fail!("association load plans need an unkeyed query; remove index_by or group_by") if @statement.query.keyed
         names = @statement.params.map(&:name)
         loads = @associations.each_with_index.map do |association, i|
-          association.compile!(db, @statement)
+          association.compile!(@statement)
           "@associations[#{i}].load(db, rows#{association.forwarded.map { |name| ", #{name}" }.join})"
         end
         many = @statement.query.arity == :many
@@ -346,7 +356,7 @@ module Qsql
     # Result columns with types from Describe and nullability from the catalog.
     # A column is only called not null when it can be shown: a NOT NULL table column that no outer
     # join or grouping set can null. Force it either way with an alias: AS "name?" or AS "name!".
-    def self.columns(db, statement, described)
+    def self.columns(db, statement, described, sql)
       nulled = nil
       seen = {}
       (0...described.nfields).map do |i|
@@ -361,9 +371,9 @@ module Qsql
           if raw.end_with?("?") then true
           elsif raw.end_with?("!") then false
           elsif !db.types.not_null?(db, table, described.ftablecol(i)) then true
-          elsif statement.sql.match?(GROUPING_SETS) then true
-          elsif !statement.sql.match?(OUTER_JOIN) then false
-          else (nulled ||= outer_joined_tables(db, statement.sql)).include?(table)
+          elsif sql.match?(GROUPING_SETS) then true
+          elsif !sql.match?(OUTER_JOIN) then false
+          else (nulled ||= outer_joined_tables(db, sql)).include?(table)
           end
         Column.new(name, db.types.name(described.ftype(i)), nullable)
       end

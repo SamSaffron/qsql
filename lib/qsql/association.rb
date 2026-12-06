@@ -10,10 +10,11 @@ module Qsql
       @parent, @name, @child, @key, @foreign_key, @bind, @pluck = parent, name, child, key, foreign_key, bind, pluck
     end
 
+    def compile_child!(db) = @child.compile!(db)
+
     # parent is the statement being loaded: the query itself or one of its variants.
-    def compile!(db, parent)
+    def compile!(parent)
       return self if @forwarded
-      @child.compile!(db)
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
       parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
       arrays = @child.params.select { |param| param.type.end_with?("[]") }.map(&:name)

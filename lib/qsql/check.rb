@@ -34,7 +34,12 @@ module Qsql
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
       result.writes = statement.write_reason
       # Associations and load plans are checked with the statement they hang off.
-      query.associations.each_value { |association| association.compile!(db, statement) } if query.row_class
+      if query.row_class
+        query.associations.each_value do |association|
+          association.compile_child!(db)
+          LOCK.synchronize { association.compile!(statement) }
+        end
+      end
       statement.plans.each { |plan| plan.compile!(db) }
       plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{statement.sql}")[0][0])[0]["Plan"]
       result.cost = plan["Total Cost"]

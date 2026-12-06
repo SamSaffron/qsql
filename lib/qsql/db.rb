@@ -252,7 +252,11 @@ module Qsql
     @cache = {}
 
     def self.for(pg)
-      LOCK.synchronize { @cache[[pg.host, pg.port, pg.db]] ||= new(pg) }
+      key = [pg.host, pg.port, pg.db]
+      @cache[key] || begin
+        candidate = new(pg)
+        LOCK.synchronize { @cache[key] ||= candidate }
+      end
     end
 
     # Types whose binary decoder gives exactly the value the text decoder gives, only faster.
@@ -297,10 +301,11 @@ module Qsql
     # Is this table column declared NOT NULL? False for expressions (table 0).
     def not_null?(db, table, column)
       return false if table.zero?
-      columns = LOCK.synchronize do
-        @not_null[table] ||= db.catalog(
+      columns = @not_null[table] || begin
+        candidate = db.catalog(
           "SELECT attnum::text, attnotnull::text FROM pg_attribute WHERE attrelid = $1 AND attnum > 0", [table]
         ).to_h { |attnum, not_null| [attnum.to_i, not_null == "true"] }
+        LOCK.synchronize { @not_null[table] ||= candidate }
       end
       columns.fetch(column, false)
     end
