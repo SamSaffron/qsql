@@ -30,9 +30,10 @@ module Qsql
     def register(query) = LOCK.synchronize { @queries << query }
 
     # Wrap a PG::Connection. Returns the same Qsql::DB for the same connection.
-    def connect(pg, prepare: true)
-      db = pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare: prepare))
-      db.prepare? == prepare or raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}"
+    def connect(pg, prepare: true, max_prepared: DB::MAX_PREPARED)
+      db = pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare:, max_prepared:))
+      [db.prepare?, db.max_prepared] == [prepare, max_prepared] or
+        raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}, max_prepared: #{db.max_prepared}"
       db
     end
 
@@ -50,7 +51,8 @@ module Qsql
       values.all?(Integer) ? values : values.map { |value| int(name, value) }
     end
 
-    # Compile every statement. Call once at boot so no request pays for it.
+    # Compile every query and every variant named so far. Call once at boot. Other variants compile
+    # on their first call, once per process; nothing is prepared on the server until it is used.
     def boot!(db)
       queries.each do |query|
         query.known_statements.each do |statement|

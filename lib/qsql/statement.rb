@@ -130,6 +130,7 @@ module Qsql
       @optionals = {}
       @associations = {}
       @variants = { [] => self }
+      @lookup = { [] => self } # variant(*names) as called, in any order, to its statement
       @row_blocks = []
     end
 
@@ -154,14 +155,27 @@ module Qsql
       self
     end
 
-    # The statement with these optional parts switched on. Each variant is prepared separately.
+    # The statement with these optional parts switched on. Pick parts per request; the statement
+    # compiles on its first call and is prepared per connection when used, so only the combinations
+    # a process actually runs cost anything. The lookup is one Hash read after the first call.
     def variant(*names)
-      names = names.uniq.sort
-      @variants[names] || LOCK.synchronize do
-        unknown = names - @optionals.keys
+      @lookup[names] || LOCK.synchronize do
+        parts = names.uniq.sort
+        unknown = parts - @optionals.keys
         unknown.empty? or raise DefinitionError, "#{name}: unknown optional part #{unknown.first.inspect}; declared: #{@optionals.keys.inspect}"
-        replacements_for(names) # reject competing parts before registering the statement
-        @variants[names] ||= Statement.new(self, names)
+        replacements_for(parts) # reject competing parts before registering the statement
+        @lookup[names.freeze] = @variants[parts] ||= Statement.new(self, parts)
+      end
+    end
+
+    # Every combination of optional parts that can be switched on together (parts that replace the
+    # same marker are alternatives), or nil when there are more than limit.
+    def combinations(limit)
+      markers = @optionals.transform_values(&:keys)
+      @optionals.each_key.reduce([[]]) do |combos, part|
+        more = combos.filter_map { |combo| combo + [part] if combo.none? { |other| markers[other].intersect?(markers[part]) } }
+        return nil if combos.size + more.size > limit
+        combos + more
       end
     end
 
@@ -199,8 +213,8 @@ module Qsql
       end
     end
 
-    # The statements boot! compiles and the checker verifies: the query, each optional part on its
-    # own, and every variant the code has named so far. Any other combination compiles on first use.
+    # The statements boot! compiles: the query, each optional part on its own, and every variant the
+    # code has named so far. Any other combination compiles on first use.
     def known_statements
       @optionals.each_key { |part| variant(part) }
       @variants.values

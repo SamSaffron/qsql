@@ -2,7 +2,7 @@
 
 A data access layer for PostgreSQL and Ruby, built on two rules:
 
-1. **Fastest.** A call encodes its binds, runs one statement and builds rows. Everything else happens once, at boot. The [benchmarks](#benchmarks) are part of the repo and decide arguments.
+1. **Fastest.** A call encodes its binds, runs one statement and builds rows. Everything else happens once: at boot, or on the first call of a statement. The [benchmarks](#benchmarks) are part of the repo and decide arguments.
 2. **Agent first.** You write SQL. Every query has a name and lives in one place. One command checks all of them against the schema without booting your app, and every error says what to change.
 
 Experimental and not on RubyGems yet. Use it from git:
@@ -154,7 +154,18 @@ Topics.optional :by_author,
 ByAuthor = Topics.variant(:by_author)
 ```
 
-Replacement SQL can use the module's `{fragments}`. Two parts can target the same marker as alternatives, but cannot be enabled together. Keep the variants used by the app in constants so `boot!` and `check` see them before the first call.
+Replacement SQL can use the module's `{fragments}`. Two parts can target the same marker as alternatives, but cannot be enabled together.
+
+Choose parts per request. A variant compiles on its first call, once per process, and is prepared on a connection only when that connection runs it, so ten optional parts cost nothing until a combination is used:
+
+```ruby
+parts = []
+parts << :in_category if category_id
+parts << :by_author if author_id
+Forum::Topics.variant(*parts).call(db, limit: 30, category_id:, author_id:)
+```
+
+`qsql check` checks every combination that can be switched on together (up to `--max-variants`, 4096 by default), so a broken one is found before a request reaches it.
 
 ## Check
 
@@ -217,6 +228,8 @@ TopicPosts.custom_plan
 ```
 
 `Qsql.connect(pg, prepare: false)` does that for every statement. Behind pgbouncer in transaction mode, use it unless pgbouncer is 1.21+ with `max_prepared_statements` set.
+
+A connection keeps at most 1000 statements prepared, like Rails. Past that, the least recently used one is closed before a new one is prepared. Change the limit with `Qsql.connect(pg, max_prepared: 200)`; `db.prepared` lists what is prepared now. Closing uses libpq 17's protocol-level Close, which pgbouncer understands; with an older libpq qsql sends `DEALLOCATE`, and only while no transaction is open.
 
 ## Benchmarks
 

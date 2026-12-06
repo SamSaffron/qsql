@@ -14,12 +14,13 @@ module Qsql
     TEXT
 
     def self.run(argv, out: $stdout)
-      options = { seq_scan_rows: 10_000 }
+      options = { seq_scan_rows: 10_000, max_variants: 4096 }
       parser = OptionParser.new do |o|
         o.banner = USAGE
         o.on("--database URL") { |url| options[:database] = url }
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--seq-scan-rows N", Integer, "warn on sequential scans of tables this big (default 10000)") { |n| options[:seq_scan_rows] = n }
+        o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
       name = paths.shift if command == "show"
@@ -43,7 +44,7 @@ module Qsql
     end
 
     def self.check(db, broken, options, out)
-      results = broken + Check.run(db, seq_scan_rows: options[:seq_scan_rows])
+      results = broken + Check.run(db, seq_scan_rows: options[:seq_scan_rows], max_variants: options[:max_variants])
       out.puts options[:json] ? Check.json(results) : Check.text(results)
       counts = results.group_by(&:status).transform_values(&:size)
       out.puts "#{results.size} statements: #{counts.map { |status, n| "#{n} #{status}" }.join(', ')}" unless options[:json]
@@ -52,7 +53,7 @@ module Qsql
 
     # NAME is a query (Forum::Topics) or one of its variants (Forum::Topics[in_category]).
     def self.show(db, name, out)
-      statements = Qsql.queries.flat_map(&:known_statements)
+      statements = Qsql.queries.flat_map { |q| q.combinations(4096)&.map { |parts| q.variant(*parts) } || q.known_statements }
       statement = statements.find { |s| s.label == name } or
         return out.puts("no query named #{name}; known: #{statements.map(&:label).join(', ')}") || 1
       result = Check.check(db, statement, Float::INFINITY)

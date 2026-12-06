@@ -230,6 +230,29 @@ class ShapeTest < QsqlTest
     assert_match(/has_many :stray: T\d+::Stray returned topic_id 9, which no parent row has as its id/, error.message)
   end
 
+  def test_variants_compile_on_first_call_in_any_part_order
+    q = queries do
+      const_set(:Topics, column("SELECT id FROM topics WHERE id < 10 /*odd*/ /*small*/ ORDER BY id"))
+      self::Topics.optional(:odd, "AND id % 2 = 1").optional(:small, "AND id < :max")
+    end
+    statement = q::Topics.variant(:small, :odd)
+    refute statement.compiled?
+    assert_equal [1, 3], statement.call(db, max: 5)
+    assert_same statement, q::Topics.variant(:odd, :small)
+    assert_same statement, q::Topics.variant(:small, :odd)
+  end
+
+  def test_combinations_respect_alternatives_and_the_limit
+    q = queries do
+      const_set(:Topics, column("SELECT id FROM topics WHERE true /*a*/ /*b*/ /*c*/"))
+      self::Topics.optional(:a1, a: "AND id > 1").optional(:a2, a: "AND id > 2").optional(:b, "AND id > 3")
+      self::Topics.optional(:ac, a: "AND id > 4", c: "AND id > 5")
+    end
+    combos = q::Topics.combinations(100)
+    assert_equal [[], [:a1], [:a2], [:b], [:a1, :b], [:a2, :b], [:ac], [:b, :ac]], combos
+    assert_nil q::Topics.combinations(7)
+  end
+
   def test_variants_must_be_declared
     error = assert_raises(Qsql::DefinitionError) { Forum::LatestTopics.variant(:nope) }
     assert_match(/unknown optional part :nope; declared: \[:in_category, :by_author\]/, error.message)
@@ -364,6 +387,57 @@ class ConnectionTest < QsqlTest
     assert_raises(ArgumentError) { Qsql.connect(db.pg, prepare: false) }
   end
 
+  def test_prepared_statements_are_capped_least_recently_used_first
+    small = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), max_prepared: 2)
+    names = ->(*queries) { queries.map { |q| q.compile!(db).pg_name } }
+    on_server = -> { small.pg.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0).sort }
+    Forum::UserById.call(small, id: 1)
+    Forum::TopicIdsByAuthor.call(small, user_id: 5)
+    Forum::UserById.call(small, id: 2)                       # now the most recently used
+    Forum::TagNames.call(small, topic_ids: [1])              # evicts TopicIdsByAuthor
+    assert_equal names.(Forum::UserById, Forum::TagNames), small.prepared
+    assert_equal small.prepared.sort, on_server.()
+    assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(small, user_id: 5) # prepared again
+    assert_equal names.(Forum::TagNames, Forum::TopicIdsByAuthor), small.prepared
+    assert_equal small.prepared.sort, on_server.()
+  ensure
+    small&.pg&.close
+  end
+
+  def test_eviction_inside_a_transaction_leaves_it_usable
+    small = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), max_prepared: 1)
+    Forum::UserById.call(small, id: 1)
+    small.pg.exec("DEALLOCATE ALL") # the server lost it; closing it anyway is not an error
+    small.transaction do
+      assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(small, user_id: 5)
+      assert_equal "user1", Forum::UserById.call(small, id: 1).username
+      assert_equal PG::PQTRANS_INTRANS, small.pg.transaction_status
+    end
+    assert_equal 1, small.prepared.size
+  ensure
+    small&.pg&.close
+  end
+
+  def test_without_protocol_close_eviction_waits_for_an_idle_connection
+    small = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), max_prepared: 1)
+    small.pg.define_singleton_method(:respond_to?) { |name, *rest| name != :close_prepared && super(name, *rest) }
+    on_server = -> { small.pg.exec("SELECT count(*) FROM pg_prepared_statements").getvalue(0, 0).to_i }
+    Forum::UserById.call(small, id: 1)
+    small.transaction do
+      Forum::TopicIdsByAuthor.call(small, user_id: 5)
+      assert_equal 2, on_server.() # over the limit rather than risk the transaction
+    end
+    Forum::TagNames.call(small, topic_ids: [1])
+    assert_equal [1, 1], [small.prepared.size, on_server.()]
+  ensure
+    small&.pg&.close
+  end
+
+  def test_max_prepared_must_be_positive
+    assert_raises(ArgumentError) { Qsql::DB.new(db.pg, max_prepared: 0) }
+    assert_raises(ArgumentError) { Qsql.connect(db.pg, max_prepared: 5) }
+  end
+
   def test_a_lost_statement_inside_a_transaction_is_not_retried
     Forum::UserById.call(db, id: 1)
     db.pg.exec("DEALLOCATE ALL; BEGIN")
@@ -447,6 +521,19 @@ class CheckTest < QsqlTest
     assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 5000).first.status
     q = queries { const_set(:Scan, many("SELECT id FROM posts WHERE raw = :raw").custom_plan) }
     assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 500).first.status
+  end
+
+  def test_every_combination_of_optional_parts_is_checked
+    q = queries do
+      const_set(:Topics, column("SELECT id FROM topics WHERE true /*a*/ /*b*/"))
+      self::Topics.optional(:a, "AND id > 1").optional(:b, "AND nope > 2")
+    end
+    results = Qsql::Check.run(db, [q::Topics])
+    assert_equal [:ok, :ok, :fail, :fail], results.map(&:status)
+    assert_match(/Topics\[a,b\]/, results.last.name)
+    capped = Qsql::Check.run(db, [q::Topics], max_variants: 3)
+    assert_equal :warn, capped.last.status
+    assert_match(/more than 3 combinations/, capped.last.message)
   end
 
   def test_json_describes_every_statement

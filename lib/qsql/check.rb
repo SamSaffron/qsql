@@ -10,9 +10,17 @@ module Qsql
     end
 
     # seq_scan_rows: warn when a statement scans a table at least this big (from table statistics).
-    def self.run(db, queries = Qsql.queries, seq_scan_rows: 10_000)
+    # max_variants: check every combination of a query's optional parts, up to this many. Variants
+    # compile on first use in the app, so this is where a broken combination is found before then.
+    def self.run(db, queries = Qsql.queries, seq_scan_rows: 10_000, max_variants: 4096)
       queries.flat_map do |query|
-        query.known_statements.map { |statement| check(db, statement, seq_scan_rows) }
+        combos = query.combinations(max_variants)
+        statements = combos ? combos.map { |parts| query.variant(*parts) } : query.known_statements
+        results = statements.map { |statement| check(db, statement, seq_scan_rows) }
+        next results if combos
+        results << Result.new(query.name, query.location, :warn,
+                              "more than #{max_variants} combinations of optional parts; checked the #{statements.size} named so far. " \
+                              "Raise --max-variants or name the variants the app uses")
       rescue DefinitionError => e
         [Result.new(query.location, query.location, :fail, e.message)]
       end

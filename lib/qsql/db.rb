@@ -5,29 +5,44 @@ module Qsql
   class DB
     STRINGS = PG::TypeMapAllStrings.new
 
-    attr_reader :pg, :types
+    # Like Rails' statement_limit.
+    MAX_PREPARED = 1000
+
+    attr_reader :pg, :types, :max_prepared
 
     # prepare: false never creates named prepared statements: every call is parsed and planned again.
-    def initialize(pg, prepare: true)
+    # max_prepared: at most this many named statements stay prepared on the connection. The least
+    # recently used one is closed to make room for a new one.
+    def initialize(pg, prepare: true, max_prepared: MAX_PREPARED)
+      Integer === max_prepared && max_prepared.positive? or raise ArgumentError, "max_prepared must be a positive Integer, got #{max_prepared.inspect}"
       @pg = pg
       @prepare = prepare
+      @max_prepared = max_prepared
       @types = Types.for(pg)
-      @ready = {}
+      @checked = {}  # unnamed statements whose result columns this connection has checked
+      @prepared = {} # named statements on the server, least recently used first
     end
 
     def prepare? = @prepare
 
+    # Names of the statements prepared on this connection, least recently used first.
+    def prepared = @prepared.keys.map(&:to_s)
+
     # Run a compiled statement. The caller owns the result and must clear it.
     def exec(statement, params)
-      return first_exec(statement, params) unless @ready[statement.key]
+      key = statement.key
       result =
         if @prepare && !statement.custom_plan?
+          # Delete and insert again: the Hash keeps insertion order, so the first key is the LRU.
+          return first_exec(statement, params) unless @prepared.delete(key)
+          @prepared[key] = true
           begin
             @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
           rescue PG::InvalidSqlStatementName
             exec_lost(statement, params)
           end
         else
+          return first_exec(statement, params) unless @checked[key]
           @pg.exec_params(statement.sql, params, statement.format, statement.param_map)
         end
       begin
@@ -92,10 +107,13 @@ module Qsql
     private
 
     # The first call on this connection prepares the statement and checks that this database returns
-    # the columns the statement was compiled for.
+    # the columns the statement was compiled for. So does the first call after it was evicted.
     def first_exec(statement, params)
       named = @prepare && !statement.custom_plan?
-      prepare(statement) if named
+      if named
+        make_room
+        prepare(statement)
+      end
       result =
         if named
           @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
@@ -109,8 +127,29 @@ module Qsql
                               "but was compiled for #{describe_columns(statement.signature)}. Every database must have the same schema."
       end
       result.type_map = statement.result_map
-      @ready[statement.key] = true
+      (named ? @prepared : @checked)[statement.key] = true
       result
+    end
+
+    # Close least recently used statements until a new one fits. libpq 17's protocol-level Close is
+    # not an error for a statement the server already lost, works inside a transaction, and is what
+    # pgbouncer 1.21+ tracks. SQL DEALLOCATE is none of those, so without Close a connection inside a
+    # transaction goes over the limit until it is idle again.
+    def make_room
+      while @prepared.size >= @max_prepared
+        if @pg.respond_to?(:close_prepared)
+          @pg.close_prepared(@prepared.shift[0].to_s).clear
+        elsif @pg.transaction_status == PG::PQTRANS_IDLE
+          name = @prepared.shift[0].to_s
+          begin
+            @pg.exec("DEALLOCATE #{@pg.quote_ident(name)}").clear
+          rescue PG::InvalidSqlStatementName
+            # Already gone (a reset or a pooler); nothing to free.
+          end
+        else
+          break
+        end
+      end
     end
 
     def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{@types.name(oid)}" }.join(', ')})"
