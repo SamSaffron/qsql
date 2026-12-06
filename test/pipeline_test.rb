@@ -22,7 +22,8 @@ class PipelineTest < QsqlTest
     @pg.define_singleton_method(:pipeline_sync) { syncs += 1; super() }
     first, second = @batch_db.pipeline do |p|
       first = p.call(query, id: "1")
-      assert_match(/after the block/, assert_raises(Qsql::Error) { first.value }.message)
+      assert_equal "Forum::UserById: pipeline result read inside the pipeline block; call .value after db.pipeline { ... } returns",
+                   assert_raises(Qsql::Error) { first.value }.message
       [first, p.call(query, id: 2)]
     end
     assert_equal 1, syncs

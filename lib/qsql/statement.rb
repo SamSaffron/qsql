@@ -97,6 +97,24 @@ module Qsql
       raise DefinitionError, "#{label} (#{@query.location}): #{message}"
     end
 
+    # Argument decoding happens before Ruby enters the generated method. The forwarding
+    # wrapper catches that error without collecting keywords on successful calls.
+    def raise_bind_error(error, implementation, expected, positional_count, *args, **binds)
+      frame = error.backtrace_locations&.first
+      raise error unless args.size == positional_count && frame &&
+        [frame.path, frame.lineno] == implementation.source_location
+
+      missing = expected - binds.keys
+      unknown = binds.keys - expected
+      problems = []
+      problems << "missing #{missing.size == 1 ? 'bind' : 'binds'} #{missing.map(&:inspect).join(', ')}" unless missing.empty?
+      problems << "unknown #{unknown.size == 1 ? 'bind' : 'binds'} #{unknown.map(&:inspect).join(', ')}" unless unknown.empty?
+      raise error if problems.empty?
+
+      query_label = @parts.empty? ? label : "#{@query.name}[#{@parts.join(', ')}]"
+      raise ArgumentError, "#{query_label} #{problems.join('; ')} (expects: #{expected.empty? ? 'none' : expected.join(', ')})", cause: error
+    end
+
     private
 
     def check_arity
@@ -108,7 +126,7 @@ module Qsql
       end
     end
 
-    # Explicit keywords: Ruby reports a missing or unknown bind by name, and no Hash is allocated.
+    # Keep explicit keywords on the generated implementations to avoid allocating a bind Hash.
     def define_call(params)
       names = params.map(&:name)
       binds = names.empty? ? 'NO_BINDS' : "[#{names.join(', ')}]"
@@ -126,8 +144,14 @@ module Qsql
         when :value  then "result.ntuples.zero? ? nil : result.getvalue(0, 0)"
         when :exec   then "result.cmd_tuples"
         end
-      instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-        def call(db#{names.map { |name| ", #{name}:" }.join})
+      singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+        def call(...)
+          execute_call(...)
+        rescue ArgumentError => error
+          raise_bind_error(error, method(:execute_call), #{names.inspect}, 1, ...)
+        end
+
+        private def execute_call(db#{names.map { |name| ", #{name}:" }.join})
           #{coercions}
           #{"return #{@query.keyed ? '{}' : '[]'} if Array === #{skip} && #{skip}.empty?" if skip}
           #{'db.check_write!(self)' if write?}
@@ -137,7 +161,13 @@ module Qsql
           result&.clear
         end
 
-        def pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
+        def pipeline_params(...)
+          encode_pipeline_params(...)
+        rescue ArgumentError => error
+          raise_bind_error(error, method(:encode_pipeline_params), #{names.inspect}, 0, ...)
+        end
+
+        private def encode_pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
           #{coercions}
           #{"return nil if Array === #{skip} && #{skip}.empty?" if skip}
           #{binds}
@@ -288,6 +318,10 @@ module Qsql
 
     def key_rows(mode, column)
       definable!
+      if @keyed
+        previous_mode, previous_column = @keyed
+        raise DefinitionError, "#{@location}: already keyed by #{previous_mode}_by(:#{previous_column}); declare only one of index_by and group_by"
+      end
       @arity == :many or fail!("index_by and group_by are for many queries")
       @keyed = [mode, column.to_s].freeze
       self
@@ -335,8 +369,14 @@ module Qsql
           "@associations[#{i}].load(db, rows#{association.forwarded.map { |name| ", #{name}" }.join})"
         end
         many = @statement.query.arity == :many
-        instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-          def call(db#{names.map { |n| ", #{n}:" }.join})
+        singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def call(...)
+            execute_call(...)
+          rescue ArgumentError => error
+            @statement.raise_bind_error(error, method(:execute_call), #{names.inspect}, 1, ...)
+          end
+
+          private def execute_call(db#{names.map { |n| ", #{n}:" }.join})
             found = @statement.call(db#{names.map { |n| ", #{n}: #{n}" }.join})
             #{many ? 'rows = found' : 'return unless found; rows = [found]'}
             #{loads.join("\n            ")}

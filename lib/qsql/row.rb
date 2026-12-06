@@ -4,7 +4,7 @@ module Qsql
   # Base of every generated row class. Rows are plain objects: one ivar and one reader per column.
   class Row
     # A column or association with one of these names would overwrite a method rows need.
-    def self.taken?(name) = method_defined?(name) || %w[initialize to_h deconstruct_keys].include?(name.to_s)
+    def self.taken?(name) = method_defined?(name) || %w[initialize to_h deconstruct_keys method_missing respond_to_missing?].include?(name.to_s)
 
     # The source of a row class. Generated once per query; `qsql show` prints it.
     # Column names only ever appear as symbols and ivars, never as local variables.
@@ -22,6 +22,9 @@ module Qsql
         # Generated from #{query.name} (#{query.location}).
         Class.new(Qsql::Row) do
         #{types.join("\n")}
+          def self.column_names = #{names.join(', ').inspect}
+          def self.query_location = #{query.location.inspect}
+
           attr_reader #{names.map { |n| ":#{n}" }.join(', ')}
 
           def initialize(#{locals.join(', ')})
@@ -55,6 +58,11 @@ module Qsql
       mode, column = query.keyed
       key = "row.#{column}"
       put = mode == :index ? "rows[#{key}] = row" : "(rows[#{key}] ||= []) << row"
+      check = if mode == :index
+        prefix = "#{query.name}.index_by(:#{column}): "
+        hint = "distinct keys; use group_by(:#{column}) to keep every row"
+        "raise Qsql::Error, #{prefix.inspect} + \"\#{count} rows but \#{rows.size} #{hint}\" if rows.size != count"
+      end
       <<~RUBY.lines.map { |line| "  #{line}" }.join
         def self.load_keyed(result)
           rows = {}
@@ -65,6 +73,7 @@ module Qsql
             #{put}
             i += 1
           end
+          #{check}
           rows
         end
       RUBY
@@ -76,5 +85,22 @@ module Qsql
       blocks.each { |block| row_class.class_eval(&block) }
       row_class
     end
+
+    private
+
+    def method_missing(name, *args, &block)
+      type = self.class
+      return super unless type.respond_to?(:column_names) &&
+        !type.private_method_defined?(name) && !type.protected_method_defined?(name)
+
+      message = if name == :[]
+        "#{type} is one row, not a keyed hash. Read columns with methods; index_by/group_by return hashes of rows."
+      else
+        "#{type} has no column '#{name}'. Columns: #{type.column_names}. Add it to the SELECT at #{type.query_location}"
+      end
+      raise NoMethodError.new(message, name, args, receiver: self)
+    end
+
+    def respond_to_missing?(name, include_private = false) = super
   end
 end

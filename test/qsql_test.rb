@@ -44,9 +44,40 @@ class ReadingTest < QsqlTest
     assert_includes [true, false], topics.first.unread?
   end
 
+  def test_missing_columns_explain_the_row_shape_and_query_location
+    row = Forum::UserById.call(db, id: 1)
+    assert row.respond_to?(:username)
+    refute row.respond_to?(:excerpt)
+    error = assert_raises(NoMethodError) { row.excerpt }
+    assert_equal :excerpt, error.name
+    assert_same row, error.receiver
+    assert_equal "row(Forum::UserById) has no column 'excerpt'. Columns: id, username, name, trust_level, created_at. Add it to the SELECT at #{Forum::UserById.location}", error.message
+    refute row.respond_to?(:[])
+    assert_match(/one row, not a keyed hash.*index_by\/group_by/, assert_raises(NoMethodError) { row[1] }.message)
+  end
+
   def test_binds_are_checked_by_name
-    assert_match(/missing keyword: :id/, assert_raises(ArgumentError) { Forum::UserById.call(db) }.message)
-    assert_match(/unknown keyword: :uid/, assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1, uid: 2) }.message)
+    missing = assert_raises(ArgumentError) { Forum::UserById.call(db) }
+    assert_equal "Forum::UserById missing bind :id (expects: id)", missing.message
+    assert_equal "missing keyword: :id", missing.cause.message
+    unknown = assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1, uid: 2) }
+    assert_equal "Forum::UserById unknown bind :uid (expects: id)", unknown.message
+    assert_equal "unknown keyword: :uid", unknown.cause.message
+  end
+
+  def test_bind_errors_name_the_selected_variant_and_its_binds
+    q = queries do
+      const_set(:Topics, many("SELECT id FROM topics WHERE user_id = :viewer /*older*/ /*small*/"))
+      self::Topics.optional(:older, "AND id < :before").optional(:small, "LIMIT :per_page")
+    end
+    statement = q::Topics.variant(:small, :older)
+    message = "#{q}::Topics[older, small] missing bind :before; unknown bind :offset (expects: viewer, before, per_page)"
+    [-> { statement.call(db, viewer: 1, per_page: 5, offset: 0) },
+     -> { db.pipeline { |p| p.call(statement, viewer: 1, per_page: 5, offset: 0) } }].each do |call|
+      error = assert_raises(ArgumentError, &call)
+      assert_equal message, error.message
+      assert_instance_of ArgumentError, error.cause
+    end
   end
 
   def test_binds_are_never_interpolated

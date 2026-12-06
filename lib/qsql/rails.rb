@@ -101,16 +101,26 @@ module Qsql
       ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) { Qsql.boot! }
     end
 
+    # Attribute auxiliary reads to a separate channel without changing other requests.
+    def self.with_notification_name(name)
+      previous = Thread.current[:qsql_notification_name]
+      Thread.current[:qsql_notification_name] = name
+      yield
+    ensure
+      Thread.current[:qsql_notification_name] = previous
+    end
+
     def self.install_notifications
       notifications = ActiveSupport::Notifications
       Qsql.subscribe do |event|
-        next unless notifications.notifier.listening?("sql.qsql")
+        name = Thread.current[:qsql_notification_name] || "sql.qsql"
+        next unless notifications.notifier.listening?(name)
 
         payload = { label: event.label, name: event.label, sql: event.sql, prepared: event.prepared,
                     rows: event.rows, duration: event.duration, connection: event.connection }
         payload[:error] = event.error if event.error
         finish = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        notification = notifications::Event.new("sql.qsql", finish - event.duration, finish,
+        notification = notifications::Event.new(name, finish - event.duration, finish,
                                                 notifications.instrumenter.id, payload)
         notifications.publish_event(notification)
       end

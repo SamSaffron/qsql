@@ -3,14 +3,34 @@
 require_relative "test_helper"
 
 class ShapingTest < QsqlTest
-  def test_indexes_by_a_selected_column_with_last_row_winning
+  def test_indexes_by_a_unique_selected_column
     q = queries do
-      const_set(:Posts, many("SELECT topic_id, post_number FROM posts WHERE topic_id < 3 AND post_number <= 5 ORDER BY id").index_by(:topic_id))
+      const_set(:Posts, many("SELECT topic_id, post_number FROM posts WHERE topic_id < 3 AND post_number = 5 ORDER BY id").index_by(:topic_id))
     end
     rows = q::Posts.call(db)
     assert_equal({ 1 => 5, 2 => 5 }, rows.transform_values(&:post_number))
     assert_equal [1, 2], rows.values.map(&:topic_id)
     assert_match(/topic_id int4 => \{topic_id int4, post_number int4\} \(Hash\)/, Qsql::Check.text(Qsql::Check.run(db, [q::Posts])))
+  end
+
+  def test_rejects_duplicate_index_keys_directly_and_in_pipelines
+    q = queries do
+      const_set(:Posts, many("SELECT topic_id, post_number FROM posts WHERE topic_id < 3 AND post_number <= 5 ORDER BY id").index_by(:topic_id))
+    end
+    message = "#{q}::Posts.index_by(:topic_id): 10 rows but 2 distinct keys; use group_by(:topic_id) to keep every row"
+    assert_equal message, assert_raises(Qsql::Error) { q::Posts.call(db) }.message
+    error = assert_raises(Qsql::PipelineError) { db.pipeline { |p| p.call(q::Posts) } }
+    assert_equal message, error.message
+    assert_instance_of Qsql::Error, error.cause
+  end
+
+  def test_rejects_rekeying_a_query
+    q = queries do
+      const_set(:Indexed, many("SELECT id FROM users").index_by(:id))
+      const_set(:Grouped, many("SELECT id FROM users").group_by(:id))
+    end
+    assert_match(/already keyed by index_by\(:id\)/, assert_raises(Qsql::DefinitionError) { q::Indexed.index_by(:id) }.message)
+    assert_match(/already keyed by group_by\(:id\)/, assert_raises(Qsql::DefinitionError) { q::Grouped.index_by(:id) }.message)
   end
 
   def test_grouping_handles_null_and_variants_in_pipelines

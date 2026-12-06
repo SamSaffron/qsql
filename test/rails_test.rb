@@ -256,6 +256,19 @@ class QsqlRailsTest < Minitest::Test
     end
   end
 
+  def test_auxiliary_reads_can_publish_on_a_separate_notification_channel
+    boot <<~RUBY
+      events = []
+      ActiveSupport::Notifications.subscribed(->(event) { events << event.name }, /sql.qsql/) do
+        Qsql.with do |db|
+          Qsql::Rails.with_notification_name("sql.qsql.shadow") { ItemQueries::First.call(db) }
+          ItemQueries::First.call(db)
+        end
+      end
+      assert_equal ["sql.qsql.shadow", "sql.qsql"], events
+    RUBY
+  end
+
   def test_notification_bridge_preserves_payload_and_elapsed_time
     boot <<~RUBY
       notifications = ActiveSupport::Notifications

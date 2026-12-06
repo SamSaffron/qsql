@@ -48,7 +48,7 @@ end
 | `tuples` | Array of Arrays, no row objects |
 | `exec` | number of rows affected |
 
-A `many` query can build a Hash directly. `index_by` keeps the last row for each key; `group_by` keeps all rows in result order.
+A `many` query can build a Hash directly. `index_by` requires unique keys and raises on duplicates; use `group_by` to keep all rows in result order. Declare at most one of the two. Read columns on each row with methods, not `[]`.
 
 ```ruby
 PostsByTopic = many("SELECT topic_id, id FROM posts WHERE topic_id = ANY(:ids) ORDER BY id")
@@ -74,7 +74,7 @@ Forum::RenameUser.call(db, id: 7, name: "Sam")   # => 1
 Binds are keyword arguments, so mistakes are named:
 
 ```
-Forum::UserById.call(db)             # ArgumentError: missing keyword: :id
+Forum::UserById.call(db)             # ArgumentError: Forum::UserById missing bind :id (expects: id)
 Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an integer, got "x"
 ```
 
@@ -123,7 +123,7 @@ The tasks use the selected environment's primary Rails database configuration, i
 
 ### SQL logging and profiling
 
-The Railtie publishes `sql.qsql` notifications. Subscribe in an initializer to log qsql statements or show them in rack-mini-profiler. The payload has `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On failure, `error` is the error raised to the caller; a translated PostgreSQL error is available as `error.cause`. The payload does not include bind values.
+The Railtie publishes `sql.qsql` notifications. Subscribe in an initializer to log qsql statements or show them in rack-mini-profiler. The payload has `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On failure, `error` is the error raised to the caller; a translated PostgreSQL error is available as `error.cause`. The payload does not include bind values. Use `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` to distinguish auxiliary reads from request SQL.
 
 ```ruby
 ActiveSupport::Notifications.subscribe("sql.qsql") do |event|
@@ -240,6 +240,8 @@ parts, binds = [], { limit: 30 }
 (parts << :by_author; binds[:author_id] = author_id) if author_id
 Forum::Topics.variant(*parts).call(db, **binds)   # a variant takes only the binds its SQL uses
 ```
+
+Missing or unknown binds name the statement, selected parts, and expected binds. Missing row readers list the selected columns and point back to the SQL definition.
 
 `qsql check` checks every combination that can be switched on together (up to `--max-variants`, 4096 by default), so a broken one is found before a request reaches it.
 

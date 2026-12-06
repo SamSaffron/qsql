@@ -11,8 +11,14 @@ module Qsql
     class Result
       attr_reader :error
 
+      def initialize(statement)
+        @statement = statement
+      end
+
       def value
-        raise Error, "pipeline results are available after the block" unless @settled
+        unless @settled
+          raise Error, "#{@statement.label}: pipeline result read inside the pipeline block; call .value after db.pipeline { ... } returns"
+        end
         raise @error, cause: @cause if @error
         @value
       end
@@ -46,7 +52,7 @@ module Qsql
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
       @db.check_write!(statement) if statement.write?
-      future = Result.new
+      future = Result.new(statement)
       params = statement.pipeline_params(**binds)
       if params
         @entries << Entry.new(statement, params, future, @db.prepare? && !statement.custom_plan?)
@@ -237,7 +243,9 @@ module Qsql
       translated = @db.translate_error(error)
       # A source can substitute a public error class (Rails uses ActiveRecord::ReadOnlyError).
       type = translated.equal?(error) ? PipelineError : translated.class
-      failure = type.new("#{entry.statement.label}: #{translated.message.strip}")
+      message = translated.message.strip
+      label = entry.statement.label
+      failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
       entry.future.reject(failure, error)
       entry.event = Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure) if @subscribers && entry.started
     end
