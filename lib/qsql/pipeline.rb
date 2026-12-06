@@ -101,6 +101,10 @@ module Qsql
       end
       failure = @entries.find { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) }
       failure&.future&.value
+      if @sync_error
+        raise PipelineError, "pipeline commit failed (#{@entries.filter_map { |item| item.statement.label if item.params }.uniq.join(', ')}): #{@sync_error.message.strip}",
+              cause: @sync_error
+      end
     ensure
       @entries.each { |item| item.result&.clear } # even if a subscriber raises
     end
@@ -164,9 +168,10 @@ module Qsql
           break if status == PG::PGRES_PIPELINE_SYNC
           command = commands[index]
           if !command && status == PG::PGRES_FATAL_ERROR
-            error = result_error(result)
+            # Deferred constraints can fail on Sync, after every Execute succeeded.
+            @sync_error = result_error(result)
             result = nil
-            raise error
+            next
           end
           kind, entry, key = command || raise(Error, "unexpected pipeline result #{PG::Result.res_status(status)}")
           index += 1

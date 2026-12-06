@@ -301,7 +301,7 @@ topic_ids.value
 
 Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
 
-A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. The batch is not replayed. When `pg` does not expose protocol Close inside a pipeline, eviction uses SQL `DEALLOCATE` on direct connections; use unnamed pipelines with PgBouncer in transaction mode in that case.
+A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. When `pg` does not expose protocol Close inside a pipeline, eviction uses SQL `DEALLOCATE` on direct connections; use unnamed pipelines with PgBouncer in transaction mode in that case.
 
 ## Instrumentation
 

@@ -174,6 +174,27 @@ class PipelineTest < QsqlTest
     assert_equal "user1", @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) }.value.username
   end
 
+  def test_a_deferred_constraint_names_the_batch_and_does_not_poison_the_connection
+    @pg.exec("CREATE TEMP TABLE pipeline_deferred (id int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO pipeline_deferred VALUES (1)").clear
+    q = queries do
+      const_set(:Insert, exec("INSERT INTO pipeline_deferred VALUES (:id)"))
+      const_set(:Count, value("SELECT count(*) AS n FROM pipeline_deferred"))
+    end
+    inserted = count = nil
+    error = assert_raises(Qsql::PipelineError) do
+      @batch_db.pipeline do |p|
+        inserted = p.call(q::Insert, id: 1)
+        count = p.call(q::Count)
+      end
+    end
+    assert_match(/pipeline commit failed .*#{q::Insert.label}/, error.message)
+    assert_instance_of PG::UniqueViolation, error.cause
+    assert_equal 1, inserted.value
+    assert_equal 2, count.value
+    assert_equal 1, q::Count.call(@batch_db)
+    assert_equal PG::PQTRANS_IDLE, @pg.transaction_status
+  end
+
   def test_a_connection_lost_in_the_batch_is_not_reused_or_replayed
     q = queries do
       const_set(:Terminated, value("SELECT pg_terminate_backend(pg_backend_pid()) AS stopped"))
