@@ -46,9 +46,9 @@ module Qsql
         raw = adapter.raw_connection
         db = Qsql.connect(raw, **@options)
         db.sync_session!
-        unless adapter.is_a?(LifecycleHook)
-          adapter.singleton_class.prepend(LifecycleHook)
-        end
+        # Once per adapter class, not per connection: singleton classes would make every
+        # pooled adapter its own class and defeat method caches on Active Record's hot path.
+        adapter.class.prepend(LifecycleHook) unless adapter.is_a?(LifecycleHook)
         db.policy ||= Policy.new(adapter)
         yield db
       end
