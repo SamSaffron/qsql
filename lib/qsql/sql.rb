@@ -38,11 +38,11 @@ module Qsql
     end
 
     # Switch each /*name*/ marker on (its SQL) or off. An off marker alone on its line takes the line with it.
-    def self.switch(sql, optionals, on)
+    def self.switch(sql, markers, replacements)
       switched = sql.gsub(TOKEN) do
         name = $~[:block]&.[](%r{\A/\*(\w+)\*/\z}, 1)&.to_sym
-        next $& unless optionals.key?(name)
-        on.include?(name) ? optionals[name] : "\0"
+        next $& unless markers.include?(name)
+        replacements.fetch(name, "\0")
       end
       switched.gsub(/^[ \t]*\0[ \t]*\n/, "").delete("\0")
     end

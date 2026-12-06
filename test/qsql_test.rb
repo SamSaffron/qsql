@@ -185,6 +185,25 @@ class ShapeTest < QsqlTest
     assert_same Forum::LatestTopics.variant(:in_category, :by_author), Forum::LatestTopics.variant(:by_author, :by_author, :in_category)
   end
 
+  def test_optional_part_can_replace_multiple_markers_and_use_fragments
+    q = queries do
+      fragment :matches, "u.id = :viewer"
+      const_set(:Topics, column(<<~SQL))
+        SELECT t.id FROM topics t
+        /*join_author*/
+        WHERE t.id < 5 /*author_filter*/ ORDER BY t.id
+      SQL
+      self::Topics.optional(:own, join_author: "JOIN users u ON u.id = t.user_id", author_filter: "AND {matches}")
+      self::Topics.optional(:other, author_filter: "AND t.user_id <> :viewer")
+    end
+    assert_equal [1, 2, 3, 4], q::Topics.call(db)
+    assert_equal [1], q::Topics.variant(:own).call(db, viewer: 2)
+    assert_equal [2, 3, 4], q::Topics.variant(:other).call(db, viewer: 2)
+    error = assert_raises(Qsql::DefinitionError) { q::Topics.variant(:own, :other) }
+    assert_match(%r{both replace /\*author_filter\*/}, error.message)
+    refute_includes q::Topics.sql, "/*join_author*/"
+  end
+
   def test_a_variant_load_plan_works_before_the_base_query_is_compiled
     q = queries do
       const_set(:Topics, many("SELECT id FROM topics WHERE id < 4 /*two*/ ORDER BY id").optional(:two, "AND id = 2"))

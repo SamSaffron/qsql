@@ -143,6 +143,19 @@ Forum::Topics.variant(:in_category).call(db, limit: 30, category_id: 2)
 
 `variant` returns a statement, so `.with(:tags)` works on it too. Optional parts must not change the columns.
 
+If a clause needs a join as well as a filter, switch both markers with one part:
+
+```ruby
+# In a query with /*join_author*/ after FROM and /*filter_author*/ in WHERE:
+Topics.optional :by_author,
+  join_author: "JOIN users u ON u.id = t.user_id",
+  filter_author: "AND u.username = :author"
+
+ByAuthor = Topics.variant(:by_author)
+```
+
+Replacement SQL can use the module's `{fragments}`. Two parts can target the same marker as alternatives, but cannot be enabled together. Keep the variants used by the app in constants so `boot!` and `check` see them before the first call.
+
 ## Check
 
 ```

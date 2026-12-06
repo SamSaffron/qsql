@@ -142,11 +142,15 @@ module Qsql
       end
     end
 
-    # Declare SQL that replaces the /*name*/ marker when a variant asks for it.
+    # One part can replace several markers, e.g. a JOIN and its WHERE predicate.
     def optional(name, sql)
       definable!
-      SQL.marker?(@template, name) or raise DefinitionError, "#{@location}: no /*#{name}*/ marker in the SQL"
-      @optionals[name.to_sym] = sql.strip
+      location = caller_locations(1, 1).first
+      patches = sql.is_a?(Hash) ? sql : {name => sql}
+      @optionals[name.to_sym] = patches.to_h do |marker, text|
+        SQL.marker?(@template, marker) or raise DefinitionError, "#{@location}: no /*#{marker}*/ marker in the SQL"
+        [marker.to_sym, @owner.send(:expand, text.strip, location)]
+      end
       self
     end
 
@@ -156,6 +160,7 @@ module Qsql
       @variants[names] || LOCK.synchronize do
         unknown = names - @optionals.keys
         unknown.empty? or raise DefinitionError, "#{name}: unknown optional part #{unknown.first.inspect}; declared: #{@optionals.keys.inspect}"
+        replacements_for(names) # reject competing parts before registering the statement
         @variants[names] ||= Statement.new(self, names)
       end
     end
@@ -201,7 +206,7 @@ module Qsql
       @variants.values
     end
 
-    def sql_for(parts) = SQL.switch(@template, @optionals, parts)
+    def sql_for(parts) = SQL.switch(@template, @optionals.values.flat_map(&:keys), replacements_for(parts))
 
     # All variants share one row class and one result shape.
     def row_class_for(statement)
@@ -218,6 +223,17 @@ module Qsql
     def seal! = @sealed = true
 
     private
+
+    def replacements_for(parts)
+      parts.each_with_object({}) do |part, replacements|
+        @optionals.fetch(part).each do |marker, sql|
+          if replacements.key?(marker)
+            raise DefinitionError, "#{name}: optional parts #{parts.inspect} both replace /*#{marker}*/"
+          end
+          replacements[marker] = sql
+        end
+      end
+    end
 
     def definable!
       raise DefinitionError, "#{name} is already compiled; declare everything before Qsql.boot!" if @sealed
