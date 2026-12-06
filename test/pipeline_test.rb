@@ -8,7 +8,9 @@ class PipelineTest < QsqlTest
     @batch_db = Qsql.connect(@pg, max_prepared: 2)
   end
 
-  def teardown = @pg.close unless @pg&.finished?
+  def teardown
+    @pg.close if @pg && !@pg.finished?
+  end
 
   def on_server = @pg.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
 
@@ -170,6 +172,26 @@ class PipelineTest < QsqlTest
     assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::UserById) } }
     assert_equal :empty, @batch_db.pipeline { :empty }
     assert_equal "user1", @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) }.value.username
+  end
+
+  def test_a_connection_lost_in_the_batch_is_not_reused_or_replayed
+    q = queries do
+      const_set(:Terminated, value("SELECT pg_terminate_backend(pg_backend_pid()) AS stopped"))
+      const_set(:Later, value("SELECT 1 AS n"))
+    end
+    terminated = later = nil
+    error = assert_raises(Qsql::PipelineError) do
+      @batch_db.pipeline do |p|
+        terminated = p.call(q::Terminated)
+        later = p.call(q::Later)
+      end
+    end
+    assert_match(/#{q::Terminated.label}/, error.message)
+    assert_kind_of PG::Error, error.cause
+    assert_same error, assert_raises(Qsql::PipelineError) { terminated.value }
+    assert_kind_of Qsql::PipelineError, later.error
+    assert @pg.finished?
+    assert_empty @batch_db.prepared
   end
 
   def test_instrumentation_runs_after_libpq_exits_pipeline_mode

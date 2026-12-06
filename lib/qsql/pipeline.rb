@@ -81,6 +81,14 @@ module Qsql
         ensure
           drain(commands)
         end
+      rescue PG::Error => error
+        # A transport failure can prevent Sync from arriving. Do not reuse a partially
+        # drained connection or replay any of its writes.
+        @db.clear_statement_cache!
+        @pg.finish unless @pg.finished?
+        unresolved = @entries.find { |item| item.params && !item.result && !item.future.settled? }
+        reject(unresolved, error) if unresolved
+        raise unless @entries.any? { |item| item.future.error }
       ensure
         @pg.exit_pipeline_mode unless @pg.finished? || @pg.status == PG::CONNECTION_BAD
       end
@@ -154,7 +162,13 @@ module Qsql
         begin
           status = result.result_status
           break if status == PG::PGRES_PIPELINE_SYNC
-          kind, entry, key = commands.fetch(index)
+          command = commands[index]
+          if !command && status == PG::PGRES_FATAL_ERROR
+            error = result_error(result)
+            result = nil
+            raise error
+          end
+          kind, entry, key = command || raise(Error, "unexpected pipeline result #{PG::Result.res_status(status)}")
           index += 1
           case status
           when PG::PGRES_PIPELINE_ABORTED
