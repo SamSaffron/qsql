@@ -3,46 +3,57 @@
 require "pg"
 require "monitor"
 
-# Q: named SQL statements, compiled once against the live schema.
+# Named SQL statements, compiled once against the live schema.
 # Per call it encodes binds, runs a prepared statement and builds rows. Nothing else.
-module Q
+module Qsql
   class Error < StandardError; end
   # A query definition is wrong. Raised at load, boot or check time, never per request.
   class DefinitionError < Error; end
   # An association was read without being loaded.
   class NotLoaded < Error; end
+  # A database returned different columns than the statement was compiled for.
+  class SchemaMismatch < Error; end
 
   LOCK = Monitor.new
   @queries = []
 
   class << self
-    # Every query defined so far, in definition order.
-    attr_reader :queries
+    # Every query defined so far, in definition order. When a file is loaded again (code reloading),
+    # the new definition of a name replaces the old one.
+    def queries
+      LOCK.synchronize do
+        named = @queries.select { |query| query.name rescue false }
+        @queries = @queries - named + named.reverse.uniq(&:name).reverse
+      end
+    end
 
-    # Wrap a PG::Connection. Returns the same Q::DB for the same connection.
+    def register(query) = LOCK.synchronize { @queries << query }
+
+    # Wrap a PG::Connection. Returns the same Qsql::DB for the same connection.
     def connect(pg, prepare: true)
-      pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare: prepare))
+      db = pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare: prepare))
+      db.prepare? == prepare or raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}"
+      db
     end
 
     # pg's integer encoder turns "12abc" into 12 and "abc" into 0. Integer binds go through here
     # instead: an Integer, nil or a string of digits is accepted and anything else raises.
     def int(name, value)
-      case value
-      when Integer, nil then value
-      when /\A-?\d+\z/ then value.to_i
-      else raise ArgumentError, "bind :#{name} expects an integer, got #{value.inspect}"
-      end
+      return value if Integer === value || value.nil?
+      return value.to_i if String === value && value.match?(/\A-?\d+\z/)
+      raise ArgumentError, "bind :#{name} expects an integer, got #{value.inspect}"
     end
 
     def ints(name, values)
-      return values if values.nil? || values.all?(Integer)
-      values.map { |value| int(name, value) }
+      return values if values.nil?
+      Array === values or raise ArgumentError, "bind :#{name} expects an array of integers, got #{values.inspect}"
+      values.all?(Integer) ? values : values.map { |value| int(name, value) }
     end
 
     # Compile every statement. Call once at boot so no request pays for it.
     def boot!(db)
-      @queries.each do |query|
-        query.all_statements.each do |statement|
+      queries.each do |query|
+        query.known_statements.each do |statement|
           statement.compile!(db)
           statement.plans.each { |plan| plan.compile!(db) }
         end

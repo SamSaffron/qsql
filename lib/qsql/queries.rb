@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-module Q
-  # `extend Q::Queries` in a module, then assign each query to a constant:
+module Qsql
+  # `extend Qsql::Queries` in a module, then assign each query to a constant:
   #
   #   Latest = many <<~SQL
   #     SELECT id, title FROM topics ORDER BY id DESC LIMIT :limit
@@ -25,19 +25,24 @@ module Q
     # The number of rows a write affected.
     def exec(sql) = define(:exec, sql)
 
-    # Static SQL shared between queries. Reference it as {name}; it is inlined at definition.
+    # Static SQL shared between queries. Reference it as {name}; it is inlined when the query is defined.
     def fragment(name, sql)
-      (@q_fragments ||= {})[name.to_s] = sql.strip
+      (@q_fragments ||= {})[name.to_s] = expand(sql.strip, caller_locations(1, 1).first)
     end
 
     private
 
     def define(arity, sql)
       location = caller_locations(2, 1).first
-      sql = sql.gsub(/\{(\w+)\}/) { (@q_fragments ||= {}).fetch($1) { $& } }
-      query = Query.new(self, arity, sql, location)
-      LOCK.synchronize { Q.queries << query }
+      query = Query.new(self, arity, expand(sql, location), location)
+      Qsql.register(query)
       query
+    end
+
+    def expand(sql, location)
+      SQL.expand(sql, @q_fragments ||= {})
+    rescue DefinitionError => e
+      raise DefinitionError, "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}: #{e.message}"
     end
   end
 end

@@ -4,7 +4,7 @@ require "qsql"
 
 # Everything a small forum reads and writes. The tests and benchmarks run these queries.
 module Forum
-  extend Q::Queries
+  extend Qsql::Queries
 
   fragment :visible_to_viewer, <<~SQL
     t.visible AND t.deleted_at IS NULL

@@ -2,38 +2,35 @@
 
 require "json"
 
-module Q
-  # Static verification: prepare, describe and plan every statement. No binds, no rows touched.
+module Qsql
+  # Static verification: parse, describe and plan every statement. None of them is executed.
   module Check
-    Result = Struct.new(:name, :location, :status, :message, :arity, :params, :columns, :cost, :plan, :sql) do
-      def to_h
-        super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
-      end
+    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql) do
+      def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
     end
 
     # seq_scan_rows: warn when a statement scans a table at least this big (from table statistics).
-    def self.run(db, queries = Q.queries, seq_scan_rows: 10_000)
+    def self.run(db, queries = Qsql.queries, seq_scan_rows: 10_000)
       queries.flat_map do |query|
-        statements(query).map { |statement| check(db, statement, seq_scan_rows) }
+        query.known_statements.map { |statement| check(db, statement, seq_scan_rows) }
+      rescue DefinitionError => e
+        [Result.new(query.location, query.location, :fail, e.message)]
       end
     end
 
-    def self.statements(query)
-      query.all_statements
-    rescue DefinitionError => e
-      [query].tap { |list| list.first.define_singleton_method(:compile!) { |_db| raise e } }
-    end
-
     def self.check(db, statement, seq_scan_rows)
-      result = Result.new(nil, statement.query.location, :ok, nil, statement.query.arity)
-      result.name = statement.label
+      query = statement.query
+      result = Result.new(statement.label, query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
       statement.compile!(db)
-      statement.plans.each { |plan| plan.compile!(db) }
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
-      result.plan = statement.custom_plan? ? "custom" : "prepared"
-      plan = JSON.parse(db.pg.exec("EXPLAIN (GENERIC_PLAN, FORMAT JSON) #{statement.sql}").getvalue(0, 0))[0]["Plan"]
+      # Associations and load plans are checked with the statement they hang off.
+      query.associations.each_value { |association| association.compile!(db, statement) } if query.row_class
+      statement.plans.each { |plan| plan.compile!(db) }
+      plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{statement.sql}")[0][0])[0]["Plan"]
       result.cost = plan["Total Cost"]
-      scans = seq_scans(plan).uniq.map { |table| [table, table_rows(db, table)] }.select { |_, rows| rows >= seq_scan_rows }
+      # A custom_plan query is planned with real values on each call, so its generic plan says little.
+      return result if statement.custom_plan?
+      scans = seq_scans(plan).uniq.map { |table| [table.last, table_rows(db, table)] }.select { |_, rows| rows >= seq_scan_rows }
       unless scans.empty?
         result.status = :warn
         result.message = "seq scan on #{scans.map { |table, rows| "#{table} (~#{rows} rows)" }.join(', ')}"
@@ -41,6 +38,7 @@ module Q
       result
     rescue PG::Error => e
       result.status, result.message = :fail, explain(statement.sql, e)
+      result.sqlstate = e.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
       result
     rescue DefinitionError => e
       result.status, result.message = :fail, e.message.sub(/\A.*?\): /, "")
@@ -48,12 +46,15 @@ module Q
     end
 
     def self.seq_scans(node)
-      here = node["Node Type"] == "Seq Scan" ? [node["Relation Name"]] : []
+      here = node["Node Type"] == "Seq Scan" ? [[node["Schema"], node["Relation Name"]]] : []
       here + (node["Plans"] || []).flat_map { |child| seq_scans(child) }
     end
 
     def self.table_rows(db, table)
-      db.pg.exec_params("SELECT reltuples::bigint FROM pg_class WHERE oid = $1::regclass", [table]).getvalue(0, 0).to_i
+      db.catalog(<<~SQL, table).dig(0, 0).to_i
+        SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2
+      SQL
     end
 
     # PostgreSQL's message, its hint, and the SQL line it points at.
@@ -62,7 +63,7 @@ module Q
       message = result.error_field(PG::Result::PG_DIAG_MESSAGE_PRIMARY)
       hint = result.error_field(PG::Result::PG_DIAG_MESSAGE_HINT)
       position = result.error_field(PG::Result::PG_DIAG_STATEMENT_POSITION)
-      line = sql[0, position.to_i].count("\n") if sql && position
+      line = sql[0, position.to_i - 1].count("\n") if sql && position
       text = +message
       text << ". #{hint}" if hint
       text << "\n       #{sql.lines[line].sub(%r{\A/\* .*? \*/ }, '').strip}" if line
@@ -76,6 +77,7 @@ module Q
       end.join("\n")
     end
 
+    # What the call returns. A ? marks a value that can be nil.
     def self.returns(result)
       columns = result.columns.map { |c| "#{c.name} #{c.type}#{'?' if c.nullable}" }
       case result.arity
@@ -83,7 +85,7 @@ module Q
       when :one    then "{#{columns.join(', ')}} or nil"
       when :tuples then "[[#{columns.join(', ')}]]"
       when :column then "[#{columns.first}]"
-      when :value  then columns.first.to_s
+      when :value  then "#{columns.first.delete_suffix('?')} or nil"
       when :exec   then "rows affected"
       end
     end

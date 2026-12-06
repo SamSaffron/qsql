@@ -6,23 +6,28 @@ require "qsql"
 require_relative "../examples/forum"
 require_relative "../examples/seed"
 
-# Tests need a PostgreSQL they may wipe: eval "$(bin/pg start)" or set DATABASE_URL.
-PG_CONNECTION = ENV["DATABASE_URL"] ? PG.connect(ENV["DATABASE_URL"]) : PG.connect
-PG_CONNECTION.exec("SET client_min_messages = warning")
-Forum.seed(PG_CONNECTION, users: 50, topics: 200, posts_per_topic: 5)
-DB = Q.connect(PG_CONNECTION)
+# Needs a PostgreSQL: eval "$(bin/pg start)" or set DATABASE_URL.
+# Everything happens in a schema called qsql_test. Nothing outside it is touched.
+connect = -> { ENV["DATABASE_URL"] ? PG.connect(ENV["DATABASE_URL"]) : PG.connect }
+ENV["PGOPTIONS"] = Forum.seed(connect.(), schema: "qsql_test", users: 50, topics: 200, posts_per_topic: 5)
+setup = connect.()
+setup.exec("SET client_min_messages = warning; DROP TYPE IF EXISTS mood CASCADE; CREATE TYPE mood AS ENUM ('ok', 'sad')")
+setup.close
+DB = Qsql.connect(connect.())
+DB.pg.exec("SET client_min_messages = warning")
+DB.pg.exec("SELECT current_schema()").getvalue(0, 0) == "qsql_test" or abort "tests must run in the qsql_test schema"
 
-class QTest < Minitest::Test
+class QsqlTest < Minitest::Test
   def db = DB
 
   # Define throwaway queries without leaving them in the global registry.
   def queries(&block)
-    before = Q.queries.dup
-    mod = Module.new { extend Q::Queries }
+    before = Qsql.queries.dup
+    mod = Module.new { extend Qsql::Queries }
     Object.const_set("T#{mod.object_id}", mod)
     mod.module_eval(&block)
     mod
   ensure
-    Q.queries.replace(before)
+    Qsql.queries.replace(before)
   end
 end

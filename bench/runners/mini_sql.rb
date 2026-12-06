@@ -14,7 +14,7 @@ class MiniSqlRunner
       SELECT 1 FROM category_visibilities cv WHERE cv.category_id = c.id AND cv.user_id = :viewer))
     ORDER BY t.created_at DESC, t.id DESC LIMIT :limit
   SQL
-  TAGS = "SELECT tt.topic_id, tags.name FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id WHERE tt.topic_id = ANY(:ids::int[])"
+  TAGS = "SELECT tt.topic_id, tags.name FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id WHERE tt.topic_id = ANY(:ids::int[]) ORDER BY tt.topic_id, tt.tag_id"
   POSTS = "SELECT id, topic_id, post_number, user_id, raw, like_count, created_at FROM posts WHERE id > :after ORDER BY id LIMIT :limit"
 
   def initialize

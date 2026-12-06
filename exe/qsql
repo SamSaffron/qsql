@@ -2,4 +2,4 @@
 # frozen_string_literal: true
 
 require "qsql/cli"
-exit Q::CLI.run(ARGV)
+exit Qsql::CLI.run(ARGV)

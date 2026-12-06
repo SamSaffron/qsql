@@ -8,16 +8,17 @@ require "qsql"
 require_relative "../examples/seed"
 %w[pg qsql mini_sql sequel active_record].each { |runner| require_relative "runners/#{runner}" }
 
-if ARGV.delete("--seed") || PG.connect.exec("SELECT to_regclass('posts')").getvalue(0, 0).nil?
+# Everything happens in a schema called qsql_bench. Nothing outside it is touched.
+ENV["PGOPTIONS"] = "-c search_path=qsql_bench"
+if ARGV.delete("--seed") || PG.connect.exec("SELECT to_regclass('qsql_bench.posts')").getvalue(0, 0).nil?
   seeding = PG.connect
-  seeding.exec("SET client_min_messages = warning")
-  Forum.seed(seeding)
+  Forum.seed(seeding, schema: "qsql_bench")
   seeding.close
 end
 
 only = ARGV[ARGV.index("--only") + 1].split(",") if ARGV.include?("--only")
-runners = [PgRunner, QsqlRunner, MiniSqlRunner, SequelRunner, ActiveRecordPluckRunner, ActiveRecordRunner]
-runners.select! { |r| only.any? { |name| r.name.downcase.include?(name) } } if only
+runners = [PgRunner, QsqlTuplesRunner, QsqlRunner, MiniSqlRunner, SequelRunner, ActiveRecordPluckRunner, ActiveRecordRunner]
+runners.select! { |r| only.any? { |name| r::NAME.downcase.include?(name) } } if only
 runners.map!(&:new)
 
 WORKLOADS = {
@@ -45,7 +46,7 @@ results = WORKLOADS.to_h do |title, (iterations, work)|
   [title, runners.to_h do |r|
     before = GC.stat(:total_allocated_objects)
     100.times { work.(r) }
-    [r.class::NAME, [median.(times[r]), (GC.stat(:total_allocated_objects) - before) / 100]]
+    [r.class::NAME, [median.(times[r]), times[r].min, times[r].max, (GC.stat(:total_allocated_objects) - before) / 100]]
   end]
 end
 
@@ -55,10 +56,10 @@ versions = { "pg" => PG::VERSION, "mini_sql" => MiniSql::VERSION, "sequel" => Se
 versions["sequel_pg"] = Gem.loaded_specs["sequel_pg"].version.to_s if Gem.loaded_specs["sequel_pg"]
 puts "### Ruby #{RUBY_VERSION}, YJIT #{yjit ? 'on' : 'off'}", ""
 puts "PostgreSQL #{server} over a Unix socket. #{versions.map { |name, v| "#{name} #{v}" }.join(', ')}.",
-     "Median of #{ROUNDS} rounds, microseconds per call (objects allocated per call).", ""
+     "Median of #{ROUNDS} rounds, lowest to highest round in square brackets, microseconds per call. Objects allocated per call in round brackets.", ""
 puts "| | #{results.keys.join(' | ')} |", "|---|#{'---:|' * results.size}"
 runners.each do |r|
   name = r.class::NAME
-  cells = results.values.map { |by_runner| format("%.0f (%d)", *by_runner.fetch(name)) }
+  cells = results.values.map { |by_runner| format("%.0f [%.0f–%.0f] (%d)", *by_runner.fetch(name)) }
   puts "| #{name} | #{cells.join(' | ')} |"
 end

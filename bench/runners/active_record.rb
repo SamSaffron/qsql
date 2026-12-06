@@ -89,7 +89,7 @@ class ActiveRecordPluckRunner
                       .order(created_at: :desc, id: :desc).limit(limit)
                       .pluck(:id, :title, "categories.name", "users.username", :highest_post_number, "tu.last_read_post_number")
     tags = Hash.new(0)
-    AR::TopicTag.joins(:tag).where(topic_id: topics.map(&:first)).pluck(:topic_id, "tags.name")
+    AR::TopicTag.joins(:tag).where(topic_id: topics.map(&:first)).order(:topic_id, :tag_id).pluck(:topic_id, "tags.name")
                 .each { |topic_id, name| tags[topic_id] += name.bytesize }
     sum = 0
     topics.each do |t|

@@ -1,17 +1,17 @@
-# Q
+# qsql
 
 A data access layer for PostgreSQL and Ruby, built on two rules:
 
-1. **It is the fastest.** Per call Q encodes the binds, runs a prepared statement and builds rows. Everything else happens once, at boot.
-2. **It is made for agents.** You write SQL, every query has a name, and one command checks all of them against the schema without booting your app.
+1. **Fastest.** A call encodes its binds, runs one statement and builds rows. Everything else happens once, at boot. The [benchmarks](#benchmarks) are part of the repo and decide arguments.
+2. **Agent first.** You write SQL. Every query has a name and lives in one place. One command checks all of them against the schema without booting your app, and every error says what to change.
 
-The gem is `qsql` (`q` is taken on RubyGems). The module is `Q`. Experimental, not yet released: use it from git.
+Experimental and not on RubyGems yet. Use it from git:
 
 ```ruby
 gem "qsql", github: "sam-saffron-jarvis/qsql"
 ```
 
-Needs Ruby 3.3+ and the `pg` gem. `qsql check` needs PostgreSQL 16+.
+Needs Ruby 3.3+ and the `pg` gem built against libpq 14 or newer. `qsql check` needs a PostgreSQL 16+ server.
 
 ## Define queries
 
@@ -21,7 +21,7 @@ A query is SQL assigned to a constant. The method says what comes back.
 require "qsql"
 
 module Forum
-  extend Q::Queries
+  extend Qsql::Queries
 
   UserById = one <<~SQL
     SELECT id, username, name, trust_level, created_at
@@ -43,33 +43,39 @@ end
 |---|---|
 | `many` | Array of rows |
 | `one` | first row or `nil` |
-| `column` | Array of the first column |
-| `value` | first column of the first row, or `nil` |
+| `column` | Array of the single column |
+| `value` | the single column of the first row, or `nil` |
 | `tuples` | Array of Arrays, no row objects |
 | `exec` | number of rows affected |
 
 ## Call them
 
 ```ruby
-db = Q.connect(PG.connect(dbname: "forum"))   # one Q::DB per PG::Connection
-Q.boot!(db)                                   # compile everything now, not on the first request
+db = Qsql.connect(PG.connect(dbname: "forum"))   # one per PG::Connection
+Qsql.boot!(db)                                   # compile everything now, not on the first request
 
 user = Forum::UserById.call(db, id: 7)
-user.username                                 # => "user7"
-user.to_h                                     # => { id: 7, username: "user7", ... }
+user.username                                    # => "user7"
+user.to_h                                        # => { id: 7, username: "user7", name: "User Number 7", ... }
 
-Forum::TopicIdsByAuthor.call(db, user_id: 7)  # => [6, 2006, 4006, 6006, 8006]
-Forum::RenameUser.call(db, id: 7, name: "Sam") # => 1
+Forum::TopicIdsByAuthor.call(db, user_id: 7)     # => [6, 2006, 4006, 6006, 8006]
+Forum::RenameUser.call(db, id: 7, name: "Sam")   # => 1
 ```
 
-Binds are keyword arguments, so Ruby names the mistake:
+Binds are keyword arguments, so mistakes are named:
 
 ```
 Forum::UserById.call(db)             # ArgumentError: missing keyword: :id
 Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an integer, got "x"
 ```
 
-Rows are generated classes with one reader per selected column. There is nothing else on them: no lazy loading, no dirty tracking, no `method_missing`.
+Rows are generated classes with one reader per selected column, plus `to_h`. Nothing else: no lazy loading, no dirty tracking, no `method_missing`.
+
+In Rails, wrap the connection ActiveRecord has leased. Queries then run inside ActiveRecord's transactions.
+
+```ruby
+def db = Qsql.connect(ActiveRecord::Base.lease_connection.raw_connection)
+```
 
 ## Associations
 
@@ -80,6 +86,7 @@ LatestTopics = many <<~SQL
   SELECT t.id, t.title, t.highest_post_number, tu.last_read_post_number
   FROM topics t
   LEFT JOIN topic_users tu ON tu.topic_id = t.id AND tu.user_id = :viewer
+  WHERE t.visible AND t.deleted_at IS NULL
   ORDER BY t.created_at DESC
   LIMIT :limit
 SQL
@@ -102,18 +109,20 @@ TopicList = LatestTopics.with(:tags)   # a load plan; keep it in a constant
 
 ```ruby
 topics = Forum::TopicList.call(db, viewer: 1, limit: 30)   # 2 statements
-topics.first.tags      # => ["ruby", "performance"]
+topics.first.tags      # => ["support", "performance"]
 topics.first.unread?   # => true
 
 Forum::LatestTopics.call(db, viewer: 1, limit: 30).first.tags
-# Q::NotLoaded: Forum::LatestTopics#tags is not loaded; call it through .with(:tags)
+# Qsql::NotLoaded: Forum::LatestTopics#tags is not loaded; call it through .with(:tags)
 ```
 
-Without `pluck:` the children are rows of the child query. `key:` defaults to `:id`.
+- Without `pluck:` the children are rows of the child query.
+- `key:` is the parent column to match, `:id` by default.
+- The child may take other binds if the parent takes them too. A child that filters on `:viewer` gets the parent's `:viewer`.
 
 ## Optional parts and shared SQL
 
-SQL is never built per request. A query declares its optional parts, and each combination is its own prepared statement.
+SQL is never built per call. A query declares its optional parts; each combination you use is its own statement.
 
 ```ruby
 fragment :live, "t.visible AND t.deleted_at IS NULL"
@@ -132,7 +141,7 @@ Forum::Topics.call(db, limit: 30)
 Forum::Topics.variant(:in_category).call(db, limit: 30, category_id: 2)
 ```
 
-`variant` returns a statement, so `.with(:tags)` works on it too.
+`variant` returns a statement, so `.with(:tags)` works on it too. Optional parts must not change the columns.
 
 ## Check
 
@@ -150,16 +159,18 @@ fail Forum::Typo
 6 statements: 4 ok, 1 warn, 1 fail
 ```
 
-It prepares, describes and plans every statement and every variant. It runs nothing and needs no bind values. Query files are loaded on their own, so they must only depend on `qsql`. The database comes from `--database`, `DATABASE_URL` or the `PG*` variables. Exit status is 1 if anything failed.
+`check` parses, describes and plans each statement. It executes none of them and needs no bind values. It covers every query, each optional part on its own, every variant your code names, and every association. Exit status is 1 if anything failed.
 
-- `qsql check --json app/queries` prints the same facts as JSON: SQL, binds, columns, types, nullability, source location.
-- `qsql show Forum::UserById app/queries` prints one query's SQL and its generated row class.
+- Query files are loaded on their own, so they must only depend on `qsql`.
+- The database comes from `--database`, `DATABASE_URL` or the `PG*` variables.
+- `qsql check --json app/queries` prints the same facts as JSON: SQL, binds, columns, types, nullability, source location, SQLSTATE.
+- `qsql show Forum::UserById app/queries` prints one statement's SQL and its generated row class.
 
-A `?` after a type means the column can be `NULL`. Q reads that from the catalog and from outer joins in the plan. Override it with an alias: `AS "name?"` or `AS "name!"`.
+A `?` after a type means the value can be `nil`. A column is only shown as not null when it is a `NOT NULL` table column that no outer join can null. Override it with an alias: `AS "name?"` or `AS "name!"`.
 
 ## Writes and transactions
 
-Writes are queries like any other. Use `RETURNING` with `one` or `value` to read back what changed.
+Writes are queries like any other. To read back what changed, use `RETURNING` with `value`, `one` or `many`.
 
 ```ruby
 MarkRead = value <<~SQL
@@ -174,13 +185,15 @@ SQL
 ```ruby
 db.transaction do
   Forum::MarkRead.call(db, topic_id: 1, viewer: 9, post_number: 4)   # => 4
-  Forum::RenameUser.call(db, id: 9, name: "Sam")
+  Forum::RenameUser.call(db, id: 9, name: "Sam")                     # => 1
 end
 ```
 
+`db.transaction` commits when the block runs to its end. An exception, `throw`, `break` or `return` rolls back. It does not nest and raises if a transaction is already open.
+
 ## Plans
 
-Statements are prepared once per connection, so PostgreSQL usually reuses one plan for every call. When the best plan depends on the values, say so and that query is planned on each call instead:
+By default a statement is prepared once per connection, and PostgreSQL may reuse one plan for every call. When the best plan depends on the values, say so, and that query is parsed and planned on every call instead:
 
 ```ruby
 # A topic has 2 posts or 20,000.
@@ -190,39 +203,41 @@ SQL
 TopicPosts.custom_plan
 ```
 
-`Q.connect(pg, prepare: false)` does that for every statement. Use it behind a transaction-pooling pgbouncer older than 1.21.
+`Qsql.connect(pg, prepare: false)` does that for every statement. Behind pgbouncer in transaction mode, use it unless pgbouncer is 1.21+ with `max_prepared_statements` set.
 
 ## Benchmarks
 
-Microseconds per call, with objects allocated in brackets. Ruby 3.4 with YJIT, PostgreSQL 18 on a Unix socket.
+Microseconds per call, median of 15 rounds, objects allocated per call in brackets. Ruby 3.4 with YJIT, PostgreSQL 18 on a Unix socket.
 
 | | one row by primary key | 30 topics and their tags | 1000 posts |
 |---|---:|---:|---:|
-| pg, hand-written | 9 (9) | 270 (226) | 649 (3008) |
-| **qsql** | 9 (7) | 267 (205) | 746 (3003) |
-| mini_sql, prepared | 11 (42) | 269 (304) | 740 (3058) |
-| Sequel + sequel_pg | 15 (16) | 391 (612) | 819 (3064) |
-| ActiveRecord, joins + pluck | 31 (127) | 637 (1259) | 1390 (7149) |
-| ActiveRecord, models + preload | 22 (59) | 1090 (4064) | 2555 (12145) |
+| pg, hand-written | 9 (9) | 272 (226) | 640 (3008) |
+| **qsql, tuples** | 9 (7) | 269 (218) | 577 (3003) |
+| **qsql** | 9 (6) | 263 (205) | 653 (3003) |
+| mini_sql, prepared | 12 (42) | 277 (304) | 727 (3058) |
+| Sequel + sequel_pg | 15 (16) | 400 (620) | 799 (3064) |
+| ActiveRecord, joins + pluck | 31 (127) | 703 (1281) | 1291 (7149) |
+| ActiveRecord, models + preload | 20 (59) | 1065 (4064) | 2266 (12145) |
 
-Every runner reads every field and must produce the same checksum. `pg, hand-written` is the `pg` gem used directly, reading rows as arrays: the floor for anything built on `pg`. Q matches it on small reads. On 1000 rows, building a row object per row costs about 15% over raw arrays; `tuples` skips the objects.
+Every runner reads every field and must produce the same checksum. `pg, hand-written` is the `pg` gem used directly, with hand-prepared statements and rows read as arrays. `qsql, tuples` reads arrays too; `qsql` builds a row object per row. Qsql asks PostgreSQL for binary results when every column decodes to the same value either way, which is why it beats the hand-written text runner on 1000 rows.
 
-Full results, including YJIT off, are in [bench/RESULTS.md](bench/RESULTS.md). Run them yourself with `rake bench`.
+One row and 30 topics are within noise of hand-written `pg`. [bench/RESULTS.md](bench/RESULTS.md) has the spread of each measurement, the results with YJIT off, and what differs between runners. Run it yourself with `rake bench`.
 
 ## Limits
 
 - PostgreSQL only.
-- One schema per process. Types are read from the first database you connect to.
-- A query's variants must all return the same columns.
+- Every database a process talks to must have the same schema for the queries it runs. Qsql checks the result columns on each connection's first call and raises `Qsql::SchemaMismatch` if they differ.
+- Deploy schema changes with a restart.
 - `has_many` is the only association. Use a join for the rest.
-- Deploy schema changes with a restart: a prepared statement whose result columns changed raises until it is prepared again.
+- A `timestamp` without time zone is read and written as UTC.
+- A `Qsql::DB`, like its `PG::Connection`, belongs to one thread at a time.
 
 ## Development
 
 ```
 eval "$(bin/pg start)"   # a throwaway PostgreSQL under tmp/
-bundle exec rake test
-bundle exec rake bench
+bundle exec rake test    # works in a schema called qsql_test
+bundle exec rake bench   # works in a schema called qsql_bench
 bin/pg stop
 ```
 

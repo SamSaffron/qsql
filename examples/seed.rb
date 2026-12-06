@@ -2,7 +2,12 @@
 
 # Deterministic forum data. Every value is a function of its row number.
 module Forum
-  def self.seed(pg, users: 2000, topics: 10_000, posts_per_topic: 10)
+  # Drops and recreates the forum tables, so it only ever works inside a schema of its own.
+  # Returns the PGOPTIONS value that points other connections at that schema.
+  def self.seed(pg, schema:, users: 2000, topics: 10_000, posts_per_topic: 10)
+    schema.match?(/\Aqsql_[a-z]+\z/) or raise ArgumentError, "refusing to seed schema #{schema.inspect}"
+    pg.exec("SET client_min_messages = warning; CREATE SCHEMA IF NOT EXISTS #{schema}; SET search_path TO #{schema}")
+    pg.exec("SELECT current_schema()").getvalue(0, 0) == schema or raise "could not switch to schema #{schema}"
     pg.exec(File.read(File.join(__dir__, "schema.sql")))
     pg.exec(<<~SQL)
       INSERT INTO users SELECT i, 'user' || i, CASE WHEN i % 3 > 0 THEN 'User Number ' || i END, i % 5,
@@ -32,5 +37,6 @@ module Forum
         FROM generate_series(1, 1000) n;
       ANALYZE;
     SQL
+    "-c search_path=#{schema}"
   end
 end

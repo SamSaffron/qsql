@@ -3,13 +3,11 @@
 require "optparse"
 require "qsql"
 
-module Q
-  # qsql check PATH...   verify every query against the database
-  # qsql show NAME PATH...   print one query: SQL, signature, generated row class
+module Qsql
   module CLI
     USAGE = <<~TEXT
-      usage: qsql check [options] PATH...
-             qsql show NAME [options] PATH...
+      usage: qsql check [options] PATH...        verify every query against the database
+             qsql show NAME [options] PATH...    print one query: signature, SQL, generated row class
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
@@ -23,31 +21,44 @@ module Q
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--seq-scan-rows N", Integer, "warn on sequential scans of tables this big (default 10000)") { |n| options[:seq_scan_rows] = n }
       end
-      command, *rest = parser.parse(argv)
-      name = rest.shift if command == "show"
-      return out.puts(parser.help) || 2 if !%w[check show].include?(command) || rest.empty? || (command == "show" && !name)
+      command, *paths = parser.parse(argv)
+      name = paths.shift if command == "show"
+      return out.puts(parser.help) || 2 if !%w[check show].include?(command) || paths.empty? || (command == "show" && !name)
 
-      rest.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }
-          .each { |file| require File.expand_path(file) }
+      broken = load_files(paths)
       url = options[:database] || ENV["DATABASE_URL"]
-      db = Q.connect(url ? PG.connect(url) : PG.connect)
-      command == "check" ? check(db, options, out) : show(db, name, out)
+      db = Qsql.connect(url ? PG.connect(url) : PG.connect)
+      command == "check" ? check(db, broken, options, out) : show(db, name, out)
     end
 
-    def self.check(db, options, out)
-      results = Check.run(db, seq_scan_rows: options[:seq_scan_rows])
+    # A file that does not load is reported like a query that does not compile.
+    def self.load_files(paths)
+      files = paths.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }
+      files.filter_map do |file|
+        require File.expand_path(file)
+        nil
+      rescue ScriptError, StandardError => e
+        Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.strip}")
+      end
+    end
+
+    def self.check(db, broken, options, out)
+      results = broken + Check.run(db, seq_scan_rows: options[:seq_scan_rows])
       out.puts options[:json] ? Check.json(results) : Check.text(results)
       counts = results.group_by(&:status).transform_values(&:size)
       out.puts "#{results.size} statements: #{counts.map { |status, n| "#{n} #{status}" }.join(', ')}" unless options[:json]
       counts[:fail] ? 1 : 0
     end
 
+    # NAME is a query (Forum::Topics) or one of its variants (Forum::Topics[in_category]).
     def self.show(db, name, out)
-      query = Q.queries.find { |q| q.name == name } or return out.puts("no query named #{name}; known: #{Q.queries.map(&:name).join(', ')}") || 1
-      results = Check.run(db, [query])
-      out.puts Check.text(results), "", "-- #{query.location}", query.sql || query.sql_for([]), ""
-      out.puts query.row_source if query.row_source
-      results.any? { |r| r.status == :fail } ? 1 : 0
+      statements = Qsql.queries.flat_map(&:known_statements)
+      statement = statements.find { |s| s.label == name } or
+        return out.puts("no query named #{name}; known: #{statements.map(&:label).join(', ')}") || 1
+      result = Check.check(db, statement, Float::INFINITY)
+      out.puts Check.text([result]), "", "-- #{statement.query.location}", statement.sql || statement.query.sql_for(statement.parts), ""
+      out.puts statement.query.row_source if statement.query.row_source
+      result.status == :fail ? 1 : 0
     end
   end
 end

@@ -31,7 +31,7 @@ class SequelRunner
   def topic_list(viewer, limit)
     topics = @topics.(viewer, limit).all
     tags = Hash.new(0)
-    @db[:topic_tags].join(:tags, id: :tag_id).where(topic_id: topics.map { |t| t[:id] })
+    @db[:topic_tags].join(:tags, id: :tag_id).where(topic_id: topics.map { |t| t[:id] }).order(:topic_id, :tag_id)
                     .select_map([:topic_id, :name]).each { |topic_id, name| tags[topic_id] += name.bytesize }
     sum = 0
     topics.each do |t|

@@ -21,6 +21,7 @@ class PgRunner
     SQL
     @pg.prepare("tags", <<~SQL)
       SELECT tt.topic_id, tags.name FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id WHERE tt.topic_id = ANY($1)
+      ORDER BY tt.topic_id, tt.tag_id
     SQL
     @pg.prepare("posts", "SELECT id, topic_id, post_number, user_id, raw, like_count, created_at FROM posts WHERE id > $1 ORDER BY id LIMIT $2")
   end

@@ -4,9 +4,9 @@ require_relative "lib/qsql/version"
 
 Gem::Specification.new do |spec|
   spec.name = "qsql"
-  spec.version = Q::VERSION
-  spec.authors = ["Sam Saffron"]
-  spec.summary = "Q: a fast, agent-first data access layer for PostgreSQL"
+  spec.version = Qsql::VERSION
+  spec.authors = ["Sam Saffron", "Jarvis"]
+  spec.summary = "A fast, agent-first data access layer for PostgreSQL"
   spec.description = "Named SQL statements, checked against the schema and compiled once into prepared statements and generated row classes."
   spec.homepage = "https://github.com/sam-saffron-jarvis/qsql"
   spec.license = "MIT"

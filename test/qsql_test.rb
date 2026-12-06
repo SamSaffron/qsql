@@ -1,0 +1,457 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+require "qsql/cli"
+require "stringio"
+require "bigdecimal"
+require "date"
+
+class ReadingTest < QsqlTest
+  def test_one_returns_a_row_or_nil
+    user = Forum::UserById.call(db, id: 2)
+    assert_equal [2, "user2", "User Number 2", 2], [user.id, user.username, user.name, user.trust_level]
+    assert_nil Forum::UserById.call(db, id: -1)
+  end
+
+  def test_many_returns_rows_in_order
+    posts = Forum::TopicPosts.call(db, topic_id: 2, limit: 3)
+    assert_equal [1, 2, 3], posts.map(&:post_number)
+    assert_kind_of Qsql::Row, posts.first
+  end
+
+  def test_column_and_value
+    assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(db, user_id: 5)
+    q = queries do
+      const_set(:Count, value("SELECT count(*) FROM users WHERE id > :id"))
+      const_set(:Pairs, tuples("SELECT id, username FROM users WHERE id < :id ORDER BY id"))
+    end
+    assert_equal 40, q::Count.call(db, id: 10)
+    assert_equal [[1, "user1"], [2, "user2"]], q::Pairs.call(db, id: 3)
+  end
+
+  def test_timestamps_without_a_zone_are_utc
+    assert_equal Time.utc(2026, 1, 1, 0, 2), Forum::UserById.call(db, id: 2).created_at
+  end
+
+  def test_rows_convert_to_hashes_and_pattern_match
+    user = Forum::UserById.call(db, id: 3)
+    assert_equal({ id: 3, username: "user3", name: nil, trust_level: 3, created_at: Time.utc(2026, 1, 1, 0, 3) }, user.to_h)
+    assert((user in { username: "user3", name: nil }))
+  end
+
+  def test_row_blocks_add_methods
+    topics = Forum::LatestTopics.call(db, viewer: 1, limit: 5)
+    assert_includes [true, false], topics.first.unread?
+  end
+
+  def test_binds_are_checked_by_name
+    assert_match(/missing keyword: :id/, assert_raises(ArgumentError) { Forum::UserById.call(db) }.message)
+    assert_match(/unknown keyword: :uid/, assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1, uid: 2) }.message)
+  end
+
+  def test_binds_are_never_interpolated
+    error = assert_raises(ArgumentError) { Forum::UserById.call(db, id: "1; DROP TABLE users") }
+    assert_equal 'bind :id expects an integer, got "1; DROP TABLE users"', error.message
+    assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1.5) }
+    assert_raises(ArgumentError) { Forum::UserById.call(db, id: :"1") }
+    assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: [1, "x"]) }
+    assert_equal "bind :topic_ids expects an array of integers, got 5", assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: 5) }.message
+    assert_equal "user7", Forum::UserById.call(db, id: "7").username
+    assert_equal 2, Forum::TagNames.call(db, topic_ids: %w[2]).size
+    assert_nil Forum::UserById.call(db, id: nil)
+  end
+
+  def test_bind_parser_leaves_strings_casts_and_comments_alone
+    sql, names = Qsql::SQL.number_binds(<<~'SQL')
+      SELECT ':a', ":b", x::int, $$ :c $$, $fn$ :c $fn$, to_char(t, 'HH24:MI'), E'it\'s :f', 'back\' -- :d
+      /* :e /* nested :g */ :h */ FROM t WHERE a = :a AND b = :b_2 AND c = :a
+    SQL
+    assert_equal %i[a b_2], names
+    assert_includes sql, "WHERE a = $1 AND b = $2 AND c = $1"
+    assert_includes sql, %q{':a', ":b", x::int, $$ :c $$, $fn$ :c $fn$, to_char(t, 'HH24:MI'), E'it\'s :f', 'back\' -- :d}
+    assert_includes sql, "/* :e /* nested :g */ :h */"
+  end
+
+  def test_positional_binds_are_rejected
+    error = assert_raises(Qsql::DefinitionError) { queries { const_set(:A, value("SELECT id FROM users WHERE id = $1 AND id < :max")) }::A.compile!(db) }
+    assert_match(/found \$1; use :named binds only/, error.message)
+  end
+
+  def test_values_keep_their_types
+    q = queries do
+      const_set(:Types, one(<<~SQL))
+        SELECT :n::numeric AS n, :j::jsonb AS j, :u::uuid AS u, :m::mood AS m, :moods::mood[] AS moods, :texts::text[] AS texts,
+               :ints::int8[] AS ints, :at::timestamptz AS at, :naive::timestamp AS naive, :day::date AS day, :f::float8 AS f, :b::bool AS b
+      SQL
+    end
+    at = Time.utc(2026, 3, 4, 5, 6, 7, 891_234)
+    row = q::Types.call(db, n: BigDecimal("12.340"), j: { "a" => [1, nil] }, u: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", m: "sad", moods: %w[ok sad],
+                            texts: ["a", "b c", nil, 'q"uote'], ints: [], at: at, naive: at, day: Date.new(2026, 3, 4), f: 0.1, b: false)
+    assert_equal [BigDecimal("12.34"), { "a" => [1, nil] }, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "sad"], [row.n, row.j, row.u, row.m]
+    assert_equal ["{ok,sad}", ["a", "b c", nil, 'q"uote'], []], [row.moods, row.texts, row.ints]
+    assert_equal [at, at, 0, Date.new(2026, 3, 4), 0.1, false], [row.at, row.naive, row.naive.utc_offset, row.day, row.f, row.b]
+  end
+
+  def test_binary_and_text_results_decode_to_the_same_values
+    q = queries do
+      const_set(:Binary, one("SELECT id, username, name, trust_level, created_at, created_at::date AS day, id > 1 AS later FROM users WHERE id = :id"))
+      const_set(:Text, one("SELECT id, username, name, trust_level, created_at, created_at::date AS day, id > 1 AS later, 1.5::numeric AS forces_text FROM users WHERE id = :id"))
+    end
+    binary, text = q::Binary.call(db, id: 3), q::Text.call(db, id: 3)
+    assert_equal [1, 0], [q::Binary.format, q::Text.format]
+    assert_equal text.to_h.except(:forces_text), binary.to_h
+    assert_equal [Encoding::UTF_8, 0], [binary.username.encoding, binary.created_at.utc_offset]
+  end
+
+  def test_an_application_type_map_on_the_connection_changes_nothing
+    typed = PG.connect(db.pg.conninfo_hash.compact)
+    typed.type_map_for_results = PG::BasicTypeMapForResults.new(typed)
+    other = Qsql::DB.new(typed)
+    q = queries { const_set(:Joined, many("SELECT t.id, tu.last_read_post_number FROM topics t LEFT JOIN topic_users tu ON tu.topic_id = t.id LIMIT 1")) }
+    assert_equal [false, true], q::Joined.compile!(other).columns.map(&:nullable)
+    assert_equal :ok, Qsql::Check.run(other, [q::Joined]).first.status
+  ensure
+    typed&.close
+  end
+end
+
+class WritingTest < QsqlTest
+  def test_exec_returns_rows_affected_and_value_returns_returning
+    db.transaction do
+      assert_equal 1, Forum::RenameUser.call(db, id: 1, name: "Renamed")
+      assert_equal 0, Forum::RenameUser.call(db, id: -1, name: "Nobody")
+      assert_equal "Renamed", Forum::UserById.call(db, id: 1).name
+      assert_equal 4, Forum::MarkRead.call(db, topic_id: 1, viewer: 9, post_number: 4)
+      assert_equal 4, Forum::MarkRead.call(db, topic_id: 1, viewer: 9, post_number: 2)
+      raise "roll back"
+    end
+  rescue RuntimeError
+    assert_equal "User Number 1", Forum::UserById.call(db, id: 1).name
+  end
+
+  def test_transactions_commit_only_when_the_block_finishes
+    rename = ->(name) { Forum::RenameUser.call(db, id: 2, name: name) }
+    assert_equal 1, db.transaction { rename.("Committed") }
+    assert_equal "Committed", Forum::UserById.call(db, id: 2).name
+    catch(:out) { db.transaction { rename.("Thrown"); throw :out } }
+    assert_equal ["Committed", PG::PQTRANS_IDLE], [Forum::UserById.call(db, id: 2).name, db.pg.transaction_status]
+    rename.("User Number 2")
+  end
+
+  def test_transactions_do_not_nest_or_take_over_an_open_one
+    db.pg.exec("BEGIN")
+    Forum::RenameUser.call(db, id: 2, name: "Outer")
+    error = assert_raises(Qsql::Error) { db.transaction { flunk } }
+    assert_match(/already in a transaction/, error.message)
+    assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
+    db.pg.exec("ROLLBACK")
+    assert_equal "User Number 2", Forum::UserById.call(db, id: 2).name
+  end
+
+  def test_writes_declare_what_they_return
+    assert_match(/an exec query returns the number of rows affected; to read RETURNING use value, one or many/,
+                 assert_raises(Qsql::DefinitionError) { queries { const_set(:A, exec("UPDATE users SET name = name WHERE id = :id RETURNING id")) }::A.compile!(db) }.message)
+    assert_match(/a value query returns one column; this selects 2/,
+                 assert_raises(Qsql::DefinitionError) { queries { const_set(:A, value("SELECT id, name FROM users")) }::A.compile!(db) }.message)
+    assert_match(/a many query must return columns; use exec/,
+                 assert_raises(Qsql::DefinitionError) { queries { const_set(:A, many("UPDATE users SET name = name WHERE id = :id")) }::A.compile!(db) }.message)
+  end
+end
+
+class ShapeTest < QsqlTest
+  def test_fragments_are_inlined
+    assert_includes Forum::LatestTopics.compile!(db).sql, "FROM category_visibilities cv"
+    refute_includes Forum::LatestTopics.sql, "{visible_to_viewer}"
+  end
+
+  def test_fragments_and_markers_inside_literals_are_left_alone
+    q = queries do
+      fragment :live, "true"
+      const_set(:A, value("SELECT '{live} /*on*/' || ' -- {live}' AS v WHERE {live} /*on*/").optional(:on, "AND 1 = :one"))
+    end
+    assert_equal "{live} /*on*/ -- {live}", q::A.call(db)
+    assert_equal "{live} /*on*/ -- {live}", q::A.variant(:on).call(db, one: 1)
+    assert_nil q::A.variant(:on).call(db, one: 2)
+    error = assert_raises(Qsql::DefinitionError) { queries { const_set(:B, value("SELECT 1 AS a WHERE {nope}")) } }
+    assert_match(%r{\Atest/qsql_test.rb:\d+: unknown fragment \{nope\}; declared: \[\]\z}, error.message)
+  end
+
+  def test_variants_switch_optional_parts_on
+    all = Forum::LatestTopics.call(db, viewer: 1, limit: 200)
+    staff = Forum::LatestTopics.variant(:in_category).call(db, viewer: 1, limit: 200, category_id: 2)
+    assert_equal all.select { |t| t.category == "Staff" }.map(&:id), staff.map(&:id)
+    both = Forum::LatestTopics.variant(:by_author, :in_category).call(db, viewer: 1, limit: 200, category_id: 2, author_id: 6)
+    assert_equal all.select { |t| t.category == "Staff" && t.author == "user6" }.map(&:id), both.map(&:id)
+    assert_same Forum::LatestTopics.variant(:in_category, :by_author), Forum::LatestTopics.variant(:by_author, :by_author, :in_category)
+  end
+
+  def test_a_variant_load_plan_works_before_the_base_query_is_compiled
+    q = queries do
+      const_set(:Topics, many("SELECT id FROM topics WHERE id < 4 /*two*/ ORDER BY id").optional(:two, "AND id = 2"))
+      const_set(:Tags, many("SELECT tt.topic_id, tags.name FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id WHERE tt.topic_id = ANY(:ids) AND tags.name <> :hidden"))
+      const_set(:Plain, many("SELECT 1 AS id, :hidden::text AS hidden"))
+      self::Topics.has_many :tags, self::Tags, foreign_key: :topic_id, pluck: :name
+      self::Plain.has_many :tags, self::Tags, foreign_key: :topic_id, pluck: :name
+    end
+    error = assert_raises(Qsql::DefinitionError) { q::Topics.variant(:two).with(:tags).call(db) }
+    assert_match(/Tags takes :hidden, which T\d+::Topics does not; a child can only share its parent's binds/, error.message)
+    assert_equal [%w[support]], q::Plain.with(:tags).call(db, hidden: "ruby").map(&:tags)
+  end
+
+  def test_children_nobody_asked_for_are_an_error_and_null_keys_are_skipped
+    q = queries do
+      const_set(:Parents, many("SELECT NULLIF(id, 2) AS id FROM topics WHERE id < 4 ORDER BY topics.id"))
+      const_set(:Stray, many("SELECT topic_id, tag_id FROM topic_tags WHERE topic_id = ANY(:ids) OR topic_id = 9"))
+      const_set(:Fine, many("SELECT topic_id, tag_id FROM topic_tags WHERE topic_id = ANY(:ids)"))
+      self::Parents.has_many :stray, self::Stray, foreign_key: :topic_id
+      self::Parents.has_many :fine, self::Fine, foreign_key: :topic_id, pluck: :tag_id
+    end
+    assert_equal [[1, [2]], [nil, []], [3, [1]]], q::Parents.with(:fine).call(db).map { |p| [p.id, p.fine] }
+    error = assert_raises(Qsql::Error) { q::Parents.with(:stray).call(db) }
+    assert_match(/has_many :stray: T\d+::Stray returned topic_id 9, which no parent row has as its id/, error.message)
+  end
+
+  def test_variants_must_be_declared
+    error = assert_raises(Qsql::DefinitionError) { Forum::LatestTopics.variant(:nope) }
+    assert_match(/unknown optional part :nope; declared: \[:in_category, :by_author\]/, error.message)
+    error = assert_raises(Qsql::DefinitionError) { queries { const_set(:A, many("SELECT 1 AS a").optional(:x, "AND true")) } }
+    assert_match(%r{no /\*x\*/ marker}, error.message)
+  end
+
+  def test_has_many_plucks_values
+    topics = Forum::TopicList.call(db, viewer: 1, limit: 200)
+    expected = db.pg.exec("SELECT tt.topic_id, array_agg(tags.name ORDER BY tt.tag_id) FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id GROUP BY 1")
+                 .to_h { |row| [row["topic_id"].to_i, row["array_agg"].delete("{}").split(",")] }
+    topics.each { |topic| assert_equal expected.fetch(topic.id, []), topic.tags }
+  end
+
+  def test_has_many_builds_child_rows_and_handles_repeated_parents
+    q = queries do
+      const_set(:Topics, many("SELECT id, title FROM topics WHERE id = ANY(:ids) UNION ALL SELECT id, title FROM topics WHERE id = 1 ORDER BY id"))
+      const_set(:Posts, many("SELECT topic_id, post_number FROM posts WHERE topic_id = ANY(:topic_ids) ORDER BY post_number LIMIT 4"))
+      self::Topics.has_many :posts, self::Posts, foreign_key: :topic_id
+      const_set(:One, one("SELECT id FROM topics WHERE id = :id").has_many(:posts, self::Posts, foreign_key: :topic_id))
+    end
+    topics = q::Topics.with(:posts).call(db, ids: [1])
+    assert_equal [[1, [1, 2, 3, 4]], [1, [1, 2, 3, 4]]], topics.map { |t| [t.id, t.posts.map(&:post_number)] }
+    assert_equal 4, q::One.with(:posts).call(db, id: 1).posts.size
+    assert_nil q::One.with(:posts).call(db, id: -1)
+  end
+
+  def test_unloaded_associations_raise_instead_of_querying
+    error = assert_raises(Qsql::NotLoaded) { Forum::LatestTopics.call(db, viewer: 1, limit: 1).first.tags }
+    assert_equal "Forum::LatestTopics#tags is not loaded; call it through .with(:tags)", error.message
+  end
+
+  def test_association_mistakes_fail_at_compile
+    q = queries do
+      const_set(:Topics, many("SELECT id FROM topics LIMIT 1"))
+      const_set(:Bad, many("SELECT topic_id FROM posts WHERE topic_id = :topic_id"))
+      self::Topics.has_many :posts, self::Bad, foreign_key: :topic_id
+    end
+    error = assert_raises(Qsql::DefinitionError) { q::Topics.with(:posts).call(db) }
+    assert_match(/Bad needs one array bind for the parent keys, as in = ANY\(:ids\)/, error.message)
+    error = assert_raises(Qsql::DefinitionError) { queries { const_set(:A, many("SELECT 1 AS id")).has_many(:to_h, q::Bad, foreign_key: :topic_id) } }
+    assert_match(/:to_h cannot be an association name/, error.message)
+  end
+end
+
+class SchemaTest < QsqlTest
+  def columns(sql) = queries { const_set(:A, many(sql)) }::A.compile!(db).columns.to_h { |c| [c.name, [c.type, c.nullable]] }
+
+  def test_types_and_nullability_come_from_the_catalog
+    assert_equal({ "id" => ["int4", false], "name" => ["text", true], "created_at" => ["timestamp", false], "n" => ["int4", true] },
+                 columns("SELECT id, name, created_at, trust_level + 1 AS n FROM users"))
+  end
+
+  def test_outer_joins_make_columns_nullable
+    found = columns(<<~SQL)
+      SELECT t.id, tu.last_read_post_number, u.username
+      FROM topics t JOIN users u ON u.id = t.user_id LEFT JOIN topic_users tu ON tu.topic_id = t.id
+    SQL
+    assert_equal [false, true, false], found.values.map(&:last)
+    found = columns("SELECT t.id, u.username FROM topics t RIGHT JOIN users u ON u.id = t.user_id")
+    assert_equal [true, false], found.values.map(&:last)
+    assert_equal [true, true], columns("SELECT t.id, u.username FROM topics t FULL JOIN users u ON u.id = t.user_id").values.map(&:last)
+  end
+
+  def test_aliases_override_nullability
+    found = columns('SELECT count(*) AS "total!", id AS "maybe?" FROM users GROUP BY id')
+    assert_equal({ "total" => ["int8", false], "maybe" => ["int4", true] }, found)
+  end
+
+  def test_columns_need_usable_unique_names
+    assert_match(/column 1 is named "\?column\?"; give it a name with AS/, assert_raises(Qsql::DefinitionError) { columns("SELECT 1") }.message)
+    assert_match(/column id is selected twice/, assert_raises(Qsql::DefinitionError) { columns("SELECT t.id, u.id FROM topics t, users u") }.message)
+    assert_match(/column hash collides with a Ruby method/, assert_raises(Qsql::DefinitionError) { columns("SELECT 1 AS hash") }.message)
+    assert_match(/column to_h collides with a Ruby method/, assert_raises(Qsql::DefinitionError) { columns("SELECT 1 AS to_h") }.message)
+  end
+
+  def test_columns_may_be_ruby_keywords
+    row = queries { const_set(:A, one('SELECT 1 AS "end", 2 AS "class_name", 3 AS "in"')) }::A.call(db)
+    assert_equal [1, 3, { end: 1, class_name: 2, in: 3 }], [row.end, row.in, row.to_h]
+  end
+
+  def test_grouping_sets_and_partitions_keep_columns_nullable
+    assert_equal [true, true], columns("SELECT trust_level, count(*) AS n FROM users GROUP BY ROLLUP (trust_level)").values.map(&:last)
+    db.pg.exec("DROP TABLE IF EXISTS events; CREATE TABLE events (id integer NOT NULL, user_id integer NOT NULL) PARTITION BY RANGE (id);
+                CREATE TABLE events_1 PARTITION OF events FOR VALUES FROM (0) TO (100)")
+    assert_equal [false, true], columns("SELECT u.id, e.user_id FROM users u LEFT JOIN events e ON e.user_id = u.id").values.map(&:last)
+  end
+
+  def test_binds_cannot_be_ruby_keywords
+    error = assert_raises(Qsql::DefinitionError) { columns("SELECT id FROM users WHERE id < :end") }
+    assert_match(/bind :end is a reserved word in Ruby; rename it/, error.message)
+  end
+
+  def test_queries_are_sealed_once_compiled
+    assert_match(/already compiled/, assert_raises(Qsql::DefinitionError) { Forum::UserById.compile!(db).custom_plan }.message)
+  end
+end
+
+class ConnectionTest < QsqlTest
+  def prepared = db.pg.exec("SELECT statement FROM pg_prepared_statements").column_values(0)
+
+  def test_statements_are_prepared_once_and_named_in_the_sql
+    db.pg.exec("DEALLOCATE ALL")
+    Forum::UserById.call(db, id: 1)
+    Forum::UserById.call(db, id: 2)
+    assert_equal ["/* Forum::UserById */ SELECT id, username, name, trust_level, created_at\nFROM users\nWHERE id = $1"], prepared
+  end
+
+  def test_a_lost_prepared_statement_is_prepared_again
+    Forum::UserById.call(db, id: 1)
+    db.pg.exec("DEALLOCATE ALL")
+    assert_equal "user1", Forum::UserById.call(db, id: 1).username
+  end
+
+  def test_custom_plan_queries_are_not_prepared
+    db.pg.exec("DEALLOCATE ALL")
+    assert_equal 5, Forum::TopicPosts.call(db, topic_id: 2, limit: 10).size
+    assert_empty prepared
+  end
+
+  def test_prepare_false_never_prepares
+    plain = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), prepare: false)
+    assert_equal "user1", Forum::UserById.call(plain, id: 1).username
+    assert_equal ["ruby"], Forum::TopicList.call(plain, viewer: 1, limit: 200).find { |t| t.id == 3 }.tags
+    assert_empty plain.pg.exec("SELECT 1 FROM pg_prepared_statements").to_a
+  ensure
+    plain&.pg&.close
+  end
+
+  def test_connect_returns_one_db_per_connection
+    assert_same db, Qsql.connect(db.pg)
+    assert_raises(ArgumentError) { Qsql.connect(db.pg, prepare: false) }
+  end
+
+  def test_a_lost_statement_inside_a_transaction_is_not_retried
+    Forum::UserById.call(db, id: 1)
+    db.pg.exec("DEALLOCATE ALL; BEGIN")
+    assert_raises(PG::InvalidSqlStatementName) { Forum::UserById.call(db, id: 1) }
+  ensure
+    db.pg.exec("ROLLBACK")
+  end
+
+  def test_a_database_with_a_different_schema_is_refused
+    other = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
+    other.pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)")
+    error = assert_raises(Qsql::SchemaMismatch) { Forum::UserById.call(other, id: 1) }
+    assert_match(/Forum::UserById returns \(id int8, username text, .*but was compiled for \(id int4, username text/, error.message)
+    assert_equal "user1", Forum::UserById.call(db, id: 1).username
+  ensure
+    other&.pg&.close
+  end
+
+  def test_describe_reports_errors_and_leaves_the_connection_usable
+    assert_raises(PG::UndefinedColumn) { db.describe("SELECT nope FROM users") }
+    described = db.describe("SELECT id FROM users WHERE id = $1")
+    assert_equal [1, 1, PG::PQTRANS_IDLE], [described.nfields, described.nparams, db.pg.transaction_status]
+  end
+
+  def test_reloaded_queries_replace_the_old_definition_and_reuse_the_prepared_statement
+    before = Qsql.queries.dup
+    reload = lambda do
+      Object.send(:remove_const, :Reloadable) if Object.const_defined?(:Reloadable)
+      Object.const_set(:Reloadable, Module.new { extend Qsql::Queries }).module_eval { const_set(:Tags, value("SELECT count(*) FROM tags")) }
+    end
+    reload.()
+    db.transaction { assert_equal 3, Reloadable::Tags.call(db) }
+    reload.()
+    assert_equal 1, Qsql.queries.count { |query| query.name == "Reloadable::Tags" }
+    db.transaction { assert_equal 3, Reloadable::Tags.call(db) }
+  ensure
+    Object.send(:remove_const, :Reloadable)
+    Qsql.instance_variable_set(:@queries, before)
+  end
+end
+
+class CheckTest < QsqlTest
+  def test_every_example_statement_passes
+    results = Qsql::Check.run(db, seq_scan_rows: 1_000_000)
+    assert_equal [:ok], results.map(&:status).uniq, Qsql::Check.text(results)
+    assert_operator results.size, :>=, 10
+    assert_includes results.map(&:name), "Forum::LatestTopics[by_author]"
+    assert_equal "ok   Forum::UserById  (id int4) -> {id int4, username text, name text?, trust_level int4, created_at timestamp} or nil",
+                 Qsql::Check.text(results).lines.first.chomp
+  end
+
+  def test_failures_carry_the_postgres_hint_and_the_sql_line
+    q = queries do
+      const_set(:Typo, many(<<~SQL))
+        SELECT t.id,
+               t.titel
+        FROM topics t
+      SQL
+    end
+    result = Qsql::Check.run(db, [q::Typo]).first
+    assert_equal :fail, result.status
+    assert_equal "column t.titel does not exist. Perhaps you meant to reference the column \"t.title\".\n       t.titel", result.message
+    assert_equal "42703", result.sqlstate
+    assert_match(%r{\Atest/qsql_test.rb:\d+\z}, result.location)
+  end
+
+  def test_associations_are_checked_even_when_no_load_plan_uses_them
+    q = queries do
+      const_set(:Topics, many("SELECT id FROM topics LIMIT 1"))
+      const_set(:Tags, many("SELECT tag_id FROM topic_tags WHERE topic_id = ANY(:ids)"))
+      self::Topics.has_many :tags, self::Tags, foreign_key: :topic_id
+    end
+    result = Qsql::Check.run(db, [q::Topics]).first
+    assert_equal [:fail, "#{q::Tags.name} does not select topic_id"], [result.status, result.message]
+  end
+
+  def test_sequential_scans_of_big_tables_warn
+    q = queries { const_set(:Scan, many("SELECT id FROM posts WHERE raw = :raw")) }
+    result = Qsql::Check.run(db, [q::Scan], seq_scan_rows: 500).first
+    assert_equal [:warn, "seq scan on posts (~2000 rows)"], [result.status, result.message]
+    assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 5000).first.status
+    q = queries { const_set(:Scan, many("SELECT id FROM posts WHERE raw = :raw").custom_plan) }
+    assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 500).first.status
+  end
+
+  def test_json_describes_every_statement
+    entry = JSON.parse(Qsql::Check.json(Qsql::Check.run(db, [Forum::MarkRead]))).first
+    assert_equal ["Forum::MarkRead", "ok", "value", "prepared"], entry.values_at("name", "status", "arity", "plan")
+    assert_equal [{ "name" => "topic_id", "type" => "int4" }, { "name" => "viewer", "type" => "int4" }, { "name" => "post_number", "type" => "int4" }], entry["params"]
+    assert_equal [{ "name" => "last_read_post_number", "type" => "int4", "nullable" => false }], entry["columns"]
+  end
+
+  def test_cli_checks_and_shows
+    out = StringIO.new
+    assert_equal 0, Qsql::CLI.run(%w[check --seq-scan-rows 1000000 examples/forum.rb], out: out)
+    assert_match(/\d+ statements: \d+ ok\z/, out.string.strip)
+    out = StringIO.new
+    assert_equal 0, Qsql::CLI.run(%w[show Forum::UserById examples/forum.rb], out: out)
+    assert_includes out.string, "Class.new(Qsql::Row) do"
+    assert_includes out.string, "WHERE id = $1"
+    out = StringIO.new
+    assert_equal 0, Qsql::CLI.run(%w[show Forum::LatestTopics[in_category] examples/forum.rb], out: out)
+    assert_includes out.string, "AND t.category_id = $2"
+    out = StringIO.new
+    assert_equal 1, Qsql::CLI.run(%w[check test/qsql_test.rb/missing.rb], out: out)
+    assert_match(%r{\Afail test/qsql_test.rb/missing.rb\n     test/qsql_test.rb/missing.rb: LoadError: cannot load such file}, out.string)
+    assert_equal 1, Qsql::CLI.run(%w[show Nope examples/forum.rb], out: StringIO.new)
+    assert_equal 2, Qsql::CLI.run(%w[check], out: StringIO.new)
+  end
+end

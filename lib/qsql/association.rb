@@ -1,33 +1,45 @@
 # frozen_string_literal: true
 
-module Q
+module Qsql
   # has_many: one extra fixed-shape statement, stitched to its parents by generated code.
   class Association
+    # Child binds, other than the array of keys, that are passed on from the parent's binds.
+    attr_reader :forwarded
+
     def initialize(parent, name, child, key, foreign_key, bind, pluck)
       @parent, @name, @child, @key, @foreign_key, @bind, @pluck = parent, name, child, key, foreign_key, bind, pluck
     end
 
-    def compile!(db)
-      return self if @compiled
+    # parent is the statement being loaded: the query itself or one of its variants.
+    def compile!(db, parent)
+      return self if @forwarded
       @child.compile!(db)
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
-      @parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
-      params = @child.params.map(&:name)
-      @bind ||= params.first if params.size == 1
-      params == [@bind] or fail!("#{@child.label} must take exactly one bind, the array of parent keys (it takes #{params.inspect})")
-      @child.params.first.type.end_with?("[]") or fail!(":#{@bind} in #{@child.label} must be an array; write = ANY(:#{@bind})")
+      parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
+      arrays = @child.params.select { |param| param.type.end_with?("[]") }.map(&:name)
+      @bind ||= arrays.first if arrays.size == 1
+      arrays.include?(@bind) or fail!("#{@child.label} needs one array bind for the parent keys, as in = ANY(:ids); name it with bind: if there are several")
+      forwarded = @child.params.reject { |param| param.name == @bind }
+      missing = forwarded.map(&:name) - parent.params.map(&:name)
+      missing.empty? or fail!("#{@child.label} takes :#{missing.first}, which #{@parent.name} does not; a child can only share its parent's binds")
+      values = @child.params.map { |param| param.name == @bind ? "buckets.keys" : param.name }
       instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-        def load(db, rows)
+        def load(db, rows#{forwarded.map { |param| ", #{param.name}" }.join})
           return if rows.empty?
+          #{Statement.coercions(forwarded).join("\n          ")}
           buckets = {}
-          rows.each { |row| row.#{@name} = (buckets[row.#{@key}] ||= []) }
-          result = db.exec(@child, [buckets.keys])
+          rows.each do |row|
+            key = row.#{@key}
+            row.#{@name} = key.nil? ? [] : (buckets[key] ||= [])
+          end
+          return if buckets.empty?
+          result = db.exec(@child, [#{values.join(', ')}])
           #{stitch}
         ensure
           result&.clear
         end
       RUBY
-      @compiled = true
+      @forwarded = forwarded.map(&:name)
       self
     end
 
@@ -46,14 +58,18 @@ module Q
           i = 0
           count = keys.size
           while i < count
-            buckets[keys[i]] << values[i]
+            (buckets[keys[i]] || stray(keys[i])) << values[i]
             i += 1
           end
         RUBY
       else
         column(@foreign_key)
-        "@child.row_class.load(result).each { |child| buckets[child.#{@foreign_key}] << child }"
+        "@child.row_class.load(result).each { |child| (buckets[child.#{@foreign_key}] || stray(child.#{@foreign_key})) << child }"
       end
+    end
+
+    def stray(key)
+      raise Error, "#{@parent.name}.has_many :#{@name}: #{@child.label} returned #{@foreign_key} #{key.inspect}, which no parent row has as its #{@key}"
     end
 
     def fail!(message)
