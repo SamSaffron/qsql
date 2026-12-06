@@ -6,29 +6,50 @@ require "active_support/notifications"
 
 module Qsql
   module Rails
+    # Rails 8.1 sends DISCARD ALL itself in PostgreSQLAdapter#reset!, even with its
+    # prepared_statements disabled. clear_cache! alone does not reset the frontend.
+    module LifecycleHook
+      def reset!
+        raw = @raw_connection
+        db = raw&.instance_variable_get(:@q_db)
+        value = super
+        db.session_reset! if db && raw.equal?(@raw_connection)
+        value
+      rescue Exception
+        db&.retire!
+        raise
+      end
+
+      def rollback_db_transaction
+        # A finished libpq connection has already rolled back. Rails' retry check
+        # otherwise asks the closed object for transaction_status and masks the root error.
+        super unless @raw_connection&.finished?
+      end
+    end
+    private_constant :LifecycleHook
+
     class Source
-      def initialize(prepare: true, max_prepared: DB::MAX_PREPARED)
-        @options = { prepare:, max_prepared: }.freeze
+      def initialize(prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)
+        @options = { prepare:, max_prepared:, pooler: }.freeze
       end
 
       def with
         adapter = ActiveRecord::Base.lease_connection
-        # This is Rails' public accessor: it materializes lazy transactions and marks the
-        # connection dirty, so Rails cannot retry by silently replacing the session.
+        # A fatal qsql operation can finish the raw connection outside Rails' execution path.
+        # Replace it only on future work, and never restore a transaction on a different session.
+        if adapter.instance_variable_get(:@raw_connection)&.finished?
+          raise PG::ConnectionBad, "qsql connection was lost; leave the Rails transaction before retrying" if adapter.transaction_open?
+          adapter.reconnect!
+        end
+        # Materializes lazy transactions and marks the connection dirty; Rails must not retry
+        # by silently replacing the session after qsql has run anything on it.
         raw = adapter.raw_connection
         db = Qsql.connect(raw, **@options)
-        pid = raw.backend_pid
-        previous_pid = raw.instance_variable_get(:@qsql_rails_backend_pid)
-        if pid != previous_pid
-          # Rails can reconnect by calling PG#reset on the same Ruby object. A new
-          # backend has none of the old session's prepared statements.
-          if previous_pid
-            db.clear_statement_cache!
-          else
-            db.policy = Policy.new(adapter)
-          end
-          raw.instance_variable_set(:@qsql_rails_backend_pid, pid)
+        db.sync_session!
+        unless adapter.is_a?(LifecycleHook)
+          adapter.singleton_class.prepend(LifecycleHook)
         end
+        db.policy ||= Policy.new(adapter)
         yield db
       end
     end
@@ -100,12 +121,13 @@ module Qsql
       config.qsql.query_globs = ["app/queries/**/*.rb"]
       config.qsql.skip_boot = false
       config.qsql.prepare = true
+      config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
       config.qsql.notifications = true
 
       initializer "qsql.source" do |app|
         settings = app.config.qsql
-        Qsql.source = Source.new(prepare: settings.prepare, max_prepared: settings.max_prepared)
+        Qsql.source = Source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
         Qsql::Rails.install_notifications if settings.notifications
       end
 

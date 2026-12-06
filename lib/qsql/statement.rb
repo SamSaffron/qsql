@@ -60,6 +60,7 @@ module Qsql
         @query.seal!
         @compile_input ||= begin
           body, binds = SQL.number_binds(@query.sql_for(@parts))
+          fail!("reset SQL cannot be a query; call db.reset_session!(:discard_all) or db.reset_session!(:deallocate_all) outside a transaction") if SQL.session_reset?(body)
           # The name leads the text, so it shows up in pg_stat_statements and the slow query log.
           @sql = "/* #{label} */ #{body}"
           [@sql, binds, SQL.write_reason(body), "q_#{Digest::SHA1.hexdigest(@sql)[0, 16]}"]

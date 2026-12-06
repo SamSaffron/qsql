@@ -65,7 +65,7 @@ module Qsql
       @subscribers = Qsql.subscribers
       pending = @prepared.dup # speculative LRU; the real cache changes only on acknowledged results
       commands = []
-      @protocol_close = @pg.respond_to?(:send_close_prepared)
+      @tracked_prepares = @db.tracked_prepares?
       sending = nil
       @pg.enter_pipeline_mode
       begin
@@ -81,19 +81,20 @@ module Qsql
         ensure
           drain(commands)
         end
+        @pg.exit_pipeline_mode
+        reconcile_prepared(send_error)
       rescue PG::Error => error
         # A transport failure can prevent Sync from arriving. Do not reuse a partially
         # drained connection or replay any of its writes.
-        @db.clear_statement_cache!
-        @pg.finish unless @pg.finished?
-        unresolved = @entries.find { |item| item.params && !item.result && !item.future.settled? }
-        reject(unresolved, error) if unresolved
-        raise unless @entries.any? { |item| item.future.error }
-      ensure
-        unless @pg.finished? || @pg.status == PG::CONNECTION_BAD
-          @pg.exit_pipeline_mode
-          @db.enforce_max_prepared unless @protocol_close
+        @db.retire!
+        unless @entries.any? { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) } || @sync_error
+          unresolved = @entries.find { |item| item.params && !item.result && !item.future.settled? }
+          raise unless unresolved
+          reject(unresolved, send_error || error)
         end
+      rescue Exception
+        @db.retire!
+        raise
       end
       reject(sending, send_error) if send_error && !sending.future.settled?
       @entries.each { |item| finish(item) }
@@ -123,14 +124,10 @@ module Qsql
       statement = entry.statement
       key = statement.key
       if entry.prepared && !pending.key?(key)
-        # Without a pipelined Close the connection goes over the limit for this batch and is
-        # trimmed with a synchronous Close right after it.
-        while @protocol_close && pending.size >= @db.max_prepared
-          oldest = pending.shift[0]
-          @pg.send_close_prepared(oldest.to_s)
-          commands << [:close, entry, oldest]
-        end
+        # Trim after Sync. PgBouncer also acts on Close before PostgreSQL acknowledges it.
+        @sending_parse = key if @tracked_prepares
         @pg.send_prepare(statement.pg_name, statement.sql)
+        @sending_parse = nil
         commands << [:parse, entry, key]
       end
       if entry.prepared
@@ -156,30 +153,38 @@ module Qsql
         end
         begin
           status = result.result_status
-          break if status == PG::PGRES_PIPELINE_SYNC
+          if status == PG::PGRES_PIPELINE_SYNC
+            raise Error, "pipeline Sync arrived before all command results" unless index == commands.size
+            break
+          end
           command = commands[index]
           if !command && status == PG::PGRES_FATAL_ERROR
             # Deferred constraints can fail on Sync, after every Execute succeeded.
             @sync_error = result_error(result)
             result = nil
+            raise @sync_error if @db.fatal_connection_error?(@sync_error)
             next
           end
           kind, entry, key = command || raise(Error, "unexpected pipeline result #{PG::Result.res_status(status)}")
           index += 1
           case status
           when PG::PGRES_PIPELINE_ABORTED
+            record_uncertain(key) if kind == :parse
             skip(entry, "skipped after #{previous_error}") unless entry.future.settled?
           when PG::PGRES_FATAL_ERROR, PG::PGRES_BAD_RESPONSE
-            @prepared.delete(key) if entry.prepared && kind == :execute && result.error_field(PG::Result::PG_DIAG_SQLSTATE) == "26000"
-            @prepared[key] = false if kind == :parse && result.error_field(PG::Result::PG_DIAG_SQLSTATE) == "42P05"
             error = result_error(result)
             result = nil # the PG exception owns its diagnostic result
+            if kind == :parse
+              record_uncertain(key)
+              @prepared[key] = false if !@tracked_prepares && error.is_a?(PG::DuplicatePstatement)
+            elsif entry.prepared && error.is_a?(PG::InvalidSqlStatementName)
+              @db.forget_missing(key, error)
+            end
             reject(entry, error)
+            raise error if @db.fatal_connection_error?(error)
             previous_error ||= entry.statement.label
           when PG::PGRES_COMMAND_OK, PG::PGRES_TUPLES_OK
-            if kind == :close
-              @prepared.delete(key)
-            elsif kind == :parse
+            if kind == :parse
               @prepared[key] = false
             else
               accept(entry, result, key)
@@ -194,6 +199,21 @@ module Qsql
           result&.clear
         end
       end
+    end
+
+    def record_uncertain(key)
+      (@uncertain ||= []) << key if @tracked_prepares
+    end
+
+    def reconcile_prepared(send_error)
+      record_uncertain(@sending_parse) if @sending_parse
+      @uncertain&.each { |key| @db.close_prepared(key) }
+      @db.enforce_max_prepared
+    rescue PG::Error
+      # An unacknowledged Close cannot justify forgetting a name. If we can't reconcile,
+      # throw away the frontend but never replace the batch's original cause.
+      @db.retire!
+      raise unless send_error || @sync_error || @entries.any? { |item| item.future.error }
     end
 
     def result_error(result)

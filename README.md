@@ -110,7 +110,7 @@ user = Qsql.with { |db| UserQueries::ById.call(db, id: 7) }
 
 Rails lends qsql its current Active Record connection. There is no second pool: queries see the same transaction, session settings, and role or shard switch. Open a Rails transaction with `ActiveRecord::Base.transaction` and call `Qsql.with` inside it. Writes respect Rails' write guard (`while_preventing_writes`, reading roles) before anything is sent, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. qsql decides what is a write from the SQL, not from `one` or `exec`: anything that inserts, updates, deletes, merges or locks rows (`FOR UPDATE`/`FOR SHARE`), including inside a `WITH`, and any statement that does not start with a read such as `SELECT`. `qsql check --json` shows the reason as `writes`. A function that writes behind a `SELECT` cannot be seen; PostgreSQL still refuses it in a read-only transaction.
 
-The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation. With PgBouncer in transaction mode, set `config.qsql.prepare = false` if named prepared statements are not supported.
+The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
 Both boot and the Rake tasks discover `app/queries/**/*.rb`. Set `config.qsql.query_globs` in `config/application.rb` to change that; paths are relative to the app root. For development reloading, keep query files in Rails autoload paths and follow Zeitwerk's naming conventions. Query files should only depend on qsql: no `defined?(Qsql)` guards or `git grep` file lists.
 
@@ -134,6 +134,24 @@ end
 ```
 
 If rack-mini-profiler already patches the `pg` driver, don’t also forward qsql events to it or statements may show up twice. Set `config.qsql.notifications = false` to disable the Rails bridge.
+
+## Behind PgBouncer
+
+Use PgBouncer **1.26.1+** and start with:
+
+```ini
+pool_mode = transaction
+max_prepared_statements = 200
+server_reset_query_always = 0
+```
+
+Keep Rails `prepared_statements: false` in `database.yml` and `config.qsql.prepare = true`. Named prepares need a `pg` build with `close_prepared` (libpq 17+); otherwise use `prepare: false`. On direct PostgreSQL with an older driver, `max_prepared` is a soft limit: reconnect or reset to reclaim names. `db.pooler` exposes the startup version, pool mode and server cache limit. If an older pooler or proxy hides those parameters, use `pooler: :pgbouncer` (`config.qsql.pooler = :pgbouncer` in Rails) for supported transaction pools.
+
+Use `db.reset_session!(:discard_all)` or `db.reset_session!(:deallocate_all)` outside transactions and pipelines. If you reset the raw driver yourself, call `db.session_reset!` immediately after a successful reset on that same connection; don't clear only the Ruby cache. Rails `reset!` is handled automatically. Failed batches are never replayed; if the frontend is lost, get a fresh lease. A backend `26000` can mean a stale physical cache: investigate and recycle the PgBouncer backends (`RECONNECT`), rather than retrying the write.
+
+Watch `SHOW STATS` deltas for `total_client_parse_count`, `total_server_parse_count`, and `total_bind_count`; steady-state server Parses should be low relative to Binds. `db.prepared` lists frontend names; `pg_prepared_statements` shows the physical backend. Don't depend on session temp tables, locks or arbitrary `SET` state across transactions. Prefer a fixed `search_path` per pool; for signature-changing DDL recycle backends and restart qsql so it recompiles its metadata.
+
+Run the integration suite against a disposable PostgreSQL 18 database with `QSQL_TEST_PGBOUNCER=1 bundle exec rake test`. Set `PGBOUNCER_BIN` if the pinned PgBouncer 1.26.1 binary isn't on your `PATH`.
 
 ## Associations
 
@@ -287,7 +305,7 @@ TopicPosts.custom_plan
 
 Use `Forum::TopicPosts.call(db.unprepared, topic_id: 7, limit: 30)` to choose unnamed execution at a call site. `db.unprepared` shares the connection, transaction, and caches; it does not use or evict named plans. Set `prepare: false` on the pool or `Qsql.connect` to default to unnamed everywhere. In PgBouncer transaction mode, use unnamed execution unless named-statement tracking is configured and supported by your driver.
 
-A connection keeps at most 1000 statements prepared, like Rails. Past that, the least recently used one is closed before a new one is prepared. Change the limit with `Qsql.connect(pg, max_prepared: 200)`; `db.prepared` lists what is prepared now. Closing uses libpq 17's protocol-level Close, which pgbouncer understands; with an older libpq qsql sends `DEALLOCATE`, and only while no transaction is open.
+With protocol Close (libpq 17+), a connection keeps up to 1000 statements prepared, like Rails. Past that, qsql closes the least recently used name before preparing a new one. Change the limit with `Qsql.connect(pg, max_prepared: 200)`; `db.prepared` lists the current names.
 
 ## Pipelines
 
@@ -301,7 +319,7 @@ topic_ids.value
 
 Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
 
-A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. When `pg` cannot send Close inside a pipeline (pg 1.6), a batch may take the connection briefly past `max_prepared`; it is trimmed with a protocol Close as soon as the batch ends.
+A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. A batch may briefly exceed `max_prepared`; qsql trims with protocol Close after Sync.
 
 ## Instrumentation
 

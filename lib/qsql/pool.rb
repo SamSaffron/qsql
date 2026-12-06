@@ -56,7 +56,7 @@ module Qsql
     # checkout_timeout is in seconds and limits waiting for a slot, not connecting or running SQL.
     # The factory must return a fresh PG::Connection owned exclusively by the pool, and clean
     # up any socket it opened if it raises. Forking while any pool connection is opening raises Error.
-    def initialize(size:, checkout_timeout:, prepare: true, max_prepared: DB::MAX_PREPARED, &factory)
+    def initialize(size:, checkout_timeout:, prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto, &factory)
       Integer === size && size.positive? or raise ArgumentError, "size must be a positive Integer"
       timeout = Float(checkout_timeout, exception: false)
       timeout && timeout.finite? && timeout >= 0 or raise ArgumentError, "checkout_timeout must be finite and nonnegative"
@@ -64,7 +64,8 @@ module Qsql
       factory or raise ArgumentError, "give Qsql::Pool a block that opens a PG::Connection"
 
       @size, @checkout_timeout = size, timeout
-      @factory, @prepare, @max_prepared = factory, prepare, max_prepared
+      @factory = factory
+      @options = { prepare:, max_prepared:, pooler: }.freeze
       @connections = {} # Includes checked-out, connecting (wrapping), and retiring connections.
       @lock = Mutex.new
       @generation = new_generation
@@ -75,7 +76,8 @@ module Qsql
     # Nested calls on the same thread or fiber get the connection already checked out, as with
     # a Rails lease, so a transaction opened outside also covers the queries inside.
     def with
-      if (held = Thread.current[@held_key]) && !held.pg.finished?
+      if (held = Thread.current[@held_key])
+        raise PG::ConnectionBad, "qsql connection was lost; leave the pool lease before retrying" if held.pg.finished?
         return yield held
       end
       checkout { |db| hold(db) { yield db } }
@@ -96,7 +98,11 @@ module Qsql
                 close(db.pg)
                 db = nil
               end
-              db ||= connect
+              if db
+                db.sync_session!
+              else
+                db = connect
+              end
               return yield db if generation.equal?(@generation) # A connect in progress may have been retired.
             end
           end
@@ -152,7 +158,7 @@ module Qsql
         pg = raw
         @connections[pg] = true
         usable?(pg) or raise PG::ConnectionBad, "the pool's factory returned a connection that isn't ready"
-        db = Qsql.connect(pg, prepare: @prepare, max_prepared: @max_prepared)
+        db = Qsql.connect(pg, **@options)
       end
     ensure
       close(pg) if pg && !db
@@ -203,6 +209,7 @@ module Qsql
         pg.finish # PQfinish can now only see the inert descriptor (or none).
       end
       @connections.clear
+      Thread.current[@held_key] = nil
       # Don't put anything on queues or take locks inherited from threads that no longer exist.
       @lock = Mutex.new
       @generation = new_generation

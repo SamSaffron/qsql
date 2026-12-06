@@ -38,12 +38,14 @@ module Qsql
     def register(query) = LOCK.synchronize { @queries << query }
 
     # Wrap a PG::Connection. Returns the same Qsql::DB for the same connection.
-    def connect(pg, prepare: true, max_prepared: DB::MAX_PREPARED)
-      db = pg.instance_variable_get(:@q_db) || LOCK.synchronize do
-        pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare:, max_prepared:))
+    def connect(pg, prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)
+      db = pg.instance_variable_get(:@q_db)
+      unless db
+        candidate = DB.new(pg, prepare:, max_prepared:, pooler:)
+        db = LOCK.synchronize { pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, candidate) }
       end
-      db.prepare? == prepare && db.max_prepared == max_prepared or
-        raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}, max_prepared: #{db.max_prepared}"
+      db.prepare? == prepare && db.max_prepared == max_prepared && db.pooler_setting == pooler or
+        raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}, max_prepared: #{db.max_prepared}, pooler: #{db.pooler_setting.inspect}"
       db
     end
 

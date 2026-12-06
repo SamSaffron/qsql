@@ -69,6 +69,12 @@ module Qsql
       nil
     end
 
+    # Session control must use a separate, synchronous boundary, not a named statement.
+    def self.session_reset?(sql)
+      sql.gsub(TOKEN) { $~[:line] || $~[:block] ? " " : $& }
+        .match?(/\A[\s;]*(?:DISCARD|DEALLOCATE(?:\s+PREPARE)?)\s+ALL[\s;]*\z/i)
+    end
+
     # Turn :name into $1, $2 ... => [sql, [names]]
     def self.number_binds(sql)
       names = []

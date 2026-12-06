@@ -8,17 +8,22 @@ module Qsql
     # Like Rails' statement_limit.
     MAX_PREPARED = 1000
 
-    attr_reader :pg, :types, :max_prepared
+    Pooler = Data.define(:version, :pool_mode, :max_prepared_statements)
+    RESET_COMMANDS = { discard_all: "DISCARD ALL", deallocate_all: "DEALLOCATE ALL" }.freeze
+
+    attr_reader :pg, :types, :max_prepared, :pooler_setting
 
     # prepare: false never creates named prepared statements: every call is parsed and planned again.
-    # max_prepared: at most this many named statements stay prepared on the connection. The least
-    # recently used one is closed to make room for a new one.
-    def initialize(pg, prepare: true, max_prepared: MAX_PREPARED)
+    # max_prepared: cap the named statements with protocol Close; otherwise keep names until reset.
+    def initialize(pg, prepare: true, max_prepared: MAX_PREPARED, pooler: :auto)
       Integer === max_prepared && max_prepared.positive? or raise ArgumentError, "max_prepared must be a positive Integer, got #{max_prepared.inspect}"
       @pg = pg
-      @prepare = prepare
+      @prepare = @named_enabled = prepare
       @max_prepared = max_prepared
-      @state = {} # connection-wide policy and pipeline ownership, shared by both views
+      @pooler_setting = pooler
+      %i[auto direct pgbouncer].include?(pooler) or raise ArgumentError, "pooler must be :auto, :direct or :pgbouncer"
+      @state = {} # connection-wide policy, frontend identity and pipeline ownership, shared by both views
+      detect_session
       @types = Types.for(pg)
       @checked = {}  # unnamed statements whose result columns this connection has checked
       @prepared = {} # named statements on the server, least recently used first
@@ -32,13 +37,60 @@ module Qsql
       @unprepared ||= dup.tap { |db| db.instance_variable_set(:@prepare, false) }
     end
 
-    # A connection source that resets an existing PG::Connection can drop its server-side state.
-    def clear_statement_cache!
+    def pooler = @state[:pooler]
+    def tracked_prepares?
+      info = pooler
+      info && info.pool_mode != "session"
+    end
+
+    # Reset SQL must run by itself, not in a pipeline or a multi-command string.
+    def reset_session!(command = :discard_all)
+      sql = RESET_COMMANDS.fetch(command) { raise ArgumentError, "use :discard_all or :deallocate_all" }
+      !@state[:pipeline] && @pg.transaction_status == PG::PQTRANS_IDLE && @pg.pipeline_status == PG::PQ_PIPELINE_OFF or
+        raise Error, "reset the session outside a transaction or pipeline"
+      begin
+        @pg.exec(sql).clear
+        session_reset!
+      rescue Exception
+        retire!
+        raise
+      end
+    end
+
+    # Notification for a connection owner: call only AFTER a successful DISCARD ALL,
+    # DEALLOCATE ALL or driver reset on this exact frontend. It does not run any SQL.
+    def session_reset!
+      @prepared.clear
+      @checked.clear
+      detect_session
+      nil
+    rescue StandardError
+      retire!
+      raise
+    end
+
+    # libpq's startup PID/cancel key identifies the frontend, not a PgBouncer backend.
+    # Sources check it on lease, never on each query.
+    def sync_session!
+      session_reset! if @state[:frontend_pid] != @pg.backend_pid
+    end
+
+    def retire!
+      @pg.finish unless @pg.finished?
+    ensure
       @prepared.clear
       @checked.clear
     end
 
+    # Close first: a frontend name can outlive a failed/skipped PostgreSQL Parse.
+    def close_prepared(key)
+      @pg.close_prepared(key.to_s).clear
+      @prepared.delete(key)
+    end
+
     # Source-specific rules. Only writes and server read-only errors consult these.
+    def policy = @state[:policy]
+
     def policy=(policy)
       @state[:policy] = policy
     end
@@ -64,9 +116,12 @@ module Qsql
           @prepared[key] = true
           begin
             @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
-          rescue PG::InvalidSqlStatementName
-            @prepared.delete(key)
-            raise unless @pg.transaction_status == PG::PQTRANS_IDLE
+          rescue PG::InvalidSqlStatementName => error
+            forget_missing(key, error)
+            raise if tracked_prepares? || statement.write? || @pg.transaction_status != PG::PQTRANS_IDLE
+            # Only retry an idle direct read if the Bind really could not find its statement.
+            # SQL (including functions) can itself raise 26000; never replay that execution.
+            raise unless missing_prepared?(statement)
             return first_exec(statement, params)
           end
         else
@@ -84,6 +139,31 @@ module Qsql
       translated = translate_error(error)
       raise if translated.equal?(error)
       raise translated
+    rescue PG::Error => error
+      retire! if fatal_connection_error?(error)
+      raise
+    end
+
+    def fatal_connection_error?(error)
+      error.is_a?(PG::ConnectionBad) || error.is_a?(PG::ProtocolViolation) || @pg.finished? || @pg.status == PG::CONNECTION_BAD ||
+        %w[FATAL PANIC].include?(error.result&.error_field(PG::Result::PG_DIAG_SEVERITY_NONLOCALIZED))
+    end
+
+    # Don't forget a pooler alias just because the physical server reported 26000.
+    def forget_missing(key, error)
+      if !tracked_prepares? && error.result&.error_field(PG::Result::PG_DIAG_SOURCE_FUNCTION) == "FetchPreparedStatement" &&
+          !error.result.error_field(PG::Result::PG_DIAG_CONTEXT)
+        @prepared.delete(key)
+      end
+    end
+
+    private def missing_prepared?(statement)
+      return false if @prepared.key?(statement.key)
+      @pg.describe_prepared(statement.pg_name).clear
+      @prepared[statement.key] = true
+      false
+    rescue PG::InvalidSqlStatementName
+      true
     end
 
     private def instrumented_exec(statement, params, subscribers)
@@ -135,7 +215,9 @@ module Qsql
         committed = true
         value
       ensure
-        @pg.exec("ROLLBACK").clear unless committed || @pg.transaction_status == PG::PQTRANS_IDLE
+        unless committed || @pg.finished? || @pg.status == PG::CONNECTION_BAD || @pg.transaction_status == PG::PQTRANS_IDLE
+          @pg.exec("ROLLBACK").clear
+        end
       end
     end
 
@@ -144,28 +226,28 @@ module Qsql
     def describe(sql)
       results = []
       @pg.enter_pipeline_mode
-      begin
-        @pg.send_prepare("", sql)
-        @pg.send_describe_prepared("")
-        @pg.pipeline_sync
-        loop do
-          unless (result = @pg.get_result)
-            raise PG::ConnectionBad, @pg.error_message if @pg.status == PG::CONNECTION_BAD
-            next
-          end
-          break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
-          results << result
+      @pg.send_prepare("", sql)
+      @pg.send_describe_prepared("")
+      @pg.pipeline_sync
+      loop do
+        unless (result = @pg.get_result)
+          raise PG::ConnectionBad, @pg.error_message if @pg.status == PG::CONNECTION_BAD
+          next
         end
-      ensure
-        @pg.exit_pipeline_mode if @pg.status != PG::CONNECTION_BAD
+        break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
+        results << result
       end
+      @pg.exit_pipeline_mode
       failed = results.find { |result| result.result_status == PG::PGRES_FATAL_ERROR }
       described = results.pop unless failed
       results.each { |result| result.clear unless result.equal?(failed) }
       failed&.check # raises, and the error keeps its result for the checker to read
       described
-    rescue PG::ConnectionBad
-      results.each(&:clear)
+    rescue PG::Error => error
+      if fatal_connection_error?(error) || @pg.pipeline_status != PG::PQ_PIPELINE_OFF
+        results.each { |result| result.clear unless result.equal?(error.result) || result.cleared? }
+        retire!
+      end
       raise
     end
 
@@ -174,6 +256,7 @@ module Qsql
     def catalog(sql, params = [])
       # Without params this is the simple protocol, which EXPLAIN (GENERIC_PLAN) needs for its $1.
       result = params.empty? ? @pg.exec(sql) : @pg.exec_params(sql, params)
+      session_reset! if result.cmd_status == "DISCARD ALL" || result.cmd_status == "DEALLOCATE ALL"
       result.type_map = STRINGS
       result.values
     ensure
@@ -181,6 +264,26 @@ module Qsql
     end
 
     private
+
+    def detect_session
+      @state[:frontend_pid] = @pg.backend_pid
+      version = @pg.parameter_status("pgbouncer.version") unless @pooler_setting == :direct
+      @state[:pooler] = if version || @pooler_setting == :pgbouncer
+        limit = @pg.parameter_status("pgbouncer.max_prepared_statements")
+        Pooler.new(version&.freeze, @pg.parameter_status("pgbouncer.pool_mode")&.freeze, limit&.to_i)
+      end
+      if @named_enabled && tracked_prepares?
+        if pooler.pool_mode == "statement"
+          raise Error, "PgBouncer statement pooling is not supported for named prepares; use pool_mode=transaction or prepare: false"
+        end
+        if pooler.max_prepared_statements == 0
+          raise Error, "PgBouncer named prepares are disabled; set max_prepared_statements > 0 or use prepare: false"
+        end
+        unless @pg.respond_to?(:close_prepared)
+          raise Error, "PgBouncer named prepares need pg with protocol close_prepared (libpq 17+); upgrade pg or use prepare: false"
+        end
+      end
+    end
 
     # The first call on this connection prepares the statement and checks that this database returns
     # the columns the statement was compiled for. So does the first call after it was evicted.
@@ -203,46 +306,39 @@ module Qsql
       result.type_map = statement.result_map
       (named ? @prepared : @checked)[statement.key] = true
       result
-    rescue PG::InvalidSqlStatementName
-      @prepared.delete(statement.key) if named
-      raise
-    rescue StandardError
+    rescue StandardError => error
       result&.clear
+      forget_missing(statement.key, error) if named && error.is_a?(PG::InvalidSqlStatementName)
       raise
     end
 
-    # Close least recently used statements until a new one fits. libpq 17's protocol-level Close is
-    # not an error for a statement the server already lost, works inside a transaction, and is what
-    # pgbouncer 1.21+ tracks. SQL DEALLOCATE is none of those, so without Close a connection inside a
-    # transaction goes over the limit until it is idle again.
+    # Only protocol Close updates both PostgreSQL and PgBouncer namespaces. With an older pg
+    # on direct PostgreSQL the limit is soft; never substitute SQL DEALLOCATE name.
     def make_room = trim_prepared(@max_prepared - 1)
 
     # Close least recently used statements until at most keep remain (only while that is safe).
     def trim_prepared(keep = @max_prepared)
-      while @prepared.size > keep
-        if @pg.respond_to?(:close_prepared)
-          @pg.close_prepared(@prepared.shift[0].to_s).clear
-        elsif @pg.transaction_status == PG::PQTRANS_IDLE
-          name = @prepared.shift[0].to_s
-          begin
-            @pg.exec("DEALLOCATE #{@pg.quote_ident(name)}").clear
-          rescue PG::InvalidSqlStatementName
-            # Already gone (a reset or a pooler); nothing to free.
-          end
-        else
-          break
-        end
-      end
+      return if @prepared.size <= keep || !@pg.respond_to?(:close_prepared)
+      close_prepared(@prepared.each_key.first) while @prepared.size > keep
     end
 
     def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{@types.name(oid)}" }.join(', ')})"
 
     def prepare(statement)
       @pg.prepare(statement.pg_name, statement.sql).clear
-    rescue PG::DuplicatePstatement
-      # It is already there: the name is a digest of the SQL. Inside a transaction the error
-      # aborted it, so let the caller see that.
-      raise unless @pg.transaction_status == PG::PQTRANS_IDLE
+    rescue PG::Error => error
+      if tracked_prepares? && !fatal_connection_error?(error)
+        # PgBouncer registered the alias before PostgreSQL tried to parse the SQL.
+        begin
+          close_prepared(statement.key)
+        rescue PG::Error
+          retire!
+        end
+      elsif error.is_a?(PG::DuplicatePstatement) && @pg.transaction_status == PG::PQTRANS_IDLE
+        # Direct session: the name is a digest of the SQL, so an existing name is safe to bind.
+        return
+      end
+      raise
     end
 
   end
