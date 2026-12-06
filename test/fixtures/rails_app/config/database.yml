@@ -1,6 +1,7 @@
 development:
   primary:
     adapter: postgresql
+    prepared_statements: <%= ENV["QSQL_RAILS_DISABLE_PREPARES"] != "1" %>
     <% if ENV["QSQL_RAILS_TEST_DB_URL"] %>
     url: <%= ENV["QSQL_RAILS_TEST_DB_URL"].to_json %>
     <% end %>
@@ -13,6 +14,7 @@ development:
     schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>
   alternate:
     adapter: postgresql
+    prepared_statements: <%= ENV["QSQL_RAILS_DISABLE_PREPARES"] != "1" %>
     <% if ENV["QSQL_RAILS_TEST_DB_URL"] %>
     url: <%= ENV["QSQL_RAILS_TEST_DB_URL"].to_json %>
     <% end %>

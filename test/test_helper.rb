@@ -8,17 +8,23 @@ require_relative "../examples/seed"
 
 # Needs a PostgreSQL: eval "$(bin/pg start)" or set DATABASE_URL.
 # Everything happens in a schema called qsql_test. Nothing outside it is touched.
+require_relative "pgbouncer_helper"
 connect = -> { ENV["DATABASE_URL"] ? PG.connect(ENV["DATABASE_URL"]) : PG.connect }
-ENV["PGOPTIONS"] = Forum.seed(connect.(), schema: "qsql_test", users: 50, topics: 200, posts_per_topic: 5)
-setup = connect.()
-setup.exec("SET client_min_messages = warning; DROP TYPE IF EXISTS mood CASCADE; CREATE TYPE mood AS ENUM ('ok', 'sad')")
-setup.close
+seeding = connect.()
+ENV["PGOPTIONS"] = Forum.seed(seeding, schema: "qsql_test", users: 50, topics: 200, posts_per_topic: 5)
+seeding.exec("SET client_min_messages = warning; DROP TYPE IF EXISTS mood CASCADE; CREATE TYPE mood AS ENUM ('ok', 'sad')").clear
+if ENV["QSQL_TEST_PGBOUNCER"] && (url = TestPgBouncer.start(seeding))
+  ENV["DATABASE_URL"] = url
+  ENV["PGSSLMODE"] = "disable"
+end
+seeding.close
 DB = Qsql.connect(connect.())
-DB.pg.exec("SET client_min_messages = warning")
-DB.pg.exec("SELECT current_schema()").getvalue(0, 0) == "qsql_test" or abort "tests must run in the qsql_test schema"
+DB.pg.exec("SET client_min_messages = warning").clear
+DB.pg.exec("SELECT current_schema()") { |result| result.getvalue(0, 0) == "qsql_test" } or abort "tests must run in the qsql_test schema"
 
 class QsqlTest < Minitest::Test
   def db = DB
+  def pooled? = !!TestPgBouncer.url
 
   # Define throwaway queries without leaving them in the global registry.
   def queries(&block)

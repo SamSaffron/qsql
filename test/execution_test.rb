@@ -30,7 +30,7 @@ class ExecutionTest < QsqlTest
     before = root.prepared
     assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(plain, user_id: 5)
     assert_equal before, plain.prepared
-    assert_equal before, pg.exec("SELECT name FROM pg_prepared_statements").column_values(0)
+    assert_equal before, pg.exec("SELECT name FROM pg_prepared_statements").column_values(0) unless pooled?
     plain.transaction do |leased|
       assert_same plain, leased
       assert_equal 1, Forum::RenameUser.call(plain, id: 1, name: "On the same connection")

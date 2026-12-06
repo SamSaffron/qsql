@@ -26,3 +26,36 @@ jobs:
           ruby-version: "3.4"
           bundler-cache: true
       - run: bundle exec rake test
+  pgbouncer:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: qsql
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/qsql
+      BUNDLE_WITHOUT: bench
+      QSQL_TEST_PGBOUNCER: required
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Install PgBouncer 1.26.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libevent-dev pkg-config
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://www.pgbouncer.org/downloads/files/1.26.1/pgbouncer-1.26.1.tar.gz
+          echo '00886a2994b4844cd37110970df777772cfc42a74c400522c82fba509a3f42d9  pgbouncer-1.26.1.tar.gz' | sha256sum -c
+          tar xzf pgbouncer-1.26.1.tar.gz
+          cd pgbouncer-1.26.1
+          ./configure --without-openssl
+          make -j2 pgbouncer
+          echo "PGBOUNCER_BIN=$PWD/pgbouncer" >> "$GITHUB_ENV"
+      - run: bundle exec rake test

@@ -6,6 +6,7 @@ require "json"
 require "open3"
 require "pg"
 require "tmpdir"
+require_relative "test_helper" if ENV["QSQL_TEST_PGBOUNCER"]
 
 class QsqlRailsTest < Minitest::Test
   FIXTURE = File.expand_path("fixtures/rails_app", __dir__)
@@ -23,6 +24,7 @@ class QsqlRailsTest < Minitest::Test
     FileUtils.cp_r("#{FIXTURE}/.", @root)
     @env = { "RAILS_ENV" => "development", "QSQL_RAILS_TEST_SCHEMA" => @schema,
              "QSQL_RAILS_TEST_DB_URL" => ENV["DATABASE_URL"], "DATABASE_URL" => nil,
+             "QSQL_RAILS_DISABLE_PREPARES" => ("1" if defined?(TestPgBouncer) && TestPgBouncer.url),
              "QSQL_SKIP_BOOT" => nil, "QSQL_RAILS_TEST_SKIP_BOOT" => nil }
   end
 
@@ -98,6 +100,51 @@ class QsqlRailsTest < Minitest::Test
           assert_empty db.prepared
           assert_equal "primary", ItemQueries::First.call(db)
         end
+      end
+    RUBY
+  end
+
+  def test_reset_clears_qsql_on_same_frontend_even_with_rails_prepares_off
+    boot <<~RUBY, "QSQL_RAILS_DISABLE_PREPARES" => "1"
+      adapter = ActiveRecord::Base.lease_connection
+      refute adapter.prepared_statements?
+      db = Qsql.with { |connection| connection }
+      assert_equal "primary", ItemQueries::First.call(db)
+      refute_empty db.prepared
+      pid = db.pg.backend_pid
+      adapter.reset!
+      assert_same db.pg, adapter.raw_connection
+      assert_equal pid, db.pg.backend_pid
+      assert_empty db.prepared
+      assert_equal "primary", ItemQueries::First.call(db)
+    RUBY
+  end
+
+  def test_rails_preserves_the_batch_error_if_a_retired_frontend_ends_the_transaction
+    skip "requires tracked PgBouncer aliases" unless defined?(TestPgBouncer) && TestPgBouncer.url
+    boot <<~RUBY
+      module FailureQueries
+        extend Qsql::Queries
+        Divide = value("SELECT 9 / :n::int AS n")
+        Later = value("SELECT 2 AS n")
+      end
+      old_pid = nil
+      error = assert_raises(Qsql::PipelineError) do
+        ActiveRecord::Base.transaction do
+          Qsql.with do |db|
+            old_pid = db.pg.backend_pid
+            ItemQueries::Insert.call(db, label: "not committed")
+            db.pg.define_singleton_method(:close_prepared) { |*| raise PG::Error, "test Close failure" }
+            db.pipeline { |p| p.call(FailureQueries::Divide, n: 0); p.call(FailureQueries::Later) }
+          end
+        end
+      end
+      assert_instance_of PG::DivisionByZero, error.cause
+      Qsql.with do |db|
+        refute_equal old_pid, db.pg.backend_pid
+        assert_empty db.prepared
+        assert_equal [["1"]], db.catalog("SELECT count(*) FROM widgets")
+        assert_equal "primary", ItemQueries::First.call(db)
       end
     RUBY
   end

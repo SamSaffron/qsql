@@ -375,31 +375,48 @@ class SchemaTest < QsqlTest
 end
 
 class ConnectionTest < QsqlTest
-  def prepared = db.pg.exec("SELECT statement FROM pg_prepared_statements").column_values(0)
+  def prepared
+    pooled? ? db.prepared : db.pg.exec("SELECT statement FROM pg_prepared_statements").column_values(0)
+  end
 
   # These tests drop statements behind qsql's back on the shared connection. Inside a later test's
   # transaction a stale one is (correctly) not re-prepared, so leave both sides empty and in step.
   def teardown
     db.pg.exec("ROLLBACK") unless db.pg.transaction_status == PG::PQTRANS_IDLE
-    db.pg.exec("DEALLOCATE ALL")
-    db.clear_statement_cache!
+    db.reset_session!(:deallocate_all)
   end
 
   def test_statements_are_prepared_once_and_named_in_the_sql
-    db.pg.exec("DEALLOCATE ALL")
+    db.reset_session!(:deallocate_all)
     Forum::UserById.call(db, id: 1)
     Forum::UserById.call(db, id: 2)
+    return assert_equal [Forum::UserById.pg_name], prepared if pooled?
     assert_equal ["/* Forum::UserById */ SELECT id, username, name, trust_level, created_at\nFROM users\nWHERE id = $1"], prepared
   end
 
   def test_a_lost_prepared_statement_is_prepared_again
     Forum::UserById.call(db, id: 1)
-    db.pg.exec("DEALLOCATE ALL")
+    db.pg.exec("DEALLOCATE ALL").clear
+    db.session_reset! if pooled? # an explicit reset clears the frontend namespace too
     assert_equal "user1", Forum::UserById.call(db, id: 1).username
   end
 
+  def test_session_reset_sql_cannot_be_declared_as_a_query
+    q = queries { const_set(:Reset, exec("/* reset */ DEALLOCATE PREPARE ALL;")) }
+    assert_match(/db.reset_session!/, assert_raises(Qsql::DefinitionError) { q::Reset.call(db) }.message)
+  end
+
+  def test_a_lost_direct_write_is_not_replayed
+    skip "requires direct PostgreSQL's missing Bind error (see PgBouncerTest)" if pooled?
+    q = queries { const_set(:Write, exec("UPDATE users SET username = username WHERE id = :id")) }
+    assert_equal 1, q::Write.call(db, id: 1)
+    db.pg.exec("DEALLOCATE ALL").clear
+    assert_raises(PG::InvalidSqlStatementName) { q::Write.call(db, id: 1) }
+    assert_equal 1, q::Write.call(db, id: 1)
+  end
+
   def test_custom_plan_queries_are_not_prepared
-    db.pg.exec("DEALLOCATE ALL")
+    db.reset_session!(:deallocate_all)
     assert_equal 5, Forum::TopicPosts.call(db, topic_id: 2, limit: 10).size
     assert_empty prepared
   end
@@ -408,7 +425,8 @@ class ConnectionTest < QsqlTest
     plain = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), prepare: false)
     assert_equal "user1", Forum::UserById.call(plain, id: 1).username
     assert_equal ["ruby"], Forum::TopicList.call(plain, viewer: 1, limit: 200).find { |t| t.id == 3 }.tags
-    assert_empty plain.pg.exec("SELECT 1 FROM pg_prepared_statements").to_a
+    assert_empty plain.prepared
+    assert_empty plain.pg.exec("SELECT 1 FROM pg_prepared_statements").to_a unless pooled?
   ensure
     plain&.pg&.close
   end
@@ -427,10 +445,10 @@ class ConnectionTest < QsqlTest
     Forum::UserById.call(small, id: 2)                       # now the most recently used
     Forum::TagNames.call(small, topic_ids: [1])              # evicts TopicIdsByAuthor
     assert_equal names.(Forum::UserById, Forum::TagNames), small.prepared
-    assert_equal small.prepared.sort, on_server.()
+    assert_equal small.prepared.sort, on_server.() unless pooled?
     assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(small, user_id: 5) # prepared again
     assert_equal names.(Forum::TagNames, Forum::TopicIdsByAuthor), small.prepared
-    assert_equal small.prepared.sort, on_server.()
+    assert_equal small.prepared.sort, on_server.() unless pooled?
   ensure
     small&.pg&.close
   end
@@ -438,7 +456,7 @@ class ConnectionTest < QsqlTest
   def test_eviction_inside_a_transaction_leaves_it_usable
     small = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), max_prepared: 1)
     Forum::UserById.call(small, id: 1)
-    small.pg.exec("DEALLOCATE ALL") # the server lost it; closing it anyway is not an error
+    small.pg.exec("DEALLOCATE ALL").clear unless pooled? # direct Close tolerates an already-missing name
     small.transaction do
       assert_equal [4, 54, 104, 154], Forum::TopicIdsByAuthor.call(small, user_id: 5)
       assert_equal "user1", Forum::UserById.call(small, id: 1).username
@@ -449,7 +467,8 @@ class ConnectionTest < QsqlTest
     small&.pg&.close
   end
 
-  def test_without_protocol_close_eviction_waits_for_an_idle_connection
+  def test_without_protocol_close_direct_connections_keep_their_names
+    skip "tracked PgBouncer requires protocol Close (covered by PgBouncerTest)" if pooled?
     small = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), max_prepared: 1)
     small.pg.define_singleton_method(:respond_to?) { |name, *rest| name != :close_prepared && super(name, *rest) }
     on_server = -> { small.pg.exec("SELECT count(*) FROM pg_prepared_statements").getvalue(0, 0).to_i }
@@ -459,7 +478,7 @@ class ConnectionTest < QsqlTest
       assert_equal 2, on_server.() # over the limit rather than risk the transaction
     end
     Forum::TagNames.call(small, topic_ids: [1])
-    assert_equal [1, 1], [small.prepared.size, on_server.()]
+    assert_equal [3, 3], [small.prepared.size, on_server.()]
   ensure
     small&.pg&.close
   end
@@ -470,18 +489,22 @@ class ConnectionTest < QsqlTest
   end
 
   def test_a_lost_statement_inside_a_transaction_is_not_retried
+    skip "requires direct PostgreSQL's missing Bind error (see PgBouncerTest)" if pooled?
     Forum::UserById.call(db, id: 1)
     db.pg.exec("DEALLOCATE ALL; BEGIN")
     assert_raises(PG::InvalidSqlStatementName) { Forum::UserById.call(db, id: 1) }
   ensure
-    db.pg.exec("ROLLBACK")
+    db.pg.exec("ROLLBACK") unless pooled?
   end
 
   def test_a_database_with_a_different_schema_is_refused
+    query = pooled? ? queries { const_set(:MismatchedLookup, one(Forum::UserById.sql_for([]))) }::MismatchedLookup : Forum::UserById
+    query.compile!(db)
     other = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
-    other.pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)")
-    error = assert_raises(Qsql::SchemaMismatch) { Forum::UserById.call(other, id: 1) }
-    assert_match(/Forum::UserById returns \(id int8, username text, .*but was compiled for \(id int4, username text/, error.message)
+    other.pg.exec("BEGIN").clear if pooled? # pin the backend holding the temporary table
+    other.pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)").clear
+    error = assert_raises(Qsql::SchemaMismatch) { query.call(other, id: 1) }
+    assert_match(/#{query.label} returns \(id int8, username text, .*but was compiled for \(id int4, username text/, error.message)
     assert_equal "user1", Forum::UserById.call(db, id: 1).username
   ensure
     other&.pg&.close

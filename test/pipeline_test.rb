@@ -12,7 +12,9 @@ class PipelineTest < QsqlTest
     @pg.close if @pg && !@pg.finished?
   end
 
-  def on_server = @pg.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
+  def prepared_names
+    pooled? ? @batch_db.prepared.sort : @pg.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
+  end
 
   def test_first_execution_prepares_checks_and_runs_with_one_sync
     query = Forum::UserById.compile!(db)
@@ -25,7 +27,7 @@ class PipelineTest < QsqlTest
     end
     assert_equal 1, syncs
     assert_equal %w[user1 user2], [first.value.username, second.value.username]
-    assert_equal [query.pg_name], on_server
+    assert_equal [query.pg_name], prepared_names
     assert_equal [query.pg_name], @batch_db.prepared
   end
 
@@ -40,11 +42,11 @@ class PipelineTest < QsqlTest
       end
       assert_equal [2, 5], a.value
       assert_nil b.value
-      assert_empty on_server
+      assert_empty prepared_names
       assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
       rows = @batch_db.pipeline { |p| p.call(Forum::TopicPosts, topic_id: 2, limit: 2) }.value
       assert_equal [1, 2], rows.map(&:post_number)
-      assert_empty on_server
+      assert_empty prepared_names
     end
   end
 
@@ -66,12 +68,12 @@ class PipelineTest < QsqlTest
     assert_equal 3, futures[0].value
     assert_same failure, assert_raises(Qsql::PipelineError) { futures[1].value }
     assert_match(/#{q::Other.label}: skipped after #{q::Divide.label}/, assert_raises(Qsql::PipelineSkipped) { futures[2].value }.message)
-    assert_equal [q::Divide.pg_name], on_server
+    assert_equal [q::Divide.pg_name], prepared_names
     assert_equal 7, q::Other.call(@batch_db)
   end
 
   def test_write_counts_and_an_error_leaves_an_explicit_transaction_aborted
-    @pg.exec("CREATE TEMP TABLE pipeline_writes (id int NOT NULL)").clear
+    create_fixture(:pipeline_writes, "id int NOT NULL")
     q = queries { const_set(:Write, exec("INSERT INTO pipeline_writes (id) VALUES (:id)")) }
     @pg.exec("BEGIN").clear
     good = nil
@@ -87,6 +89,8 @@ class PipelineTest < QsqlTest
     @pg.exec("ROLLBACK").clear
     assert_equal "0", @pg.exec("SELECT count(*) FROM pipeline_writes").getvalue(0, 0)
     assert_equal 1, q::Write.call(@batch_db, id: 1)
+  ensure
+    drop_fixture(:pipeline_writes)
   end
 
   def test_eviction_and_repreparation_occur_in_order_inside_a_pipeline_and_transaction
@@ -99,12 +103,12 @@ class PipelineTest < QsqlTest
       end.map(&:value)
       assert_equal ["user1", "support", [4, 54, 104, 154], "user2"], [values[0].username, values[1].first.name, values[2], values[3].username]
       assert_equal [b.pg_name, a.pg_name], @batch_db.prepared
-      assert_equal @batch_db.prepared.sort, on_server
+      assert_equal @batch_db.prepared.sort, prepared_names
       assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
     end
   end
 
-  def test_a_close_skipped_after_an_error_does_not_change_the_cache
+  def test_a_parse_skipped_after_an_error_does_not_change_the_cache
     q = queries { const_set(:Divide, value("SELECT 6 / :divisor::int AS quotient")) }
     q::Divide.call(@batch_db, divisor: 2)
     Forum::UserById.call(@batch_db, id: 1)
@@ -116,24 +120,25 @@ class PipelineTest < QsqlTest
       end
     end
     assert_equal names, @batch_db.prepared
-    assert_equal names.sort, on_server
+    assert_equal names.sort, prepared_names
+    assert_equal "support", Forum::TagNames.call(@batch_db, topic_ids: [1]).first.name
   end
 
-  def test_without_pipelined_close_the_cap_is_restored_right_after_the_batch
-    @pg.define_singleton_method(:respond_to?) { |name, *rest| name != :send_close_prepared && super(name, *rest) }
+  def test_the_cap_is_restored_right_after_the_batch
     Forum::UserById.call(@batch_db, id: 1)
     Forum::TagNames.call(@batch_db, topic_ids: [1])
-    @pg.exec("DEALLOCATE #{@pg.quote_ident(Forum::UserById.pg_name)}").clear # stale name: Close is not an error
+    @pg.exec("DEALLOCATE #{@pg.quote_ident(Forum::UserById.pg_name)}").clear unless pooled? # stale name: Close is not an error
     @batch_db.transaction do
       result = @batch_db.pipeline { |p| p.call(Forum::TopicIdsByAuthor, user_id: 5) }
       assert_equal [4, 54, 104, 154], result.value
       assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
     end
     assert_equal [Forum::TagNames.pg_name, Forum::TopicIdsByAuthor.pg_name], @batch_db.prepared
-    assert_equal @batch_db.prepared.sort, on_server
+    assert_equal @batch_db.prepared.sort, prepared_names
   end
 
   def test_stale_server_names_are_forgotten_without_replaying_the_batch
+    skip "requires direct PostgreSQL's missing Bind error (see PgBouncerTest)" if pooled?
     Forum::UserById.call(@batch_db, id: 1)
     @pg.exec("DEALLOCATE ALL").clear
     error = assert_raises(Qsql::PipelineError) { @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) } }
@@ -143,8 +148,12 @@ class PipelineTest < QsqlTest
   end
 
   def test_first_result_signature_mismatch_is_rejected_in_both_modes
-    query = Forum::UserById.compile!(db)
-    q = queries { const_set(:Fine, value("SELECT 5 AS n")) }
+    q = queries do
+      const_set(:Fine, value("SELECT 5 AS n"))
+      const_set(:MismatchedLookup, one(Forum::UserById.sql_for([])))
+    end
+    query = (pooled? ? q::MismatchedLookup : Forum::UserById).compile!(db)
+    @pg.exec("BEGIN").clear if pooled?
     @pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)").clear
     [@batch_db, @batch_db.unprepared].each do |view|
       fine = nil
@@ -158,6 +167,8 @@ class PipelineTest < QsqlTest
       assert_match(/returns \(id int8,.*compiled for \(id int4/, error.message)
       assert_equal 5, fine.value # the server did not skip it for a client-side signature error
     end
+  ensure
+    @pg.exec("ROLLBACK").clear if pooled? && !@pg.finished?
   end
 
   def test_nested_and_abandoned_pipelines_do_not_execute_the_collecting_blocks_calls
@@ -169,7 +180,7 @@ class PipelineTest < QsqlTest
       end
     end.message)
     assert_raises(Qsql::PipelineSkipped) { future.value }
-    assert_empty on_server
+    assert_empty prepared_names
     assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::TopicList) } }
     assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::UserById, id: "x") } }
     assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::UserById) } }
@@ -178,7 +189,8 @@ class PipelineTest < QsqlTest
   end
 
   def test_a_deferred_constraint_names_the_batch_and_does_not_poison_the_connection
-    @pg.exec("CREATE TEMP TABLE pipeline_deferred (id int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO pipeline_deferred VALUES (1)").clear
+    create_fixture(:pipeline_deferred, "id int UNIQUE DEFERRABLE INITIALLY DEFERRED")
+    @pg.exec("INSERT INTO pipeline_deferred VALUES (1)").clear
     q = queries do
       const_set(:Insert, exec("INSERT INTO pipeline_deferred VALUES (:id)"))
       const_set(:Count, value("SELECT count(*) AS n FROM pipeline_deferred"))
@@ -196,6 +208,8 @@ class PipelineTest < QsqlTest
     assert_equal 2, count.value
     assert_equal 1, q::Count.call(@batch_db)
     assert_equal PG::PQTRANS_IDLE, @pg.transaction_status
+  ensure
+    drop_fixture(:pipeline_deferred)
   end
 
   def test_a_connection_lost_in_the_batch_is_not_reused_or_replayed
@@ -233,5 +247,18 @@ class PipelineTest < QsqlTest
     assert_equal [1, 2], events.map(&:rows)
   ensure
     Qsql.unsubscribe(callback) if callback
+  end
+
+  private
+
+  # These tests need objects that outlive a Sync/transaction boundary.
+  def create_fixture(name, columns)
+    @pg.exec("CREATE #{'TEMP ' unless pooled?}TABLE #{name} (#{columns})").clear
+  end
+
+  def drop_fixture(name)
+    return unless pooled? && !@pg.finished?
+    @pg.exec("ROLLBACK").clear unless @pg.transaction_status == PG::PQTRANS_IDLE
+    @pg.exec("DROP TABLE IF EXISTS #{name}").clear
   end
 end

@@ -4,6 +4,7 @@ require "minitest/autorun"
 require "qsql"
 require "qsql/pool"
 require "timeout"
+require_relative "test_helper" if ENV["QSQL_TEST_PGBOUNCER"]
 
 class PoolTest < Minitest::Test
   # No seeded tables; this file can run independently of test_helper.
@@ -111,8 +112,13 @@ class PoolTest < Minitest::Test
       db
     end
 
-    killer = connect
-    killer.exec_params("SELECT pg_terminate_backend($1)", [first.pg.backend_pid]).clear
+    if first.pooler
+      # Simulate an uncoordinated client reset: PgBouncer treats the next unknown Bind as fatal.
+      first.pg.exec("DEALLOCATE ALL").clear
+    else
+      killer = connect
+      killer.exec_params("SELECT pg_terminate_backend($1)", [first.pg.backend_pid]).clear
+    end
     attempts = 0
     assert_raises(PG::Error) do
       p.with do |db|
@@ -129,6 +135,23 @@ class PoolTest < Minitest::Test
     end
   ensure
     killer&.finish
+  end
+
+  def test_libpq_reset_of_a_leased_driver_invalidates_cache_on_next_checkout
+    p = pool
+    owner = Module.new
+    query = owner.const_set(:Value, Qsql::Query.new(owner, :value, "SELECT 1 AS value", caller_locations.first))
+    original = p.with do |db|
+      assert_equal 1, query.call(db)
+      refute_empty db.prepared
+      db.pg.reset
+      db
+    end
+    p.transaction do |db|
+      assert_same original, db
+      assert_empty db.prepared
+      assert_equal 1, query.call(db)
+    end
   end
 
   def test_concurrent_borrowers_get_distinct_connections_and_a_waiter_reuses_one
@@ -249,6 +272,7 @@ class PoolTest < Minitest::Test
     p.with do |active|
       idle = p.with { |db| db }
       parent_pids = [active.pg.backend_pid, idle.pg.backend_pid]
+      active.pg.exec("BEGIN").clear if active.pooler
       active.pg.exec("CREATE TEMP TABLE qsql_pool_fork (id integer)").clear
       IO.pipe do |reader, writer|
         pid = Process.fork do
@@ -269,7 +293,12 @@ class PoolTest < Minitest::Test
         refute_includes parent_pids, child_pid
       end
       assert_equal [["0"]], active.catalog("SELECT count(*) FROM qsql_pool_fork")
-      assert_equal [[parent_pids.last.to_s]], p.with { |db| db.catalog("SELECT pg_backend_pid()") }
+      if active.pooler
+        assert_equal parent_pids.last, p.with { |db| db.catalog("SELECT 1"); db.pg.backend_pid }
+        active.pg.exec("ROLLBACK").clear
+      else
+        assert_equal [[parent_pids.last.to_s]], p.with { |db| db.catalog("SELECT pg_backend_pid()") }
+      end
     end
   end
 
@@ -299,13 +328,18 @@ class PoolTest < Minitest::Test
   def test_child_that_never_uses_pool_cannot_close_the_parent_backend_by_gc
     skip "fork unavailable" unless Process.respond_to?(:fork)
     p = pool
-    backend = p.with { |db| db.pg.backend_pid }
+    parent = p.with { |db| db }
+    backend = parent.pg.backend_pid
     pid = Process.fork do
       p = @pool = nil
       GC.start
       exit! 0
     end
     assert Process.wait2(pid).last.success?
-    assert_equal [[backend.to_s]], p.with { |db| db.catalog("SELECT pg_backend_pid()") }
+    if parent.pooler
+      assert_equal backend, p.with { |db| db.catalog("SELECT 1"); db.pg.backend_pid }
+    else
+      assert_equal [[backend.to_s]], p.with { |db| db.catalog("SELECT pg_backend_pid()") }
+    end
   end
 end
