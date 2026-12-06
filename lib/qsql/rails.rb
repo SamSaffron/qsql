@@ -134,9 +134,11 @@ module Qsql
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
       config.qsql.notifications = true
+      config.qsql.diagnostics = !::Rails.env.production?
 
       initializer "qsql.source" do |app|
         settings = app.config.qsql
+        Qsql.diagnostics = settings.diagnostics
         Qsql.source = Source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
         Qsql::Rails.install_notifications if settings.notifications
       end

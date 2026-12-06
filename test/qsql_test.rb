@@ -65,6 +65,18 @@ class ReadingTest < QsqlTest
     assert_equal "unknown keyword: :uid", unknown.cause.message
   end
 
+  def test_without_diagnostics_call_is_the_implementation
+    previous = Qsql.diagnostics
+    Qsql.diagnostics = false
+    q = queries { const_set(:ById, one("SELECT id FROM users WHERE id = :id")) }
+    q::ById.call(db, id: 1)
+    assert_equal :execute_call, q::ById.method(:call).original_name
+    assert_equal "missing keyword: :id", assert_raises(ArgumentError) { q::ById.call(db) }.message
+    assert_equal :encode_pipeline_params, q::ById.method(:pipeline_params).original_name
+  ensure
+    Qsql.diagnostics = previous
+  end
+
   def test_bind_errors_name_the_selected_variant_and_its_binds
     q = queries do
       const_set(:Topics, many("SELECT id FROM topics WHERE user_id = :viewer /*older*/ /*small*/"))

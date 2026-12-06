@@ -20,6 +20,14 @@ module Qsql
   class << self
     attr_accessor :source
 
+    # Friendlier errors for callers (named missing/unknown binds) at a small per-call cost.
+    # On by default except in production; set before queries compile (Rails: config.qsql.diagnostics).
+    attr_writer :diagnostics
+    def diagnostics
+      return @diagnostics unless @diagnostics.nil?
+      @diagnostics = ENV.fetch("QSQL_DIAGNOSTICS") { (ENV["RAILS_ENV"] || ENV["RACK_ENV"]) == "production" ? "0" : "1" } != "0"
+    end
+
     # The source owns the connection for the block (e.g. a Pool or a Rails lease).
     def with(&block)
       source = @source or raise Error, "no connection source; set Qsql.source or use Qsql.connect(pg)"

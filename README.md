@@ -78,7 +78,9 @@ Forum::UserById.call(db)             # ArgumentError: Forum::UserById missing bi
 Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an integer, got "x"
 ```
 
-Rows are generated classes with one reader per selected column, plus `to_h`. Nothing else: no lazy loading, no dirty tracking, no `method_missing`.
+Naming the query and its binds costs a forwarding call (~30ns under YJIT), so it is on outside production (`Qsql.diagnostics`, `QSQL_DIAGNOSTICS=0|1`, Rails `config.qsql.diagnostics`). In production `call` is the generated method itself and Ruby's plain `missing keyword: :id` is raised. Set it before queries compile.
+
+Rows are generated classes with one reader per selected column, plus `to_h`. Nothing else: no lazy loading, no dirty tracking. Calling a column that isn't selected names the query, its columns and where to add it.
 
 ## Connection sources
 

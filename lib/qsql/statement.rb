@@ -126,6 +126,22 @@ module Qsql
       end
     end
 
+    # With Qsql.diagnostics, the public entry point forwards to the implementation so a missing or
+    # unknown bind can be reported with the query name and its expected binds. That forwarding costs
+    # ~30ns per call under YJIT, so without diagnostics (production) the entry point is an alias of
+    # the implementation and Ruby's own ArgumentError is raised.
+    def self.entry(public_name, implementation, names, positional, raiser)
+      return "alias_method :#{public_name}, :#{implementation}" unless Qsql.diagnostics
+      <<~RUBY
+        def #{public_name}(...)
+          #{implementation}(...)
+        rescue ArgumentError => error
+          #{raiser}(error, method(:#{implementation}), #{names.inspect}, #{positional}, ...)
+        end
+        private :#{implementation}
+      RUBY
+    end
+
     # Keep explicit keywords on the generated implementations to avoid allocating a bind Hash.
     def define_call(params)
       names = params.map(&:name)
@@ -145,13 +161,7 @@ module Qsql
         when :exec   then "result.cmd_tuples"
         end
       singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-        def call(...)
-          execute_call(...)
-        rescue ArgumentError => error
-          raise_bind_error(error, method(:execute_call), #{names.inspect}, 1, ...)
-        end
-
-        private def execute_call(db#{names.map { |name| ", #{name}:" }.join})
+        def execute_call(db#{names.map { |name| ", #{name}:" }.join})
           #{coercions}
           #{"return #{@query.keyed ? '{}' : '[]'} if Array === #{skip} && #{skip}.empty?" if skip}
           #{'db.check_write!(self)' if write?}
@@ -161,13 +171,7 @@ module Qsql
           result&.clear
         end
 
-        def pipeline_params(...)
-          encode_pipeline_params(...)
-        rescue ArgumentError => error
-          raise_bind_error(error, method(:encode_pipeline_params), #{names.inspect}, 0, ...)
-        end
-
-        private def encode_pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
+        def encode_pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
           #{coercions}
           #{"return nil if Array === #{skip} && #{skip}.empty?" if skip}
           #{binds}
@@ -176,6 +180,9 @@ module Qsql
         def load_result(result)
           #{body}
         end
+
+        #{Statement.entry(:call, :execute_call, names, 1, "raise_bind_error")}
+        #{Statement.entry(:pipeline_params, :encode_pipeline_params, names, 0, "raise_bind_error")}
       RUBY
     end
   end
@@ -370,18 +377,14 @@ module Qsql
         end
         many = @statement.query.arity == :many
         singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-          def call(...)
-            execute_call(...)
-          rescue ArgumentError => error
-            @statement.raise_bind_error(error, method(:execute_call), #{names.inspect}, 1, ...)
-          end
-
-          private def execute_call(db#{names.map { |n| ", #{n}:" }.join})
+          def execute_call(db#{names.map { |n| ", #{n}:" }.join})
             found = @statement.call(db#{names.map { |n| ", #{n}: #{n}" }.join})
             #{many ? 'rows = found' : 'return unless found; rows = [found]'}
             #{loads.join("\n            ")}
             found
           end
+
+          #{Statement.entry(:call, :execute_call, names, 1, "@statement.raise_bind_error")}
         RUBY
         @compiled = true
       end
