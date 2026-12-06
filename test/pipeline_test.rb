@@ -119,13 +119,16 @@ class PipelineTest < QsqlTest
     assert_equal names.sort, on_server
   end
 
-  def test_sql_close_fallback_ignores_a_stale_name_when_evicting
+  def test_without_pipelined_close_the_cap_is_restored_right_after_the_batch
     @pg.define_singleton_method(:respond_to?) { |name, *rest| name != :send_close_prepared && super(name, *rest) }
     Forum::UserById.call(@batch_db, id: 1)
     Forum::TagNames.call(@batch_db, topic_ids: [1])
-    @pg.exec("DEALLOCATE #{@pg.quote_ident(Forum::UserById.pg_name)}").clear
-    result = @batch_db.pipeline { |p| p.call(Forum::TopicIdsByAuthor, user_id: 5) }
-    assert_equal [4, 54, 104, 154], result.value
+    @pg.exec("DEALLOCATE #{@pg.quote_ident(Forum::UserById.pg_name)}").clear # stale name: Close is not an error
+    @batch_db.transaction do
+      result = @batch_db.pipeline { |p| p.call(Forum::TopicIdsByAuthor, user_id: 5) }
+      assert_equal [4, 54, 104, 154], result.value
+      assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
+    end
     assert_equal [Forum::TagNames.pg_name, Forum::TopicIdsByAuthor.pg_name], @batch_db.prepared
     assert_equal @batch_db.prepared.sort, on_server
   end

@@ -90,7 +90,10 @@ module Qsql
         reject(unresolved, error) if unresolved
         raise unless @entries.any? { |item| item.future.error }
       ensure
-        @pg.exit_pipeline_mode unless @pg.finished? || @pg.status == PG::CONNECTION_BAD
+        unless @pg.finished? || @pg.status == PG::CONNECTION_BAD
+          @pg.exit_pipeline_mode
+          @db.enforce_max_prepared unless @protocol_close
+        end
       end
       reject(sending, send_error) if send_error && !sending.future.settled?
       @entries.each { |item| finish(item) }
@@ -120,9 +123,11 @@ module Qsql
       statement = entry.statement
       key = statement.key
       if entry.prepared && !pending.key?(key)
-        while pending.size >= @db.max_prepared
+        # Without a pipelined Close the connection goes over the limit for this batch and is
+        # trimmed with a synchronous Close right after it.
+        while @protocol_close && pending.size >= @db.max_prepared
           oldest = pending.shift[0]
-          send_close(oldest.to_s)
+          @pg.send_close_prepared(oldest.to_s)
           commands << [:close, entry, oldest]
         end
         @pg.send_prepare(statement.pg_name, statement.sql)
@@ -136,20 +141,6 @@ module Qsql
         @pg.send_query_params(statement.sql, entry.params, statement.format, statement.param_map)
       end
       commands << [:execute, entry, key]
-    end
-
-    def send_close(name)
-      return @pg.send_close_prepared(name) if @protocol_close
-      # pg 1.6 exposes async Close internally but doesn't bind the send method. On a direct
-      # connection this extended-protocol command is equivalent. Guard against a stale name
-      # so Close can't abort the batch. PgBouncer remaps names: use db.unprepared there.
-      @pg.send_query_params(<<~SQL, Statement::NO_BINDS)
-        DO $qsql$ BEGIN
-          IF EXISTS (SELECT FROM pg_catalog.pg_prepared_statements WHERE name = #{@pg.escape_literal(name)}) THEN
-            DEALLOCATE #{@pg.quote_ident(name)};
-          END IF;
-        END; $qsql$
-      SQL
     end
 
     # PG returns nil between commands. Read all command results up to Sync even after a failure.

@@ -68,10 +68,20 @@ module Qsql
       @connections = {} # Includes checked-out, connecting (wrapping), and retiring connections.
       @lock = Mutex.new
       @generation = new_generation
+      @held_key = :"qsql_pool_#{object_id}" # Thread#[] is fiber-local
       ForkHook.register(self) if Process.respond_to?(:_fork)
     end
 
+    # Nested calls on the same thread or fiber get the connection already checked out, as with
+    # a Rails lease, so a transaction opened outside also covers the queries inside.
     def with
+      if (held = Thread.current[@held_key]) && !held.pg.finished?
+        return yield held
+      end
+      checkout { |db| hold(db) { yield db } }
+    end
+
+    private def checkout
       pid = Process.pid
       deadline = now + @checkout_timeout
       while true
@@ -117,6 +127,13 @@ module Qsql
     end
 
     private
+
+    def hold(db)
+      Thread.current[@held_key] = db
+      yield
+    ensure
+      Thread.current[@held_key] = nil
+    end
 
     def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 

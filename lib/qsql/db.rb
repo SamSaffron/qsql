@@ -46,6 +46,9 @@ module Qsql
     def check_write!(statement) = @state[:policy]&.check_write!(statement)
     def translate_error(error) = @state[:policy]&.translate_error(error) || error
 
+    # Back under max_prepared after a pipeline that could not close statements while sending.
+    def enforce_max_prepared = trim_prepared
+
     # Names of the statements prepared on this connection, least recently used first.
     def prepared = @prepared.keys.map(&:to_s)
 
@@ -212,8 +215,11 @@ module Qsql
     # not an error for a statement the server already lost, works inside a transaction, and is what
     # pgbouncer 1.21+ tracks. SQL DEALLOCATE is none of those, so without Close a connection inside a
     # transaction goes over the limit until it is idle again.
-    def make_room
-      while @prepared.size >= @max_prepared
+    def make_room = trim_prepared(@max_prepared - 1)
+
+    # Close least recently used statements until at most keep remain (only while that is safe).
+    def trim_prepared(keep = @max_prepared)
+      while @prepared.size > keep
         if @pg.respond_to?(:close_prepared)
           @pg.close_prepared(@prepared.shift[0].to_s).clear
         elsif @pg.transaction_status == PG::PQTRANS_IDLE

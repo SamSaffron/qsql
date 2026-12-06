@@ -90,7 +90,7 @@ user = Qsql.with { |db| Forum::UserById.call(db, id: 7) }
 pool.transaction { |db| Forum::RenameUser.call(db, id: 7, name: "Sam") }
 ```
 
-Use the pool outside Rails; inside Rails, use its source rather than open a second set of connections. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
+Use the pool outside Rails; inside Rails, use its source rather than open a second set of connections. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. A nested `with` on the same thread or fiber gets the same connection, as in Rails, so an outer transaction covers it. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
 
 ## Rails
 
@@ -301,7 +301,7 @@ topic_ids.value
 
 Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
 
-A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. When `pg` does not expose protocol Close inside a pipeline, eviction uses SQL `DEALLOCATE` on direct connections; use unnamed pipelines with PgBouncer in transaction mode in that case.
+A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. When `pg` cannot send Close inside a pipeline (pg 1.6), a batch may take the connection briefly past `max_prepared`; it is trimmed with a protocol Close as soon as the batch ends.
 
 ## Instrumentation
 
