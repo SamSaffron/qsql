@@ -129,6 +129,11 @@ class QsqlRailsTest < Minitest::Test
           assert_equal "primary", ItemQueries::First.call(db)
           error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked") }
           assert_match "ItemQueries::Insert", error.message
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Rename.call(db, label: "blocked") }
+          assert_match "ItemQueries::Rename: write query (UPDATE)", error.message
+          assert_raises(ActiveRecord::ReadOnlyError) do
+            db.pipeline { |pipeline| pipeline.call(ItemQueries::Rename, label: "blocked in pipeline") }
+          end
           assert_raises(ActiveRecord::ReadOnlyError) do
             db.unprepared.pipeline { |pipeline| pipeline.call(ItemQueries::Insert, label: "blocked in pipeline") }
           end
@@ -243,16 +248,18 @@ class QsqlRailsTest < Minitest::Test
     assert status.success?, "#{stdout}\n#{stderr}"
     assert_includes stdout, "ok   ItemQueries::First"
     assert_includes stdout, "ok   ExtraQueries::Slow"
-    assert_includes stdout, "4 statements: 4 ok"
+    assert_includes stdout, "5 statements: 5 ok"
 
     overrides = FORBID_BOOT.merge("DATABASE_URL" => @env.fetch("QSQL_RAILS_TEST_DB_URL") || "postgres:///#{@pg.db}",
                                  "QSQL_RAILS_TEST_DB_URL" => nil, "QSQL_RAILS_TEST_DB_NAME" => "qsql_unused_database")
     stdout, stderr, status = rake("qsql:check:json", env: overrides)
     assert status.success?, "#{stdout}\n#{stderr}"
     results = JSON.parse(stdout)
-    assert_equal %w[ItemQueries::First ItemQueries::Insert ItemQueries::Tag ExtraQueries::Slow].sort,
+    assert_equal %w[ItemQueries::First ItemQueries::Insert ItemQueries::Rename ItemQueries::Tag ExtraQueries::Slow].sort,
                  results.map { |entry| entry.fetch("name") }.sort
     assert results.all? { |entry| entry.fetch("status") == "ok" }
+    assert_equal({ "ItemQueries::Insert" => "INSERT", "ItemQueries::Rename" => "UPDATE" },
+                 results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
   end
 
   def test_rake_check_fails_on_bad_queries_and_redacts_db_config_errors

@@ -38,7 +38,7 @@ module Qsql
 
       def check_write!(statement)
         if @adapter.preventing_writes?
-          raise ActiveRecord::ReadOnlyError, "#{statement.label}: write query attempted while in readonly mode"
+          raise ActiveRecord::ReadOnlyError, "#{statement.label}: write query (#{statement.write_reason}) attempted while in readonly mode"
         end
         if @adapter.pool.dirties_query_cache
           ActiveRecord::Base.clear_query_caches_for_current_thread

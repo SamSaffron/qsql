@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "set"
+
 module Qsql
   # The one place SQL text is read. Everything that is rewritten (binds, fragments, optional markers)
   # goes through this lexer, so nothing inside a string, identifier or comment is ever touched.
@@ -45,6 +47,26 @@ module Qsql
         replacements.fetch(name, "\0")
       end
       switched.gsub(/^[ \t]*\0[ \t]*\n/, "").delete("\0")
+    end
+
+    # Statements that start with these only read, unless they also modify rows or lock them.
+    READS = %w[select values table with explain show set reset begin start commit end rollback abort
+               savepoint release declare fetch move close listen unlisten prepare execute discard].to_set.freeze
+    MODIFIES = %w[insert update delete merge].to_set.freeze
+
+    # nil for a read, else the word that makes it a write. Decided from the SQL, not from how the
+    # query is declared: an UPDATE ... RETURNING read with `one` is still a write, and so is a SELECT
+    # that takes row locks (FOR UPDATE/SHARE), which PostgreSQL refuses in a read-only transaction.
+    # A function that writes (SELECT nextval(...)) cannot be seen from the text.
+    def self.write_reason(sql)
+      words = sql.gsub(TOKEN) { $~[:bind] || $~[:cast] || $~[:positional] || $~[:fragment] ? $& : " " }.scan(/[A-Za-z_][A-Za-z0-9_$]*/).map(&:downcase)
+      first = words.first or return nil
+      return first.upcase unless READS.include?(first)
+      words.each_with_index do |word, i|
+        return word.upcase if MODIFIES.include?(word)
+        return "FOR #{word.upcase}" if word == "share" && %w[for key].include?(words[i - 1])
+      end
+      nil
     end
 
     # Turn :name into $1, $2 ... => [sql, [names]]

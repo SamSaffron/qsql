@@ -34,12 +34,15 @@ module Qsql
     def label = @parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]"
     def compiled? = !@params.nil?
     def custom_plan? = @query.custom_plan?
+
+    # Does this statement modify rows or take row locks? See SQL.write_reason. Known once compiled.
+    def write? = !@write_reason.nil?
+    attr_reader :write_reason
     def empty_result = @query.keyed ? {} : []
     def plans = @plans.values
 
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
     def call(db, **binds)
-      db.check_write!(self) if @query.arity == :exec
       compile!(db)
       call(db, **binds)
     end
@@ -58,6 +61,7 @@ module Qsql
         body, names = SQL.number_binds(@query.sql_for(@parts))
         # The name leads the text, so it shows up in pg_stat_statements and the slow query log.
         @sql = "/* #{label} */ #{body}"
+        @write_reason = SQL.write_reason(body)
         @pg_name = "q_#{Digest::SHA1.hexdigest(@sql)[0, 16]}"
         @key = @pg_name.to_sym
 
@@ -117,7 +121,7 @@ module Qsql
         def call(db#{names.map { |name| ", #{name}:" }.join})
           #{coercions}
           #{"return #{@query.keyed ? '{}' : '[]'} if Array === #{skip} && #{skip}.empty?" if skip}
-          #{'db.check_write!(self)' if @query.arity == :exec}
+          #{'db.check_write!(self)' if write?}
           result = db.exec(self, #{binds})
           #{body}
         ensure

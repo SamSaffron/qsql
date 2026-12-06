@@ -258,6 +258,24 @@ class ShapeTest < QsqlTest
     assert_nil q::Topics.combinations(7)
   end
 
+  def test_writes_are_classified_from_the_sql_not_the_declaration
+    w = ->(sql) { Qsql::SQL.write_reason(sql) }
+    assert_nil w.("SELECT id FROM topics WHERE title = 'update me' -- delete\n")
+    assert_nil w.("/* update */ WITH x AS (SELECT 1) SELECT * FROM x")
+    assert_nil w.(%(SELECT "delete" FROM t))
+    assert_nil w.("SELECT updated_at, inserted FROM t")
+    assert_equal "UPDATE", w.("UPDATE users SET name = $1 RETURNING id")
+    assert_equal "INSERT", w.("  INSERT INTO t VALUES (1)")
+    assert_equal "DELETE", w.("WITH gone AS (DELETE FROM t RETURNING id) SELECT count(*) FROM gone")
+    assert_equal "UPDATE", w.("SELECT id FROM topics FOR UPDATE SKIP LOCKED")
+    assert_equal "FOR SHARE", w.("SELECT id FROM topics FOR KEY SHARE")
+    assert_equal "TRUNCATE", w.("TRUNCATE t")
+    assert_equal "UPDATE", w.("EXPLAIN ANALYZE UPDATE t SET a = 1")
+    q = queries { const_set(:Rename, one("UPDATE users SET name = name WHERE id = :id RETURNING id")) }
+    assert q::Rename.compile!(db).write?
+    refute Forum::UserById.compile!(db).write?
+  end
+
   def test_variants_must_be_declared
     error = assert_raises(Qsql::DefinitionError) { Forum::LatestTopics.variant(:nope) }
     assert_match(/unknown optional part :nope; declared: \[:in_category, :by_author\]/, error.message)
@@ -358,6 +376,14 @@ end
 
 class ConnectionTest < QsqlTest
   def prepared = db.pg.exec("SELECT statement FROM pg_prepared_statements").column_values(0)
+
+  # These tests drop statements behind qsql's back on the shared connection. Inside a later test's
+  # transaction a stale one is (correctly) not re-prepared, so leave both sides empty and in step.
+  def teardown
+    db.pg.exec("ROLLBACK") unless db.pg.transaction_status == PG::PQTRANS_IDLE
+    db.pg.exec("DEALLOCATE ALL")
+    db.clear_statement_cache!
+  end
 
   def test_statements_are_prepared_once_and_named_in_the_sql
     db.pg.exec("DEALLOCATE ALL")

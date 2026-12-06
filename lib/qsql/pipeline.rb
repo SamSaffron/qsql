@@ -40,12 +40,12 @@ module Qsql
     def call(statement, **binds)
       @collecting or raise Error, "add statements inside the pipeline block"
       Statement === statement or raise ArgumentError, "pipeline takes statements, not association load plans; run .with(...) separately"
-      @db.check_write!(statement) if statement.query.arity == :exec
       begin
         statement.compile!(@db)
       rescue PG::Error => error
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
+      @db.check_write!(statement) if statement.write?
       future = Result.new
       params = statement.pipeline_params(**binds)
       if params

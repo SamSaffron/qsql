@@ -108,7 +108,7 @@ end
 user = Qsql.with { |db| UserQueries::ById.call(db, id: 7) }
 ```
 
-Rails lends qsql its current Active Record connection. There is no second pool: queries see the same transaction, session settings, and role or shard switch. Open a Rails transaction with `ActiveRecord::Base.transaction` and call `Qsql.with` inside it. `exec` queries respect Rails' write guard, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. A write that returns rows (`RETURNING`) is not an `exec` query; the Rails pre-send guard does not cover it.
+Rails lends qsql its current Active Record connection. There is no second pool: queries see the same transaction, session settings, and role or shard switch. Open a Rails transaction with `ActiveRecord::Base.transaction` and call `Qsql.with` inside it. Writes respect Rails' write guard (`while_preventing_writes`, reading roles) before anything is sent, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. qsql decides what is a write from the SQL, not from `one` or `exec`: anything that inserts, updates, deletes, merges or locks rows (`FOR UPDATE`/`FOR SHARE`), including inside a `WITH`, and any statement that does not start with a read such as `SELECT`. `qsql check --json` shows the reason as `writes`. A function that writes behind a `SELECT` cannot be seen; PostgreSQL still refuses it in a read-only transaction.
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation. With PgBouncer in transaction mode, set `config.qsql.prepare = false` if named prepared statements are not supported.
 

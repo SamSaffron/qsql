@@ -5,7 +5,7 @@ require "json"
 module Qsql
   # Static verification: parse, describe and plan every statement. None of them is executed.
   module Check
-    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty) do
+    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes) do
       def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
     end
 
@@ -32,6 +32,7 @@ module Qsql
       statement.compile!(db)
       result.keyed, result.skip_if_empty = query.keyed, query.empty_bind
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
+      result.writes = statement.write_reason
       # Associations and load plans are checked with the statement they hang off.
       query.associations.each_value { |association| association.compile!(db, statement) } if query.row_class
       statement.plans.each { |plan| plan.compile!(db) }
