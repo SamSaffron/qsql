@@ -159,10 +159,10 @@ Replacement SQL can use the module's `{fragments}`. Two parts can target the sam
 Choose parts per request. A variant compiles on its first call, once per process, and is prepared on a connection only when that connection runs it, so ten optional parts cost nothing until a combination is used:
 
 ```ruby
-parts = []
-parts << :in_category if category_id
-parts << :by_author if author_id
-Forum::Topics.variant(*parts).call(db, limit: 30, category_id:, author_id:)
+parts, binds = [], { limit: 30 }
+(parts << :in_category; binds[:category_id] = category_id) if category_id
+(parts << :by_author; binds[:author_id] = author_id) if author_id
+Forum::Topics.variant(*parts).call(db, **binds)   # a variant takes only the binds its SQL uses
 ```
 
 `qsql check` checks every combination that can be switched on together (up to `--max-variants`, 4096 by default), so a broken one is found before a request reaches it.
@@ -183,7 +183,7 @@ fail Forum::Typo
 6 statements: 4 ok, 1 warn, 1 fail
 ```
 
-`check` parses, describes and plans each statement. It executes none of them and needs no bind values. It covers every query, each optional part on its own, every variant your code names, and every association. Exit status is 1 if anything failed.
+`check` parses, describes and plans each statement. It executes none of them and needs no bind values. It covers every query, every combination of its optional parts, and every association. Exit status is 1 if anything failed.
 
 - Query files are loaded on their own, so they must only depend on `qsql`.
 - The database comes from `--database`, `DATABASE_URL` or the `PG*` variables.
