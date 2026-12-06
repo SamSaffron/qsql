@@ -18,6 +18,14 @@ module Qsql
   @queries = []
 
   class << self
+    attr_accessor :source
+
+    # The source owns the connection for the block (e.g. a Pool or a Rails lease).
+    def with(&block)
+      source = @source or raise Error, "no connection source; set Qsql.source or use Qsql.connect(pg)"
+      source.with(&block)
+    end
+
     # Every query defined so far, in definition order. When a file is loaded again (code reloading),
     # the new definition of a name replaces the old one.
     def queries
@@ -31,8 +39,10 @@ module Qsql
 
     # Wrap a PG::Connection. Returns the same Qsql::DB for the same connection.
     def connect(pg, prepare: true, max_prepared: DB::MAX_PREPARED)
-      db = pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare:, max_prepared:))
-      [db.prepare?, db.max_prepared] == [prepare, max_prepared] or
+      db = pg.instance_variable_get(:@q_db) || LOCK.synchronize do
+        pg.instance_variable_get(:@q_db) || pg.instance_variable_set(:@q_db, DB.new(pg, prepare:, max_prepared:))
+      end
+      db.prepare? == prepare && db.max_prepared == max_prepared or
         raise ArgumentError, "this connection is already wrapped with prepare: #{db.prepare?}, max_prepared: #{db.max_prepared}"
       db
     end
@@ -53,7 +63,8 @@ module Qsql
 
     # Compile every query and every variant named so far. Call once at boot. Other variants compile
     # on their first call, once per process; nothing is prepared on the server until it is used.
-    def boot!(db)
+    def boot!(db = nil)
+      return with { |leased| boot!(leased) } unless db
       queries.each do |query|
         query.known_statements.each do |statement|
           statement.compile!(db)
@@ -66,7 +77,10 @@ module Qsql
 end
 
 require_relative "qsql/version"
+require_relative "qsql/instrumentation"
 require_relative "qsql/db"
+require_relative "qsql/pipeline"
+require_relative "qsql/pool"
 require_relative "qsql/sql"
 require_relative "qsql/statement"
 require_relative "qsql/row"

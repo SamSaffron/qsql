@@ -38,6 +38,7 @@ module Qsql
 
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
     def call(db, **binds)
+      db.check_write!(self) if @query.arity == :exec
       compile!(db)
       call(db, **binds)
     end
@@ -96,6 +97,8 @@ module Qsql
     # Explicit keywords: Ruby reports a missing or unknown bind by name, and no Hash is allocated.
     def define_call(params)
       names = params.map(&:name)
+      binds = names.empty? ? 'NO_BINDS' : "[#{names.join(', ')}]"
+      coercions = Statement.coercions(params).join("\n          ")
       body =
         case @query.arity
         when :many   then "@row_class.load(result)"
@@ -107,11 +110,21 @@ module Qsql
         end
       instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
         def call(db#{names.map { |name| ", #{name}:" }.join})
-          #{Statement.coercions(params).join("\n          ")}
-          result = db.exec(self, #{names.empty? ? 'NO_BINDS' : "[#{names.join(', ')}]"})
+          #{coercions}
+          #{'db.check_write!(self)' if @query.arity == :exec}
+          result = db.exec(self, #{binds})
           #{body}
         ensure
           result&.clear
+        end
+
+        def pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
+          #{coercions}
+          #{binds}
+        end
+
+        def load_result(result)
+          #{body}
         end
       RUBY
     end

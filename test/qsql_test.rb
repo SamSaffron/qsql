@@ -139,6 +139,9 @@ class WritingTest < QsqlTest
   end
 
   def test_transactions_do_not_nest_or_take_over_an_open_one
+    # Another connection test may have discarded the server cache. Warm before BEGIN, where
+    # a lost statement can be prepared again without aborting a transaction.
+    Forum::RenameUser.call(db, id: -1, name: "Nobody")
     db.pg.exec("BEGIN")
     Forum::RenameUser.call(db, id: 2, name: "Outer")
     error = assert_raises(Qsql::Error) { db.transaction { flunk } }
@@ -146,6 +149,8 @@ class WritingTest < QsqlTest
     assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
     db.pg.exec("ROLLBACK")
     assert_equal "User Number 2", Forum::UserById.call(db, id: 2).name
+  ensure
+    db.pg.exec("ROLLBACK") unless db.pg.transaction_status == PG::PQTRANS_IDLE
   end
 
   def test_writes_declare_what_they_return

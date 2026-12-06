@@ -18,6 +18,7 @@ module Qsql
       @pg = pg
       @prepare = prepare
       @max_prepared = max_prepared
+      @state = {} # connection-wide policy and pipeline ownership, shared by both views
       @types = Types.for(pg)
       @checked = {}  # unnamed statements whose result columns this connection has checked
       @prepared = {} # named statements on the server, least recently used first
@@ -25,21 +26,45 @@ module Qsql
 
     def prepare? = @prepare
 
+    # A view of the same connection, not a checkout or a second cache.
+    def unprepared
+      return self unless @prepare
+      @unprepared ||= dup.tap { |db| db.instance_variable_set(:@prepare, false) }
+    end
+
+    # A connection source that resets an existing PG::Connection can drop its server-side state.
+    def clear_statement_cache!
+      @prepared.clear
+      @checked.clear
+    end
+
+    # Source-specific rules. Only writes and server read-only errors consult these.
+    def policy=(policy)
+      @state[:policy] = policy
+    end
+
+    def check_write!(statement) = @state[:policy]&.check_write!(statement)
+    def translate_error(error) = @state[:policy]&.translate_error(error) || error
+
     # Names of the statements prepared on this connection, least recently used first.
     def prepared = @prepared.keys.map(&:to_s)
 
     # Run a compiled statement. The caller owns the result and must clear it.
-    def exec(statement, params)
+    def exec(statement, params, subscribers = Qsql.subscribers)
+      return instrumented_exec(statement, params, subscribers) if subscribers
       key = statement.key
       result =
         if @prepare && !statement.custom_plan?
           # Delete and insert again: the Hash keeps insertion order, so the first key is the LRU.
-          return first_exec(statement, params) unless @prepared.delete(key)
+          checked = @prepared.delete(key)
+          return first_exec(statement, params, parsed: checked == false) unless checked
           @prepared[key] = true
           begin
             @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
           rescue PG::InvalidSqlStatementName
-            exec_lost(statement, params)
+            @prepared.delete(key)
+            raise unless @pg.transaction_status == PG::PQTRANS_IDLE
+            return first_exec(statement, params)
           end
         else
           return first_exec(statement, params) unless @checked[key]
@@ -52,6 +77,48 @@ module Qsql
         raise
       end
       result
+    rescue PG::ReadOnlySqlTransaction => error
+      translated = translate_error(error)
+      raise if translated.equal?(error)
+      raise translated
+    end
+
+    private def instrumented_exec(statement, params, subscribers)
+      # Keep timing, allocation and callbacks off the no-subscriber path.
+      started = Instrumentation.now
+      result = exec(statement, params, nil)
+      Instrumentation.publish(subscribers, statement, @prepare && !statement.custom_plan?, @pg, started, result)
+      result
+    rescue StandardError => error
+      if result
+        result.clear # subscriber raised; the caller never received the result
+      else
+        Instrumentation.publish(subscribers, statement, @prepare && !statement.custom_plan?, @pg, started, nil, error)
+      end
+      raise
+    end
+
+    # Collect independent calls first, then send them with one Sync.
+    def pipeline
+      (@state[:pipeline] || @pg.pipeline_status != PG::PQ_PIPELINE_OFF) and raise Error, "pipelines do not nest"
+      @state[:pipeline] = true
+      batch = Pipeline.new(self, @prepared, @checked)
+      value = yield batch
+      batch.run
+      value
+    ensure
+      if batch
+        @state.delete(:pipeline)
+        batch.discard
+      end
+    end
+
+    # Both protocol paths check metadata before letting a decoder read the result.
+    def check_signature!(statement, result)
+      found = result.nfields.times.map { |i| [result.fname(i), result.ftype(i)] }
+      return if found == statement.signature
+      raise SchemaMismatch, "#{statement.label} returns #{describe_columns(found)} on database #{@pg.db}, " \
+                            "but was compiled for #{describe_columns(statement.signature)}. Every database must have the same schema."
     end
 
     # Commits when the block runs to its end. An exception, throw, break or return rolls back.
@@ -60,7 +127,7 @@ module Qsql
         raise Error, "already in a transaction; they do not nest. If ActiveRecord owns the transaction, just call your queries inside it"
       @pg.exec("BEGIN").clear
       begin
-        value = yield
+        value = yield self
         @pg.exec("COMMIT").clear
         committed = true
         value
@@ -79,18 +146,24 @@ module Qsql
         @pg.send_describe_prepared("")
         @pg.pipeline_sync
         loop do
-          result = @pg.get_result or next
+          unless (result = @pg.get_result)
+            raise PG::ConnectionBad, @pg.error_message if @pg.status == PG::CONNECTION_BAD
+            next
+          end
           break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
           results << result
         end
       ensure
-        @pg.exit_pipeline_mode
+        @pg.exit_pipeline_mode if @pg.status != PG::CONNECTION_BAD
       end
       failed = results.find { |result| result.result_status == PG::PGRES_FATAL_ERROR }
       described = results.pop unless failed
       results.each { |result| result.clear unless result.equal?(failed) }
       failed&.check # raises, and the error keeps its result for the checker to read
       described
+    rescue PG::ConnectionBad
+      results.each(&:clear)
+      raise
     end
 
     # A catalog query for internal use: every value comes back as a String, whatever type map the
@@ -108,11 +181,14 @@ module Qsql
 
     # The first call on this connection prepares the statement and checks that this database returns
     # the columns the statement was compiled for. So does the first call after it was evicted.
-    def first_exec(statement, params)
+    def first_exec(statement, params, parsed: false)
       named = @prepare && !statement.custom_plan?
       if named
-        make_room
-        prepare(statement)
+        unless parsed
+          make_room
+          prepare(statement)
+        end
+        @prepared[statement.key] = false # Parse succeeded, even if the execution fails.
       end
       result =
         if named
@@ -120,15 +196,16 @@ module Qsql
         else
           @pg.exec_params(statement.sql, params, statement.format, statement.param_map)
         end
-      found = result.nfields.times.map { |i| [result.fname(i), result.ftype(i)] }
-      unless found == statement.signature
-        result.clear
-        raise SchemaMismatch, "#{statement.label} returns #{describe_columns(found)} on database #{@pg.db}, " \
-                              "but was compiled for #{describe_columns(statement.signature)}. Every database must have the same schema."
-      end
+      check_signature!(statement, result)
       result.type_map = statement.result_map
       (named ? @prepared : @checked)[statement.key] = true
       result
+    rescue PG::InvalidSqlStatementName
+      @prepared.delete(statement.key) if named
+      raise
+    rescue StandardError
+      result&.clear
+      raise
     end
 
     # Close least recently used statements until a new one fits. libpq 17's protocol-level Close is
@@ -162,13 +239,6 @@ module Qsql
       raise unless @pg.transaction_status == PG::PQTRANS_IDLE
     end
 
-    # The backend lost a statement we prepared (a reset, DEALLOCATE or a pooler). Outside a transaction
-    # nothing ran, so prepare it again. Inside one the transaction is already aborted.
-    def exec_lost(statement, params)
-      raise unless @pg.transaction_status == PG::PQTRANS_IDLE
-      prepare(statement)
-      @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
-    end
   end
 
   # Type information for one database, read from the catalog once per process.

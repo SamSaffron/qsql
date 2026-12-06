@@ -1,0 +1,194 @@
+# frozen_string_literal: true
+
+module Qsql
+  # Owns the connections returned by the factory. Use a DB only inside its checkout block.
+  class Pool
+    class CheckoutTimeout < Error; end
+
+    Generation = Data.define(:slots, :idle)
+    # Detach even if the child never checks out a connection: pg's GC calls PQfinish, too.
+    module ForkHook
+      LOCK = Mutex.new
+      @pools = ObjectSpace::WeakMap.new
+      @opening = {}
+
+      def self.register(pool)
+        LOCK.synchronize do
+          unless @installed
+            Process.singleton_class.prepend(self)
+            @installed = true
+          end
+          @pools[pool] = true
+        end
+      end
+
+      def self.open_connection
+        ticket = Object.new
+        LOCK.synchronize { @opening[ticket] = true }
+        yield
+      ensure
+        LOCK.synchronize { @opening.delete(ticket) }
+      end
+
+      def self.fork
+        sink = nil
+        pid, pools = LOCK.synchronize do
+          # The factory may have opened a socket we can't yet detach. Don't wait: that
+          # factory could be suspended on this very thread's fiber scheduler.
+          unless @opening.empty?
+            raise Error, "cannot fork while a Qsql::Pool connection factory or wrapper is running; retry after checkout"
+          end
+          pools = @pools.keys # Keep the inherited pools alive through child cleanup.
+          # Open before forking, so e.g. a descriptor limit fails in the parent, not mid-detach.
+          sink = File.open(File::NULL, "r+") unless pools.empty?
+          [yield, pools]
+        end
+        pools.each { |pool| pool.send(:after_fork, sink) } if pid == 0
+        pid
+      ensure
+        sink&.close
+      end
+
+      def _fork = ForkHook.fork { super }
+    end
+    private_constant :Generation, :ForkHook
+
+    # checkout_timeout is in seconds and limits waiting for a slot, not connecting or running SQL.
+    # The factory must return a fresh PG::Connection owned exclusively by the pool, and clean
+    # up any socket it opened if it raises. Forking while any pool connection is opening raises Error.
+    def initialize(size:, checkout_timeout:, prepare: true, max_prepared: DB::MAX_PREPARED, &factory)
+      Integer === size && size.positive? or raise ArgumentError, "size must be a positive Integer"
+      timeout = Float(checkout_timeout, exception: false)
+      timeout && timeout.finite? && timeout >= 0 or raise ArgumentError, "checkout_timeout must be finite and nonnegative"
+      Integer === max_prepared && max_prepared.positive? or raise ArgumentError, "max_prepared must be a positive Integer"
+      factory or raise ArgumentError, "give Qsql::Pool a block that opens a PG::Connection"
+
+      @size, @checkout_timeout = size, timeout
+      @factory, @prepare, @max_prepared = factory, prepare, max_prepared
+      @connections = {} # Includes checked-out, connecting (wrapping), and retiring connections.
+      @lock = Mutex.new
+      @generation = new_generation
+      ForkHook.register(self) if Process.respond_to?(:_fork)
+    end
+
+    def with
+      pid = Process.pid
+      deadline = now + @checkout_timeout
+      while true
+        generation = @generation
+        slot = db = nil
+        begin
+          slot = generation.slots.pop(timeout: [deadline - now, 0].max)
+          if slot
+            db = @lock.synchronize { generation.idle.pop if generation.equal?(@generation) }
+            if generation.equal?(@generation)
+              if db && !usable?(db.pg)
+                close(db.pg)
+                db = nil
+              end
+              db ||= connect
+              return yield db if generation.equal?(@generation) # A connect in progress may have been retired.
+            end
+          end
+        ensure
+          checkin(generation, db) if slot && pid == Process.pid
+        end
+        break if generation.equal?(@generation) || now >= deadline
+      end
+      raise CheckoutTimeout, "waited #{@checkout_timeout}s for a connection from a pool of size #{@size}"
+    end
+
+    def transaction
+      with { |db| db.transaction { yield db } }
+    end
+
+    # Close idle connections now. Current borrowers finish normally and close on return;
+    # new checkouts use a fresh generation (so live connections can temporarily exceed size).
+    def disconnect!
+      replacement = new_generation
+      retired = @lock.synchronize do
+        generation, @generation = @generation, replacement
+        generation
+      end
+      retired.slots.close
+      retired.idle.each { |db| close(db.pg) }
+      retired.idle.clear
+      nil
+    end
+
+    private
+
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    # Separate permits from idle connections: reuse a connection before spending a permit on one.
+    def new_generation
+      slots = Queue.new
+      @size.times { slots << true }
+      Generation.new(slots, [])
+    end
+
+    def connect
+      pg = db = nil
+      ForkHook.open_connection do
+        raw = @factory.call
+        PG::Connection === raw or raise ArgumentError, "the pool's factory must return a PG::Connection"
+        pg = raw
+        @connections[pg] = true
+        usable?(pg) or raise PG::ConnectionBad, "the pool's factory returned a connection that isn't ready"
+        db = Qsql.connect(pg, prepare: @prepare, max_prepared: @max_prepared)
+      end
+    ensure
+      close(pg) if pg && !db
+    end
+
+    # No network ping. A failure that libpq hasn't detected surfaces to the caller once;
+    # we never replay the block. Don't hand unfinished transactions or protocol work to another user.
+    def usable?(pg)
+      !pg.finished? && pg.status == PG::CONNECTION_OK && pg.transaction_status == PG::PQTRANS_IDLE &&
+        pg.pipeline_status == PG::PQ_PIPELINE_OFF
+    end
+
+    def checkin(generation, db)
+      if db && !usable?(db.pg)
+        close(db.pg)
+        db = nil
+      end
+      retained = @lock.synchronize do
+        next false unless generation.equal?(@generation)
+        generation.idle << db if db
+        true
+      end
+      if retained
+        generation.slots << true
+      elsif db
+        close(db.pg)
+      end
+    rescue ClosedQueueError
+      # The retiring generation already owns and will close everything in its idle list.
+    end
+
+    def close(pg)
+      pg.finish unless pg.finished?
+      @connections.delete(pg)
+    end
+
+    def after_fork(sink)
+      @connections.each_key do |pg|
+        next if pg.finished?
+        begin
+          # Like Rails' PostgreSQL adapter: dup2 over the child's fd, not shutdown/close
+          # through libpq. Use an unbuffered alias so reopen cannot flush to the old fd.
+          fd = pg.socket_io.fileno
+          IO.for_fd(fd, autoclose: false).reopen(sink).close
+        rescue PG::ConnectionBad
+          # libpq has already dropped the fd; there is nothing left to detach.
+        end
+        pg.finish # PQfinish can now only see the inert descriptor (or none).
+      end
+      @connections.clear
+      # Don't put anything on queues or take locks inherited from threads that no longer exist.
+      @lock = Mutex.new
+      @generation = new_generation
+    end
+  end
+end

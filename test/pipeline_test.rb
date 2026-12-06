@@ -1,0 +1,191 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+
+class PipelineTest < QsqlTest
+  def setup
+    @pg = PG.connect(db.pg.conninfo_hash.compact)
+    @batch_db = Qsql.connect(@pg, max_prepared: 2)
+  end
+
+  def teardown = @pg.close unless @pg&.finished?
+
+  def on_server = @pg.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
+
+  def test_first_execution_prepares_checks_and_runs_with_one_sync
+    query = Forum::UserById.compile!(db)
+    syncs = 0
+    @pg.define_singleton_method(:pipeline_sync) { syncs += 1; super() }
+    first, second = @batch_db.pipeline do |p|
+      first = p.call(query, id: "1")
+      assert_match(/after the block/, assert_raises(Qsql::Error) { first.value }.message)
+      [first, p.call(query, id: 2)]
+    end
+    assert_equal 1, syncs
+    assert_equal %w[user1 user2], [first.value.username, second.value.username]
+    assert_equal [query.pg_name], on_server
+    assert_equal [query.pg_name], @batch_db.prepared
+  end
+
+  def test_unnamed_custom_and_first_compile_work_inside_a_transaction
+    q = queries do
+      const_set(:Cold, column("SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id /*small*/"))
+      self::Cold.optional(:small, "LIMIT :limit")
+    end
+    @batch_db.transaction do
+      a, b = @batch_db.unprepared.pipeline do |p|
+        [p.call(q::Cold.variant(:small), ids: %w[5 2 7], limit: 2), p.call(Forum::UserById, id: -1)]
+      end
+      assert_equal [2, 5], a.value
+      assert_nil b.value
+      assert_empty on_server
+      assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
+      rows = @batch_db.pipeline { |p| p.call(Forum::TopicPosts, topic_id: 2, limit: 2) }.value
+      assert_equal [1, 2], rows.map(&:post_number)
+      assert_empty on_server
+    end
+  end
+
+  def test_sql_error_names_the_statement_and_reports_skipped_calls
+    q = queries do
+      const_set(:Divide, value("SELECT 6 / :divisor::int AS quotient"))
+      const_set(:Other, value("SELECT 7 AS n"))
+    end
+    futures = []
+    failure = assert_raises(Qsql::PipelineError) do
+      @batch_db.pipeline do |p|
+        futures << p.call(q::Divide, divisor: 2)
+        futures << p.call(q::Divide, divisor: 0)
+        futures << p.call(q::Other)
+      end
+    end
+    assert_match(/#{q::Divide.label}: .*division by zero/, failure.message)
+    assert_instance_of PG::DivisionByZero, failure.cause
+    assert_equal 3, futures[0].value
+    assert_same failure, assert_raises(Qsql::PipelineError) { futures[1].value }
+    assert_match(/#{q::Other.label}: skipped after #{q::Divide.label}/, assert_raises(Qsql::PipelineSkipped) { futures[2].value }.message)
+    assert_equal [q::Divide.pg_name], on_server
+    assert_equal 7, q::Other.call(@batch_db)
+  end
+
+  def test_write_counts_and_an_error_leaves_an_explicit_transaction_aborted
+    @pg.exec("CREATE TEMP TABLE pipeline_writes (id int NOT NULL)").clear
+    q = queries { const_set(:Write, exec("INSERT INTO pipeline_writes (id) VALUES (:id)")) }
+    @pg.exec("BEGIN").clear
+    good = nil
+    error = assert_raises(Qsql::PipelineError) do
+      @batch_db.pipeline do |p|
+        good = p.call(q::Write, id: 1)
+        p.call(q::Write, id: nil)
+      end
+    end
+    assert_instance_of PG::NotNullViolation, error.cause
+    assert_equal 1, good.value
+    assert_equal PG::PQTRANS_INERROR, @pg.transaction_status
+    @pg.exec("ROLLBACK").clear
+    assert_equal "0", @pg.exec("SELECT count(*) FROM pipeline_writes").getvalue(0, 0)
+    assert_equal 1, q::Write.call(@batch_db, id: 1)
+  end
+
+  def test_eviction_and_repreparation_occur_in_order_inside_a_pipeline_and_transaction
+    a, b, c = Forum::UserById, Forum::TopicIdsByAuthor, Forum::TagNames
+    a.call(@batch_db, id: 1)
+    b.call(@batch_db, user_id: 5)
+    @batch_db.transaction do
+      values = @batch_db.pipeline do |p|
+        [p.call(a, id: 1), p.call(c, topic_ids: [1]), p.call(b, user_id: 5), p.call(a, id: 2)]
+      end.map(&:value)
+      assert_equal ["user1", "support", [4, 54, 104, 154], "user2"], [values[0].username, values[1].first.name, values[2], values[3].username]
+      assert_equal [b.pg_name, a.pg_name], @batch_db.prepared
+      assert_equal @batch_db.prepared.sort, on_server
+      assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
+    end
+  end
+
+  def test_a_close_skipped_after_an_error_does_not_change_the_cache
+    q = queries { const_set(:Divide, value("SELECT 6 / :divisor::int AS quotient")) }
+    q::Divide.call(@batch_db, divisor: 2)
+    Forum::UserById.call(@batch_db, id: 1)
+    names = @batch_db.prepared
+    assert_raises(Qsql::PipelineError) do
+      @batch_db.pipeline do |p|
+        p.call(q::Divide, divisor: 0)
+        p.call(Forum::TagNames, topic_ids: [1])
+      end
+    end
+    assert_equal names, @batch_db.prepared
+    assert_equal names.sort, on_server
+  end
+
+  def test_sql_close_fallback_ignores_a_stale_name_when_evicting
+    @pg.define_singleton_method(:respond_to?) { |name, *rest| name != :send_close_prepared && super(name, *rest) }
+    Forum::UserById.call(@batch_db, id: 1)
+    Forum::TagNames.call(@batch_db, topic_ids: [1])
+    @pg.exec("DEALLOCATE #{@pg.quote_ident(Forum::UserById.pg_name)}").clear
+    result = @batch_db.pipeline { |p| p.call(Forum::TopicIdsByAuthor, user_id: 5) }
+    assert_equal [4, 54, 104, 154], result.value
+    assert_equal [Forum::TagNames.pg_name, Forum::TopicIdsByAuthor.pg_name], @batch_db.prepared
+    assert_equal @batch_db.prepared.sort, on_server
+  end
+
+  def test_stale_server_names_are_forgotten_without_replaying_the_batch
+    Forum::UserById.call(@batch_db, id: 1)
+    @pg.exec("DEALLOCATE ALL").clear
+    error = assert_raises(Qsql::PipelineError) { @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) } }
+    assert_instance_of PG::InvalidSqlStatementName, error.cause
+    assert_empty @batch_db.prepared
+    assert_equal "user2", Forum::UserById.call(@batch_db, id: 2).username
+  end
+
+  def test_first_result_signature_mismatch_is_rejected_in_both_modes
+    query = Forum::UserById.compile!(db)
+    q = queries { const_set(:Fine, value("SELECT 5 AS n")) }
+    @pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)").clear
+    [@batch_db, @batch_db.unprepared].each do |view|
+      fine = nil
+      error = assert_raises(Qsql::PipelineError) do
+        view.pipeline do |p|
+          p.call(query, id: 1)
+          fine = p.call(q::Fine)
+        end
+      end
+      assert_instance_of Qsql::SchemaMismatch, error.cause
+      assert_match(/returns \(id int8,.*compiled for \(id int4/, error.message)
+      assert_equal 5, fine.value # the server did not skip it for a client-side signature error
+    end
+  end
+
+  def test_nested_and_abandoned_pipelines_do_not_execute_the_collecting_blocks_calls
+    future = nil
+    assert_match(/do not nest/, assert_raises(Qsql::Error) do
+      @batch_db.pipeline do |p|
+        future = p.call(Forum::UserById, id: 1)
+        @batch_db.unprepared.pipeline { flunk }
+      end
+    end.message)
+    assert_raises(Qsql::PipelineSkipped) { future.value }
+    assert_empty on_server
+    assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::TopicList) } }
+    assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::UserById, id: "x") } }
+    assert_raises(ArgumentError) { @batch_db.pipeline { |p| p.call(Forum::UserById) } }
+    assert_equal :empty, @batch_db.pipeline { :empty }
+    assert_equal "user1", @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) }.value.username
+  end
+
+  def test_instrumentation_runs_after_libpq_exits_pipeline_mode
+    events = []
+    callback = Qsql.subscribe do |event|
+      assert_equal PG::PQ_PIPELINE_OFF, @pg.pipeline_status
+      events << event
+    end
+    futures = @batch_db.pipeline do |p|
+      [p.call(Forum::UserById, id: 1), p.call(Forum::TopicPosts, topic_id: 2, limit: 2)]
+    end
+    assert_equal ["user1", 2], [futures[0].value.username, futures[1].value.size]
+    assert_equal %w[Forum::UserById Forum::TopicPosts], events.map(&:label)
+    assert_equal [true, false], events.map(&:prepared)
+    assert_equal [1, 2], events.map(&:rows)
+  ensure
+    Qsql.unsubscribe(callback) if callback
+  end
+end
