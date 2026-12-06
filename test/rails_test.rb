@@ -1,0 +1,273 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require "fileutils"
+require "json"
+require "open3"
+require "pg"
+require "tmpdir"
+
+class QsqlRailsTest < Minitest::Test
+  FIXTURE = File.expand_path("fixtures/rails_app", __dir__)
+  LIB = File.expand_path("../lib", __dir__)
+  FORBID_BOOT = { "QSQL_RAILS_TEST_FORBID_BOOT" => "1" }.freeze
+
+  def setup
+    @schema = "qsql_rails_#{Process.pid}_#{object_id}"
+    @pg = ENV["DATABASE_URL"] ? PG.connect(ENV.fetch("DATABASE_URL")) : PG.connect
+    [@schema, "#{@schema}_alt"].zip(%w[primary alternate]).each do |schema, label|
+      @pg.exec("CREATE SCHEMA #{schema}; CREATE TABLE #{schema}.widgets (id serial PRIMARY KEY, label text NOT NULL)").clear
+      @pg.exec_params("INSERT INTO #{schema}.widgets (label) VALUES ($1)", [label]).clear
+    end
+    @root = Dir.mktmpdir("qsql-rails-app-")
+    FileUtils.cp_r("#{FIXTURE}/.", @root)
+    @env = { "RAILS_ENV" => "development", "QSQL_RAILS_TEST_SCHEMA" => @schema,
+             "QSQL_RAILS_TEST_DB_URL" => ENV["DATABASE_URL"], "DATABASE_URL" => nil,
+             "QSQL_SKIP_BOOT" => nil, "QSQL_RAILS_TEST_SKIP_BOOT" => nil }
+  end
+
+  def teardown
+    if @pg
+      @pg.exec("SET client_min_messages = warning; DROP SCHEMA IF EXISTS #{@schema}, #{@schema}_alt CASCADE").clear
+      @pg.close
+    end
+    FileUtils.remove_entry(@root) if @root
+  end
+
+  def boot(script, env = {})
+    assertions = <<~RUBY
+      require "minitest"
+      require "minitest/assertions"
+      extend Minitest::Assertions
+      singleton_class.attr_accessor :assertions
+      self.assertions = 0
+      require_relative "config/environment"
+    RUBY
+    stdout, stderr, status = child("-e", assertions + script, env:)
+    assert status.success?, "Rails subprocess failed (#{status.exitstatus}):\n#{stdout}\n#{stderr}"
+  end
+
+  def child(*argv, env: {})
+    Open3.capture3(@env.merge(env), RbConfig.ruby, "-I", LIB, *argv, chdir: @root)
+  end
+
+  def test_boot_wraps_the_current_lease_and_shares_rails_transactions_and_sessions
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      assert ItemQueries::First.compiled?
+      assert ExtraQueries::Slow.compiled?
+      refute base.connection_pool.active_connection?, "compiling at boot must not leave a permanent checkout"
+
+      base.transaction do
+        adapter = base.lease_connection
+        refute adapter.current_transaction.materialized?
+        Qsql.with do |db|
+          assert adapter.current_transaction.materialized?
+          assert adapter.current_transaction.dirty?
+          assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
+          assert_same adapter.raw_connection, db.pg
+          assert_same db, Qsql.with { |again| again }
+          adapter.execute("SET LOCAL qsql.test_tag = 'from_rails'")
+          assert_equal "from_rails", ItemQueries::Tag.call(db)
+          assert_equal 1, ItemQueries::Insert.call(db, label: "from_qsql")
+          assert_equal 2, adapter.select_value("SELECT COUNT(*) FROM widgets")
+        end
+        raise ActiveRecord::Rollback
+      end
+      assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_reconnecting_the_same_pg_object_clears_old_statement_names_before_a_transaction
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      adapter = base.lease_connection
+      previous_db = Qsql.with do |db|
+        assert_equal "primary", ItemQueries::First.call(db)
+        assert_includes db.prepared, ItemQueries::First.pg_name
+        db
+      end
+      previous_pid = previous_db.pg.backend_pid
+      adapter.reconnect!
+      assert_same previous_db.pg, adapter.raw_connection
+      refute_equal previous_pid, previous_db.pg.backend_pid
+
+      base.transaction do
+        Qsql.with do |db|
+          assert_same previous_db, db
+          assert_empty db.prepared
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+      end
+    RUBY
+  end
+
+  def test_switching_rails_shards_uses_the_selected_connection
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      base.connects_to(shards: { default: { writing: :primary }, other: { writing: :alternate } })
+      original = Qsql.with do |db|
+        assert_equal "primary", ItemQueries::First.call(db)
+        db
+      end
+      base.connected_to(role: :writing, shard: :other) do
+        Qsql.with do |db|
+          assert_same base.lease_connection.raw_connection, db.pg
+          refute_same original, db
+          assert_equal "alternate", ItemQueries::First.call(db)
+        end
+      end
+      assert_same original, Qsql.with { |db| db }
+    RUBY
+  end
+
+  def test_rails_read_only_is_checked_before_send_and_server_error_is_translated
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      base.while_preventing_writes do
+        Qsql.with do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked") }
+          assert_match "ItemQueries::Insert", error.message
+          assert_raises(ActiveRecord::ReadOnlyError) do
+            db.unprepared.pipeline { |pipeline| pipeline.call(ItemQueries::Insert, label: "blocked in pipeline") }
+          end
+          refute_includes db.prepared, ItemQueries::Insert.pg_name
+          assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+        end
+      end
+
+      base.transaction do
+        base.lease_connection.execute("SET TRANSACTION READ ONLY")
+        assert !base.lease_connection.preventing_writes?
+        events = []
+        ActiveSupport::Notifications.subscribed(->(event) { events << event }, "sql.qsql") do
+          Qsql.with do |db|
+            error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked by postgres") }
+            assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+            assert_same error, events.fetch(0).payload.fetch(:error)
+          end
+        end
+        assert_equal 1, events.size
+        raise ActiveRecord::Rollback
+      end
+      base.transaction do
+        base.lease_connection.execute("SET TRANSACTION READ ONLY")
+        Qsql.with do |db|
+          error = assert_raises(ActiveRecord::ReadOnlyError) do
+            db.pipeline { |pipeline| pipeline.call(ItemQueries::Insert, label: "pipeline blocked by postgres") }
+          end
+          assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+        end
+        raise ActiveRecord::Rollback
+      end
+      assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_qsql_exec_invalidates_active_record_query_cache
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      adapter = base.lease_connection
+      base.cache do
+        assert_equal 1, adapter.select_value("SELECT COUNT(*) FROM widgets")
+        Qsql.with { |db| ItemQueries::Insert.call(db, label: "invalidates cache") }
+        assert_equal 2, adapter.select_value("SELECT COUNT(*) FROM widgets")
+      end
+    RUBY
+  end
+
+  def test_query_definitions_are_reloaded_and_recompiled
+    boot <<~RUBY
+      old = ItemQueries::First
+      File.write("app/queries/item_queries.rb", <<~QUERY)
+        module ItemQueries
+          extend Qsql::Queries
+          First = value("SELECT 'reloaded'::text AS label")
+        end
+      QUERY
+      Rails.application.reloader.reload!
+      refute_same old, ItemQueries::First
+      assert ItemQueries::First.compiled?
+      assert_equal [ItemQueries::First], Qsql.queries.select { |query| query.name.start_with?("ItemQueries::") }
+      assert_equal "reloaded", Qsql.with { |db| ItemQueries::First.call(db) }
+    RUBY
+  end
+
+  def test_skip_boot_by_config_or_environment_does_not_checkout
+    [%w[QSQL_RAILS_TEST_SKIP_BOOT 1], %w[QSQL_SKIP_BOOT 1]].each do |key, value|
+      boot <<~RUBY, key => value
+        refute ItemQueries::First.compiled?
+        refute ExtraQueries::Slow.compiled?
+        refute ActiveRecord::Base.connection_pool.connected?
+      RUBY
+    end
+  end
+
+  def test_notification_bridge_preserves_payload_and_elapsed_time
+    boot <<~RUBY
+      notifications = ActiveSupport::Notifications
+      events = []
+      monotonic = []
+      timed = notifications.monotonic_subscribe("sql.qsql") do |name, start, finish, id, payload|
+        monotonic << [name, start, finish, id, payload]
+      end
+      notifications.subscribed(->(event) { events << event }, "sql.qsql") do
+        Qsql.with do |db|
+          assert_equal 42, ExtraQueries::Slow.call(db)
+          event, = events
+          assert_equal "sql.qsql", event.name
+          assert_equal "ExtraQueries::Slow", event.payload.fetch(:label)
+          assert_equal "ExtraQueries::Slow", event.payload.fetch(:name)
+          assert_equal ExtraQueries::Slow.sql, event.payload.fetch(:sql)
+          assert_equal true, event.payload.fetch(:prepared)
+          assert_equal 1, event.payload.fetch(:rows)
+          assert_same db.pg, event.payload.fetch(:connection)
+          assert_operator event.duration, :>=, 15
+          assert_in_delta event.payload.fetch(:duration) * 1000, event.duration, 0.01
+          assert_in_delta event.duration, (monotonic.first[2] - monotonic.first[1]) * 1000, 0.01
+        end
+      end
+      notifications.unsubscribe(timed)
+      assert_equal 1, events.size
+      assert_equal 1, monotonic.size
+    RUBY
+  end
+
+  def rake(task, env: FORBID_BOOT)
+    child(Gem.bin_path("rake", "rake"), task, env:)
+  end
+
+  def test_rake_tasks_discover_queries_and_check_rails_search_path_without_boot
+    stdout, stderr, status = rake("qsql:check")
+    assert status.success?, "#{stdout}\n#{stderr}"
+    assert_includes stdout, "ok   ItemQueries::First"
+    assert_includes stdout, "ok   ExtraQueries::Slow"
+    assert_includes stdout, "4 statements: 4 ok"
+
+    overrides = FORBID_BOOT.merge("DATABASE_URL" => @env.fetch("QSQL_RAILS_TEST_DB_URL") || "postgres:///#{@pg.db}",
+                                 "QSQL_RAILS_TEST_DB_URL" => nil, "QSQL_RAILS_TEST_DB_NAME" => "qsql_unused_database")
+    stdout, stderr, status = rake("qsql:check:json", env: overrides)
+    assert status.success?, "#{stdout}\n#{stderr}"
+    results = JSON.parse(stdout)
+    assert_equal %w[ItemQueries::First ItemQueries::Insert ItemQueries::Tag ExtraQueries::Slow].sort,
+                 results.map { |entry| entry.fetch("name") }.sort
+    assert results.all? { |entry| entry.fetch("status") == "ok" }
+  end
+
+  def test_rake_check_fails_on_bad_queries_and_redacts_db_config_errors
+    file = File.join(@root, "extra_queries/broken_queries.rb")
+    File.write(file, "module BrokenQueries; extend Qsql::Queries; Broken = value('SELECT missing FROM widgets'); end\n")
+    stdout, stderr, status = rake("qsql:check:json")
+    assert_equal 1, status.exitstatus, stderr
+    failure = JSON.parse(stdout).find { |entry| entry.fetch("name") == "BrokenQueries::Broken" }
+    assert_equal "fail", failure.fetch("status")
+    assert_equal "42703", failure.fetch("sqlstate")
+
+    secret = "sentinel-secret-from-database-config"
+    stdout, stderr, status = rake("qsql:check", env: FORBID_BOOT.merge("QSQL_RAILS_TEST_INVALID_SSLMODE" => secret))
+    assert_equal 1, status.exitstatus
+    assert_includes stderr, "could not connect using the Rails database configuration"
+    refute_includes stdout + stderr, secret
+  end
+end

@@ -1,0 +1,19 @@
+development:
+  primary:
+    adapter: postgresql
+    <% if ENV["QSQL_RAILS_TEST_DB_URL"] %>
+    url: <%= ENV["QSQL_RAILS_TEST_DB_URL"].to_json %>
+    <% end %>
+    <% if ENV["QSQL_RAILS_TEST_DB_NAME"] %>
+    database: <%= ENV["QSQL_RAILS_TEST_DB_NAME"].to_json %>
+    <% end %>
+    <% if ENV["QSQL_RAILS_TEST_INVALID_SSLMODE"] %>
+    sslmode: <%= ENV["QSQL_RAILS_TEST_INVALID_SSLMODE"].to_json %>
+    <% end %>
+    schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>
+  alternate:
+    adapter: postgresql
+    <% if ENV["QSQL_RAILS_TEST_DB_URL"] %>
+    url: <%= ENV["QSQL_RAILS_TEST_DB_URL"].to_json %>
+    <% end %>
+    schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>_alt

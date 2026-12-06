@@ -1,0 +1,18 @@
+# frozen_string_literal: true
+
+require "rails"
+require "active_record/railtie"
+require "qsql/rails"
+
+module QsqlRailsFixture
+  class Application < Rails::Application
+    config.root = File.expand_path("..", __dir__)
+    config.load_defaults 8.0
+    config.enable_reloading = true
+    config.eager_load = false
+    config.secret_key_base = "qsql-rails-test"
+    config.qsql.query_globs += ["extra_queries/*_queries.rb"]
+    config.autoload_paths << config.root.join("extra_queries")
+    config.qsql.skip_boot = ENV["QSQL_RAILS_TEST_SKIP_BOOT"] == "1"
+  end
+end

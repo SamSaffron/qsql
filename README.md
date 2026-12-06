@@ -71,11 +71,48 @@ Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an intege
 
 Rows are generated classes with one reader per selected column, plus `to_h`. Nothing else: no lazy loading, no dirty tracking, no `method_missing`.
 
-In Rails, wrap the connection ActiveRecord has leased. Queries then run inside ActiveRecord's transactions.
+## Rails
 
 ```ruby
-def db = Qsql.connect(ActiveRecord::Base.lease_connection.raw_connection)
+# Gemfile
+gem "qsql", github: "sam-saffron-jarvis/qsql", require: "qsql/rails"
+
+# app/queries/user_queries.rb
+module UserQueries
+  extend Qsql::Queries
+  ById = one("SELECT id, username FROM users WHERE id = :id")
+end
+
+# In a controller, job or other Rails executor block:
+user = Qsql.with { |db| UserQueries::ById.call(db, id: 7) }
 ```
+
+Rails lends qsql its current Active Record connection. There is no second pool: queries see the same transaction, session settings, and role or shard switch. Open a Rails transaction with `ActiveRecord::Base.transaction` and call `Qsql.with` inside it. `exec` queries respect Rails' write guard, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. A write that returns rows (`RETURNING`) is not an `exec` query; the Rails pre-send guard does not cover it.
+
+The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation. With PgBouncer in transaction mode, set `config.qsql.prepare = false` if named prepared statements are not supported.
+
+Both boot and the Rake tasks discover `app/queries/**/*.rb`. Set `config.qsql.query_globs` in `config/application.rb` to change that; paths are relative to the app root. For development reloading, keep query files in Rails autoload paths and follow Zeitwerk's naming conventions. Query files should only depend on qsql: no `defined?(Qsql)` guards or `git grep` file lists.
+
+```sh
+RAILS_ENV=production bundle exec rake qsql:check
+RAILS_ENV=production bundle exec rake qsql:check:json
+```
+
+The tasks use the selected environment's primary Rails database configuration, including its `DATABASE_URL` override and search path. They load `config/application.rb` and the query files, not `config/environment.rb` or initializers. Put any database configuration the checker needs where it can read it without app boot.
+
+### SQL logging and profiling
+
+The Railtie publishes `sql.qsql` notifications. Subscribe in an initializer to log qsql statements or show them in rack-mini-profiler. The payload has `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On failure, `error` is the error raised to the caller; a translated PostgreSQL error is available as `error.cause`. The payload does not include bind values.
+
+```ruby
+ActiveSupport::Notifications.subscribe("sql.qsql") do |event|
+  payload = event.payload
+  Rails.logger.debug { "#{payload[:label]} (#{event.duration.round(2)}ms) #{payload[:sql]}" }
+  Rack::MiniProfiler.record_sql(payload[:sql], event.duration) if defined?(Rack::MiniProfiler)
+end
+```
+
+If rack-mini-profiler already patches the `pg` driver, don’t also forward qsql events to it or statements may show up twice. Set `config.qsql.notifications = false` to disable the Rails bridge.
 
 ## Associations
 

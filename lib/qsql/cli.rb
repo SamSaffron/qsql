@@ -13,8 +13,10 @@ module Qsql
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
     TEXT
 
+    CHECK_DEFAULTS = { seq_scan_rows: 10_000, max_variants: 4096 }.freeze
+
     def self.run(argv, out: $stdout)
-      options = { seq_scan_rows: 10_000, max_variants: 4096 }
+      options = CHECK_DEFAULTS.dup
       parser = OptionParser.new do |o|
         o.banner = USAGE
         o.on("--database URL") { |url| options[:database] = url }
