@@ -43,8 +43,29 @@ module Qsql
             new(#{values.('0')}) unless result.ntuples.zero?
           end
 
+        #{keyed_loader(query, values)}
         #{[*associations, "  def to_h = { #{names.map { |n| "#{n}: @#{n}" }.join(', ')} }"].join("\n")}
           def deconstruct_keys(_) = to_h
+        end
+      RUBY
+    end
+
+    def self.keyed_loader(query, values)
+      return unless query.keyed
+      mode, column = query.keyed
+      key = "row.#{column}"
+      put = mode == :index ? "rows[#{key}] = row" : "(rows[#{key}] ||= []) << row"
+      <<~RUBY.lines.map { |line| "  #{line}" }.join
+        def self.load_keyed(result)
+          rows = {}
+          count = result.ntuples
+          i = 0
+          while i < count
+            row = new(#{values.('i')})
+            #{put}
+            i += 1
+          end
+          rows
         end
       RUBY
     end

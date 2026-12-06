@@ -47,13 +47,21 @@ module Qsql
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
       future = Result.new
-      @entries << Entry.new(statement, statement.pipeline_params(**binds), future, @db.prepare? && !statement.custom_plan?)
+      params = statement.pipeline_params(**binds)
+      if params
+        @entries << Entry.new(statement, params, future, @db.prepare? && !statement.custom_plan?)
+      else
+        @entries << Entry.new(statement, nil, future)
+      end
       future
     end
 
     def run
       @collecting = false
-      return if @entries.empty?
+      if @entries.none?(&:params)
+        @entries.each { |entry| entry.future.resolve(entry.statement.empty_result) }
+        return
+      end
       @subscribers = Qsql.subscribers
       pending = @prepared.dup # speculative LRU; the real cache changes only on acknowledged results
       commands = []
@@ -63,6 +71,7 @@ module Qsql
       begin
         begin
           @entries.each do |entry|
+            next unless entry.params
             sending = entry
             entry.started = Instrumentation.now if @subscribers
             send_entry(entry, pending, commands)
@@ -208,7 +217,9 @@ module Qsql
     end
 
     def finish(entry)
-      if entry.result
+      if !entry.params
+        entry.future.resolve(entry.statement.empty_result)
+      elsif entry.result
         begin
           entry.result.type_map = entry.statement.result_map
           entry.future.resolve(entry.statement.load_result(entry.result))

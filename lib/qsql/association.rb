@@ -18,6 +18,9 @@ module Qsql
       parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
       arrays = @child.params.select { |param| param.type.end_with?("[]") }.map(&:name)
       @bind ||= arrays.first if arrays.size == 1
+      if @child.query.empty_bind && @child.query.empty_bind != @bind
+        fail!("#{@child.label} skips a bind other than the parent keys; use skip_if_empty(:#{@bind}) or remove it")
+      end
       arrays.include?(@bind) or fail!("#{@child.label} needs one array bind for the parent keys, as in = ANY(:ids); name it with bind: if there are several")
       forwarded = @child.params.reject { |param| param.name == @bind }
       missing = forwarded.map(&:name) - parent.params.map(&:name)

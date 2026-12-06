@@ -34,6 +34,7 @@ module Qsql
     def label = @parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]"
     def compiled? = !@params.nil?
     def custom_plan? = @query.custom_plan?
+    def empty_result = @query.keyed ? {} : []
     def plans = @plans.values
 
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
@@ -98,10 +99,14 @@ module Qsql
     def define_call(params)
       names = params.map(&:name)
       binds = names.empty? ? 'NO_BINDS' : "[#{names.join(', ')}]"
+      skip = @query.empty_bind
+      if skip && !params.any? { |param| param.name == skip && param.type.end_with?("[]") }
+        fail!("skip_if_empty needs an array bind; :#{skip} is not an array bind in this statement")
+      end
       coercions = Statement.coercions(params).join("\n          ")
       body =
         case @query.arity
-        when :many   then "@row_class.load(result)"
+        when :many   then @query.keyed ? "@row_class.load_keyed(result)" : "@row_class.load(result)"
         when :one    then "@row_class.load_one(result)"
         when :tuples then "result.values"
         when :column then "result.column_values(0)"
@@ -111,6 +116,7 @@ module Qsql
       instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
         def call(db#{names.map { |name| ", #{name}:" }.join})
           #{coercions}
+          #{"return #{@query.keyed ? '{}' : '[]'} if Array === #{skip} && #{skip}.empty?" if skip}
           #{'db.check_write!(self)' if @query.arity == :exec}
           result = db.exec(self, #{binds})
           #{body}
@@ -120,6 +126,7 @@ module Qsql
 
         def pipeline_params(#{names.map { |name| "#{name}:" }.join(', ')})
           #{coercions}
+          #{"return nil if Array === #{skip} && #{skip}.empty?" if skip}
           #{binds}
         end
 
@@ -132,7 +139,7 @@ module Qsql
 
   # A named query. It is itself the statement with no optional parts.
   class Query < Statement
-    attr_reader :arity, :location, :associations, :row_source
+    attr_reader :arity, :location, :associations, :row_source, :keyed, :empty_bind
 
     def initialize(owner, arity, sql, location)
       super(self, [])
@@ -202,6 +209,18 @@ module Qsql
       self
     end
 
+    # Build the hash directly from the result, without a temporary array of rows.
+    def index_by(column) = key_rows(:index, column)
+    def group_by(column) = key_rows(:group, column)
+
+    # This is a declaration about the SQL: an empty bind guarantees no matching rows.
+    def skip_if_empty(bind)
+      definable!
+      @arity == :many or fail!("skip_if_empty is for many queries")
+      @empty_bind = bind.to_sym
+      self
+    end
+
     # Plan every call with its real values instead of reusing one prepared plan. Use it when the
     # best plan depends on the values: skewed data, or a LIMIT that swings from 1 to 10,000.
     # It costs a parse and a plan per call.
@@ -243,6 +262,9 @@ module Qsql
       return unless %i[many one].include?(@arity)
       overlap = @associations.keys.map(&:to_s) & shape.map(&:first)
       overlap.empty? or statement.fail!("association :#{overlap.first} has the same name as a column")
+      if @keyed && !shape.any? { |name, _| name == @keyed.last }
+        statement.fail!("does not select #{@keyed.last}; select it or change the key column")
+      end
       @row_source ||= Row.source(self, statement.columns)
       @row_class ||= Row.build(self, @row_source, @row_blocks)
     end
@@ -250,6 +272,13 @@ module Qsql
     def seal! = @sealed = true
 
     private
+
+    def key_rows(mode, column)
+      definable!
+      @arity == :many or fail!("index_by and group_by are for many queries")
+      @keyed = [mode, column.to_s].freeze
+      self
+    end
 
     def replacements_for(parts)
       parts.each_with_object({}) do |part, replacements|
@@ -284,6 +313,7 @@ module Qsql
         next if @compiled
         @statement.compile!(db)
         %i[many one].include?(@statement.query.arity) or @statement.fail!("associations need a many or one query")
+        @statement.fail!("association load plans need an unkeyed query; remove index_by or group_by") if @statement.query.keyed
         names = @statement.params.map(&:name)
         loads = @associations.each_with_index.map do |association, i|
           association.compile!(db, @statement)

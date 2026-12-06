@@ -5,7 +5,7 @@ require "json"
 module Qsql
   # Static verification: parse, describe and plan every statement. None of them is executed.
   module Check
-    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql) do
+    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty) do
       def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
     end
 
@@ -30,6 +30,7 @@ module Qsql
       query = statement.query
       result = Result.new(statement.label, query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
       statement.compile!(db)
+      result.keyed, result.skip_if_empty = query.keyed, query.empty_bind
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
       # Associations and load plans are checked with the statement they hang off.
       query.associations.each_value { |association| association.compile!(db, statement) } if query.row_class
@@ -88,6 +89,12 @@ module Qsql
     # What the call returns. A ? marks a value that can be nil.
     def self.returns(result)
       columns = result.columns.map { |c| "#{c.name} #{c.type}#{'?' if c.nullable}" }
+      if result.keyed
+        mode, name = result.keyed
+        key = columns[result.columns.index { |column| column.name == name }]
+        row = "{#{columns.join(', ')}}"
+        return "#{key} => #{mode == :group ? "[#{row}]" : row} (Hash)"
+      end
       case result.arity
       when :many   then "[{#{columns.join(', ')}}]"
       when :one    then "{#{columns.join(', ')}} or nil"
