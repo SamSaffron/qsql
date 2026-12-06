@@ -248,7 +248,7 @@ class ShapeTest < QsqlTest
     assert_equal [1], q::Topics.variant(:own).call(db, viewer: 2)
     assert_equal [2, 3, 4], q::Topics.variant(:other).call(db, viewer: 2)
     error = assert_raises(Qsql::DefinitionError) { q::Topics.variant(:own, :other) }
-    assert_match(%r{both replace /\*author_filter\*/}, error.message)
+    assert_match(%r{optional parts :other and :own both replace /\*author_filter\*/, so they are alternatives}, error.message)
     refute_includes q::Topics.sql, "/*join_author*/"
   end
 

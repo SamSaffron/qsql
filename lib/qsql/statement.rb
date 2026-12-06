@@ -335,11 +335,15 @@ module Qsql
     end
 
     def replacements_for(parts)
+      owners = {}
       parts.each_with_object({}) do |part, replacements|
         @optionals.fetch(part).each do |marker, sql|
-          if replacements.key?(marker)
-            raise DefinitionError, "#{name}: optional parts #{parts.inspect} both replace /*#{marker}*/"
+          if (other = owners[marker])
+            raise DefinitionError, "#{name}: optional parts :#{other} and :#{part} both replace /*#{marker}*/, " \
+              "so they are alternatives and can't be selected together (selected: #{parts.map(&:inspect).join(', ')}). " \
+              "Select only one, or give one of them its own marker."
           end
+          owners[marker] = part
           replacements[marker] = sql
         end
       end
