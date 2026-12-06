@@ -48,6 +48,15 @@ end
 | `tuples` | Array of Arrays, no row objects |
 | `exec` | number of rows affected |
 
+A `many` query can build a Hash directly. `index_by` keeps the last row for each key; `group_by` keeps all rows in result order.
+
+```ruby
+PostsByTopic = many("SELECT topic_id, id FROM posts WHERE topic_id = ANY(:ids) ORDER BY id")
+  .group_by(:topic_id).skip_if_empty(:ids)
+```
+
+Only declare `skip_if_empty` when an empty array guarantees no rows. After compilation it returns `[]` or `{}` without SQL. `nil` is still sent to PostgreSQL. Keep association load plans on unkeyed parent queries.
+
 ## Call them
 
 ```ruby
@@ -70,6 +79,18 @@ Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an intege
 ```
 
 Rows are generated classes with one reader per selected column, plus `to_h`. Nothing else: no lazy loading, no dirty tracking, no `method_missing`.
+
+## Connection sources
+
+```ruby
+pool = Qsql::Pool.new(size: 8, checkout_timeout: 2) { PG.connect(dbname: "forum") }
+Qsql.source = pool
+Qsql.boot!  # use the configured source
+user = Qsql.with { |db| Forum::UserById.call(db, id: 7) }
+pool.transaction { |db| Forum::RenameUser.call(db, id: 7, name: "Sam") }
+```
+
+Use the pool outside Rails; inside Rails, use its source rather than open a second set of connections. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
 
 ## Rails
 
@@ -264,9 +285,35 @@ SQL
 TopicPosts.custom_plan
 ```
 
-`Qsql.connect(pg, prepare: false)` does that for every statement. Behind pgbouncer in transaction mode, use it unless pgbouncer is 1.21+ with `max_prepared_statements` set.
+Use `Forum::TopicPosts.call(db.unprepared, topic_id: 7, limit: 30)` to choose unnamed execution at a call site. `db.unprepared` shares the connection, transaction, and caches; it does not use or evict named plans. Set `prepare: false` on the pool or `Qsql.connect` to default to unnamed everywhere. In PgBouncer transaction mode, use unnamed execution unless named-statement tracking is configured and supported by your driver.
 
 A connection keeps at most 1000 statements prepared, like Rails. Past that, the least recently used one is closed before a new one is prepared. Change the limit with `Qsql.connect(pg, max_prepared: 200)`; `db.prepared` lists what is prepared now. Closing uses libpq 17's protocol-level Close, which pgbouncer understands; with an older libpq qsql sends `DEALLOCATE`, and only while no transaction is open.
+
+## Pipelines
+
+```ruby
+user, topic_ids = db.pipeline do |p|
+  [p.call(Forum::UserById, id: 7), p.call(Forum::TopicIdsByAuthor, user_id: 7)]
+end
+user.value.username
+topic_ids.value
+```
+
+Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
+
+A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. The batch is not replayed. When `pg` does not expose protocol Close inside a pipeline, eviction uses SQL `DEALLOCATE` on direct connections; use unnamed pipelines with PgBouncer in transaction mode in that case.
+
+## Instrumentation
+
+```ruby
+subscription = Qsql.subscribe do |event|
+  warn "#{event.label}: #{event.rows} rows in #{event.duration}s"
+end
+# Later:
+Qsql.unsubscribe(subscription)
+```
+
+Events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` on failure. Associations and pipelines emit their statements too. Without a subscriber there is no event allocated and no clock read.
 
 ## Benchmarks
 
@@ -284,7 +331,7 @@ Microseconds per call, median of 15 rounds, objects allocated per call in bracke
 
 Every runner reads every field and must produce the same checksum. `pg, hand-written` is the `pg` gem used directly, with hand-prepared statements and rows read as arrays. `qsql, tuples` reads arrays too; `qsql` builds a row object per row. Qsql asks PostgreSQL for binary results when every column decodes to the same value either way, which is why it beats the hand-written text runner on 1000 rows.
 
-One row and 30 topics are within noise of hand-written `pg`. [bench/RESULTS.md](bench/RESULTS.md) has the spread of each measurement, the results with YJIT off, and what differs between runners. Run it yourself with `rake bench`.
+One row and 30 topics are within noise of hand-written `pg`. [bench/RESULTS.md](bench/RESULTS.md) has the spread of each measurement, the results with YJIT off, and what differs between runners. Run it yourself with `rake bench`. See [the next-branch benchmarks](bench/RESULTS-next.md) for pipelines, instrumentation, and keyed results.
 
 ## Limits
 
