@@ -12,7 +12,7 @@ Gem::Specification.new do |spec|
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.3"
   spec.metadata["source_code_uri"] = spec.homepage
-  spec.files = Dir["lib/**/*.rb", "exe/*", "README.md", "LICENSE"]
+  spec.files = Dir["lib/**/*.rb", "exe/*", "skills/**/*", "README.md", "LICENSE"]
   spec.bindir = "exe"
   spec.executables = ["qsql"]
   spec.add_dependency "pg", ">= 1.5"

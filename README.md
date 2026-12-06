@@ -13,6 +13,16 @@ gem "qsql", github: "sam-saffron-jarvis/qsql"
 
 Needs Ruby 3.3+ and the `pg` gem built against libpq 14 or newer. `qsql check` needs a PostgreSQL 16+ server.
 
+## For coding agents
+
+The repo ships an [Agent Skill](skills/qsql/SKILL.md): the result shapes, the rules that trip models up, and how to verify a change. Install it into your app so agents working there can load it:
+
+```sh
+term-llm skills add sam-saffron-jarvis/qsql   # or copy skills/qsql into .agents/skills/
+```
+
+The gem includes the same file, at `skills/qsql/SKILL.md` under its install path.
+
 ## Define queries
 
 A query is SQL assigned to a constant. The method says what comes back.
