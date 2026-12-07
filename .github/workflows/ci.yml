@@ -26,6 +26,20 @@ jobs:
           ruby-version: "3.4"
           bundler-cache: true
       - run: bundle exec rake test
+  bench-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Install PostgreSQL tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql
+          ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1 >> "$GITHUB_PATH"
+      - run: bundle exec rake bench:smoke
   pgbouncer:
     runs-on: ubuntu-latest
     services:

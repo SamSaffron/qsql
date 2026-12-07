@@ -9,9 +9,21 @@ Rake::TestTask.new(:test) do |t|
   t.warning = false
 end
 
-desc "Run the benchmarks with YJIT on and off and write bench/RESULTS.md"
+desc "Run the full benchmark suite without changing the published report"
 task :bench do
-  sh "bench/run.sh"
+  sh "bench/run.sh run"
+end
+
+namespace :bench do
+  desc "Run the full benchmark suite and update bench/RESULTS.md"
+  task :publish do
+    sh "bench/run.sh publish"
+  end
+
+  desc "Check benchmark correctness with a short run (not for timing)"
+  task :smoke do
+    sh "bench/run.sh smoke"
+  end
 end
 
 task default: :test

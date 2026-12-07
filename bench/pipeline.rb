@@ -9,6 +9,8 @@
 #
 # Set PGHOST to the Unix socket directory if libpq's default differs.
 # RTT_MS, WARMUP, ITERATIONS, and ROUNDS override the defaults below.
+# BENCH_QUICK=1 reduces repetitions for a correctness smoke test; --json emits
+# the machine-readable report instead of Markdown. Progress goes to stderr.
 require "digest"
 require "json"
 require "rbconfig"
@@ -16,9 +18,10 @@ require "socket"
 require_relative "../lib/qsql"
 
 module PipelineBench
-  SIZES = [8, 30].freeze
+  SIZES = [1, 2, 4, 8, 30].freeze
   TOPICS = 8_192
   BATCH_SIZE = 30
+  TEMP_BUFFERS = "64MB"
   LOOPBACK = "127.0.0.1"
 
   module Reads
@@ -39,6 +42,7 @@ module PipelineBench
   ID_BATCHES = Array.new(8) { topic_ids.sample(BATCH_SIZE, random:).sort.freeze }.freeze
 
   def self.seed(pg)
+    pg.exec("SET temp_buffers = '#{TEMP_BUFFERS}'").clear
     pg.exec(<<~SQL).clear
       CREATE TEMP TABLE pipeline_items (
         kind integer NOT NULL,
@@ -54,6 +58,17 @@ module PipelineBench
       CROSS JOIN generate_series(1, #{TOPICS}) AS topic_id;
       ANALYZE pg_temp.pipeline_items;
     SQL
+  end
+
+  def self.working_set(pg)
+    buffers, buffer_bytes, relation_bytes = pg.exec(<<~SQL) { |result| result.values.first }
+      SELECT current_setting('temp_buffers'),
+             pg_size_bytes(current_setting('temp_buffers')),
+             pg_total_relation_size('pg_temp.pipeline_items')
+    SQL
+    buffer_bytes, relation_bytes = Integer(buffer_bytes), Integer(relation_bytes)
+    abort "Temp table and indexes (#{relation_bytes} bytes) exceed temp_buffers (#{buffers})" if relation_bytes > buffer_bytes
+    { temp_buffers: buffers, temp_buffers_bytes: buffer_bytes, temp_relation_bytes: relation_bytes }
   end
 
   def self.sequential(db, stmts, ids)
@@ -93,13 +108,13 @@ module PipelineBench
 
   # A separate calibration, not a direct measurement of network RTT: these
   # timings include query execution, Ruby/libpq, and (where used) proxy overhead.
-  def self.select_one_ms(pg)
-    10.times { pg.exec_params("SELECT 1", []).clear }
-    median(Array.new(80) do
+  def self.select_one_samples(pg, quick)
+    (quick ? 1 : 10).times { pg.exec_params("SELECT 1", []).clear }
+    Array.new(quick ? 3 : 80) do
       started = clock
       pg.exec_params("SELECT 1", []).clear
       clock - started
-    end)
+    end
   end
 
   def self.measure(db, transport, warmup, iterations, rounds)
@@ -112,20 +127,20 @@ module PipelineBench
         "unnamed seq" => ->(ids) { sequential(unnamed, stmts, ids) },
         "unnamed pipe" => ->(ids) { pipelined(unnamed, stmts, ids) },
       }
+      warn "#{transport}: #{n} statement(s) per batch"
       check(transport, n, cases)
       work = ->(run, count) { count.times { |i| run.call(ID_BATCHES[i % ID_BATCHES.size]) } }
       cases.each_value { |run| work.call(run, warmup) }
-      timings = cases.transform_values { [] }
-      rounds.times do |round|
-        cases.to_a.rotate(round).each do |name, run|
+      samples = Array.new(rounds) do |round|
+        timings = cases.to_a.rotate(round).to_h do |name, run|
           GC.start
           started = clock
           work.call(run, iterations)
-          timings.fetch(name) << (clock - started) / iterations
+          [name, (clock - started) / iterations]
         end
+        { round: round + 1, cases: timings }
       end
-      cells = timings.values.map { |times| format("%.3f [%.3f–%.3f]", median(times), times.min, times.max) }
-      "| #{transport} | #{n} | #{cells.join(' | ')} |"
+      { transport:, statements: n, rounds: samples }
     end
   end
 
@@ -169,53 +184,113 @@ module PipelineBench
     end
   end
 
+  def self.measure_transport(pg, transport, injected_rtt_ms, quick:, warmup:, iterations:, rounds:)
+    warn "#{transport}: calibrating SELECT 1 and seeding the temp table"
+    select_one = select_one_samples(pg, quick)
+    seed(pg)
+    space = working_set(pg)
+    db = Qsql.connect(pg)
+    abort "This benchmark requires Qsql's db.unprepared and db.pipeline APIs" unless db.respond_to?(:unprepared) && db.respond_to?(:pipeline)
+    Qsql.boot!(db)
+    {
+      transport:, injected_rtt_ms:, select_one:, space:,
+      batches: measure(db, transport, warmup, iterations, rounds),
+    }
+  end
+
+  def self.timing_row(batch, mode)
+    seq, pipe = %w[seq pipe].map do |style|
+      batch.fetch(:rounds).map { |round| round.fetch(:cases).fetch("#{mode} #{style}") }
+    end
+    summaries = [seq, pipe].map { |times| format("%.3f [%.3f–%.3f]", median(times), times.min, times.max) }
+    [batch.fetch(:transport), batch.fetch(:statements), *summaries, format("%.2f×", median(seq) / median(pipe))]
+  end
+
+  def self.report(results, metadata)
+    calibration = results.to_h { |result| [result.fetch(:transport), result.fetch(:select_one)] }
+    batches = results.flat_map { |result| result.fetch(:batches) }
+    example = batches.find { |batch| batch.values_at(:transport, :statements) == ["TCP + delay relay", 8] }
+    _, _, sequential, pipeline, speedup = timing_row(example, "prepared")
+    tables = [
+      {
+        title: "Transport calibration",
+        note: "Observed SELECT 1 includes query execution, Ruby/libpq, and relay/scheduling overhead; it is not network RTT. Both TCP paths use loopback; the relay injects half the configured RTT each way.",
+        columns: ["Transport", "Injected RTT (ms)", "Observed median SELECT 1 (ms)"],
+        rows: results.map do |result|
+          [result.fetch(:transport), result.fetch(:injected_rtt_ms), format("%.3f", median(result.fetch(:select_one)))]
+        end,
+      },
+      {
+        title: "Session-local working set",
+        columns: ["Transport", "temp_buffers", "temp_buffers (bytes)", "Temp table and indexes (bytes)"],
+        rows: results.map do |result|
+          space = result.fetch(:space)
+          [result.fetch(:transport), *space.values_at(:temp_buffers, :temp_buffers_bytes, :temp_relation_bytes)]
+        end,
+      },
+    ]
+    %w[prepared unnamed].each do |mode|
+      tables << {
+        title: "#{mode.capitalize} reads (ms per batch)",
+        note: "Median [min–max] of round averages. Speedup is sequential median / pipeline median. Canonical decoded-result checksums match for every case.",
+        columns: ["Transport", "Statements", "Sequential", "Pipeline", "Speedup"],
+        rows: batches.map { |batch| timing_row(batch, mode) },
+      }
+    end
+    {
+      title: "Qsql pipeline benchmark", metadata:, tables:,
+      notes: ["Eight prepared statements over the delay relay: **#{sequential.split.first} → #{pipeline.split.first} ms/batch (#{speedup})** with #{results.last.fetch(:injected_rtt_ms)} ms of injected RTT."],
+      samples: { select_one_ms: calibration, batch_ms: batches },
+    }
+  end
+
   def self.run
-    warmup = positive_env("WARMUP", 40)
-    iterations = positive_env("ITERATIONS", 40)
-    rounds = positive_env("ROUNDS", 7)
+    quick = ENV["BENCH_QUICK"] == "1"
+    warmup = positive_env("WARMUP", quick ? 1 : 40)
+    iterations = positive_env("ITERATIONS", quick ? 2 : 40)
+    rounds = positive_env("ROUNDS", quick ? 2 : 7)
+    counts = { quick:, warmup:, iterations:, rounds: }
     rtt_ms = Float(ENV.fetch("RTT_MS", "0.3"), exception: false)
     abort "RTT_MS must be finite and non-negative" unless rtt_ms&.finite? && rtt_ms >= 0
 
     options = unix_options
     PG.connect(options) do |unix|
       abort "Expected a Unix socket connection" unless unix.host.start_with?("/")
-      db = Qsql.connect(unix)
-      abort "This benchmark requires Qsql's db.unprepared and db.pipeline APIs" unless db.respond_to?(:unprepared) && db.respond_to?(:pipeline)
-
       upstream_port = unix.port
       options = options.merge(user: unix.user, dbname: unix.db)
-      direct_ms = tcp_connect(options, upstream_port) { |pg| select_one_ms(pg) }
+      results = [measure_transport(unix, "Unix", 0, **counts)]
+      results << tcp_connect(options, upstream_port) { |pg| measure_transport(pg, "Direct TCP", 0, **counts) }
       with_proxy(upstream_port, rtt_ms) do |proxy_port|
-        tcp_connect(options, proxy_port) do |tcp|
-          proxied_ms = select_one_ms(tcp)
-          seed(unix)
-          seed(tcp)
-          Qsql.boot!(db)
-          rows = measure(db, "Unix", warmup, iterations, rounds) +
-            measure(Qsql.connect(tcp), "TCP + proxy", warmup, iterations, rounds)
-
-          yjit = defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?
-          version = unix.exec("SHOW server_version") { |result| result.getvalue(0, 0) }
-          puts "Ruby #{RUBY_VERSION}, YJIT #{yjit ? 'on' : 'off'}, pg #{PG::VERSION}, libpq #{PG.library_version}, PostgreSQL #{version}.", ""
-          puts "TCP: both legs on loopback; injected RTT #{rtt_ms} ms (#{rtt_ms / 2} ms each way)."
-          puts format("Observed median SELECT 1: direct TCP %.3f ms; proxied TCP %.3f ms (difference %+.3f ms, including proxy/scheduling overhead).",
-            direct_ms, proxied_ms, proxied_ms - direct_ms)
-          puts "#{BATCH_SIZE} indexed topic IDs per read, #{TOPICS} topics across #{STATEMENTS.size} attribute sets in a temp table; decoded result checksums match.",
-            "#{warmup} warm-up batches per case; median [min–max] of #{rounds} rounds of #{iterations} batches, ms per batch (N statements).", "",
-            "| Transport | N | Prepared sequential | Prepared pipeline | Unnamed sequential | Unnamed pipeline |",
-            "|---|---:|---:|---:|---:|---:|", *rows
-        end
+        results << tcp_connect(options, proxy_port) { |pg| measure_transport(pg, "TCP + delay relay", rtt_ms, **counts) }
       end
+
+      version = unix.exec("SHOW server_version") { |result| result.getvalue(0, 0) }
+      report(results, {
+        ruby: RUBY_VERSION,
+        yjit: !!(defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?),
+        pg: PG::VERSION,
+        libpq: PG.library_version,
+        postgresql: version,
+        qsql_diagnostics: Qsql.diagnostics,
+        topic_ids_per_statement: BATCH_SIZE,
+        topics: TOPICS,
+        attribute_sets: STATEMENTS.size,
+        quick:,
+        warmup_batches_per_case: warmup,
+        batches_per_round: iterations,
+        rounds:,
+      })
     end
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  usage = "Usage: [DATABASE_URL=postgres:///qsql_dev] [RTT_MS=0.3] [WARMUP=40] [ITERATIONS=40] [ROUNDS=7] ruby bench/pipeline.rb"
+  usage = "Usage: [DATABASE_URL=postgres:///qsql_dev] [RTT_MS=0.3] [WARMUP=40] [ITERATIONS=40] [ROUNDS=7] [BENCH_QUICK=1] ruby bench/pipeline.rb [--json]"
   if ARGV == ["--help"]
     puts usage
     exit
   end
-  abort usage unless ARGV.empty?
-  PipelineBench.run
+  abort usage unless ARGV.empty? || ARGV == ["--json"]
+  require_relative "report"
+  BenchReport.emit(PipelineBench.run, json: ARGV == ["--json"])
 end

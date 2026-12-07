@@ -2,7 +2,7 @@
 
 A data access layer for PostgreSQL and Ruby, built on two rules:
 
-1. **Fastest.** A call encodes its binds, runs one statement and builds rows. Everything else happens once: at boot, or on the first call of a statement. The [benchmarks](#benchmarks) are part of the repo and decide arguments.
+1. **Fast by design.** A warm call encodes its binds, runs the SQL and builds results. Query compilation happens at boot or first use. The [benchmarks](#benchmarks) show where qsql matches hand-written `pg` and where the choice of result shape or transport matters.
 2. **Agent first.** You write SQL. Every query has a name and lives in one place. One command checks all of them against the schema without booting your app, and every error says what to change.
 
 ## Installation
@@ -352,21 +352,29 @@ Events include `label`, SQL (no binds), `prepared`, row count, duration in secon
 
 ## Benchmarks
 
-Microseconds per call, median of 15 rounds, objects allocated per call in brackets. Ruby 3.4 with YJIT, PostgreSQL 18 on a Unix socket.
+On Ruby 4.0.9 with YJIT and PostgreSQL 18, these warm Unix-socket reads were close to
+hand-written `pg`. Median microseconds per call, 15 rounds; lower is better.
 
-| | one row by primary key | 30 topics and their tags | 1000 posts |
+| Workload | Hand-written `pg` (binary) | qsql tuples | qsql rows |
 |---|---:|---:|---:|
-| pg, hand-written | 9 (9) | 272 (226) | 640 (3008) |
-| **qsql, tuples** | 9 (7) | 269 (218) | 577 (3003) |
-| **qsql** | 9 (6) | 263 (205) | 653 (3003) |
-| mini_sql, prepared | 12 (42) | 277 (304) | 727 (3058) |
-| Sequel + sequel_pg | 15 (16) | 400 (620) | 799 (3064) |
-| ActiveRecord, joins + pluck | 31 (127) | 703 (1281) | 1291 (7149) |
-| ActiveRecord, models + preload | 20 (59) | 1065 (4064) | 2266 (12145) |
+| One row by primary key | 8.01 | 8.38 | 8.12 |
+| 30 topics and their tags | 282 | 284 | 279 |
+| 1,000 posts | 526 | 513 | 564 |
 
-Every runner reads every field and must produce the same checksum. `pg, hand-written` is the `pg` gem used directly, with hand-prepared statements and rows read as arrays. `qsql, tuples` reads arrays too; `qsql` builds a row object per row. Qsql asks PostgreSQL for binary results when every column decodes to the same value either way, which is why it beats the hand-written text runner on 1000 rows.
+The binary `pg` and qsql tuple cases use matching prepared SQL, decoding and
+array materialization. The qsql row case builds named objects and attaches tag
+arrays to topics. On 1,000 posts, qsql tuples came in clearly below the hand-written
+**text** runner (617 µs); their round range overlapped the matched **binary** baseline.
 
-One row and 30 topics are within noise of hand-written `pg`. [bench/RESULTS.md](bench/RESULTS.md) has the spread of each measurement, the results with YJIT off, and what differs between runners. Run it yourself with `rake bench`. See [the next-branch benchmarks](bench/RESULTS-next.md) for pipelines, instrumentation, and keyed results.
+Pipelining made a bigger difference once the connection had latency. With **0.30 ms
+of injected RTT**, two independent prepared reads went from **0.93 to 0.49 ms**
+and eight from **3.74 to 0.66 ms** per batch. A single read did not benefit.
+
+[Full results](bench/RESULTS.md) include round spreads, Ruby allocations, YJIT off,
+Active Record and Sequel comparisons, boot and first-call costs, production Rails
+notifications, and pipelines on Unix sockets and direct TCP. Run the whole suite
+with `bundle exec rake bench`; it uses a disposable PostgreSQL instance and saves
+raw samples without changing the published report.
 
 ## Limits
 
