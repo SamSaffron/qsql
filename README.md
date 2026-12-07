@@ -386,4 +386,14 @@ bundle exec rake bench   # works in a schema called qsql_bench
 bin/pg stop
 ```
 
+### Releasing
+
+Update `lib/qsql/version.rb` and `CHANGELOG.md` for the release, then commit the changes. From a clean checkout on `main`, run:
+
+```sh
+bundle exec rake release
+```
+
+This builds the gem in `pkg/`, pushes `main` and the version tag to GitHub, and publishes the gem to RubyGems. Run it in a terminal so you can enter your RubyGems MFA code. To build without publishing or tagging, run `bundle exec rake build`.
+
 MIT license.
