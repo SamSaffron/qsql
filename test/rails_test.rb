@@ -168,6 +168,32 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_explicit_rails_connection_owner_follows_application_record_role
+    boot <<~RUBY
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to database: { writing: :primary, reading: :alternate }
+      end
+
+      ApplicationRecord.connected_to(role: :reading, prevent_writes: true) do
+        adapter = ApplicationRecord.lease_connection
+        assert_equal :reading, adapter.pool.role
+        assert_equal "primary", Qsql.with { |db| ItemQueries::First.call(db) }
+        Qsql.source.with(connection_owner: ApplicationRecord) do |db|
+          assert_same adapter.raw_connection, db.pg
+          assert_equal "alternate", ItemQueries::First.call(db)
+          assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked") }
+          refute_includes db.prepared, ItemQueries::Insert.pg_name
+        end
+      end
+
+      Qsql.source.with(connection_owner: ApplicationRecord) do |db|
+        assert_same ApplicationRecord.lease_connection.raw_connection, db.pg
+        assert_equal "primary", ItemQueries::First.call(db)
+      end
+    RUBY
+  end
+
   def test_rails_read_only_is_checked_before_send_and_server_error_is_translated
     boot <<~RUBY
       base = ActiveRecord::Base

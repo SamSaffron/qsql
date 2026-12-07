@@ -28,7 +28,7 @@ A key with no rows is absent from a keyed hash: use `hash[id]` (may be nil) or `
 3. **One query per batch, never per item.** Load a page of ids with `ANY(:ids)` and look rows up in a keyed hash; never call a query inside a loop over rows.
 4. **Pipelines:** `db.pipeline { |p| handle = p.call(Query, **binds) }` sends independent statements in one round trip. `handle.value` works only **after the block returns**. A read that needs another read's result goes in a later pipeline.
 5. **Optional parts:** `Q.optional(:part, "SQL")` replaces `/*part*/`; `Q.optional(:part, marker_a: "...", marker_b: "...")` replaces several markers. Pick at runtime with `Q.variant(*parts)`. Parts that replace the same marker are alternatives and can't be selected together. Never build SQL strings at runtime.
-6. **Writes** are detected from the SQL. Under Rails read-only they raise `ActiveRecord::ReadOnlyError`.
+6. **Rails role/shard switches:** `Qsql.with` leases `ActiveRecord::Base`. Inside a switch scoped to `ApplicationRecord` (or another abstract model), use `Qsql.source.with(connection_owner: ApplicationRecord) { |db| ... }` to follow that model's pool. Writes are detected from the SQL and raise `ActiveRecord::ReadOnlyError` on a read-only lease.
 
 ## Verify
 
