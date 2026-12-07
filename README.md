@@ -5,23 +5,26 @@ A data access layer for PostgreSQL and Ruby, built on two rules:
 1. **Fastest.** A call encodes its binds, runs one statement and builds rows. Everything else happens once: at boot, or on the first call of a statement. The [benchmarks](#benchmarks) are part of the repo and decide arguments.
 2. **Agent first.** You write SQL. Every query has a name and lives in one place. One command checks all of them against the schema without booting your app, and every error says what to change.
 
-Experimental and not on RubyGems yet. Use it from git:
+## Installation
+
+Add [qsql from RubyGems](https://rubygems.org/gems/qsql) to your `Gemfile` and run `bundle install`:
 
 ```ruby
-gem "qsql", github: "sam-saffron-jarvis/qsql"
+gem "qsql"
 ```
 
-Needs Ruby 3.3+ and the `pg` gem built against libpq 14 or newer. `qsql check` needs a PostgreSQL 16+ server.
+To install the `qsql` command without Bundler, run `gem install qsql`.
+
+Needs Ruby 3.3+ and the `pg` gem built against libpq 14 or newer. `qsql check` needs a PostgreSQL 16+ server. See the [changelog](CHANGELOG.md) for release notes.
 
 ## For coding agents
 
-The repo ships an [Agent Skill](skills/qsql/SKILL.md): the result shapes, the rules that trip models up, and how to verify a change. Install it into your app so agents working there can load it:
+The gem ships an [Agent Skill](skills/qsql/SKILL.md) that covers result shapes, common mistakes, and how to verify a change. Copy it into your app so agents can load it:
 
 ```sh
-term-llm skills add sam-saffron-jarvis/qsql   # or copy skills/qsql into .agents/skills/
+mkdir -p .agents/skills
+cp -R "$(bundle info --path qsql)/skills/qsql" .agents/skills/
 ```
-
-The gem includes the same file, at `skills/qsql/SKILL.md` under its install path.
 
 ## Define queries
 
@@ -108,7 +111,7 @@ Use the pool outside Rails; inside Rails, use its source rather than open a seco
 
 ```ruby
 # Gemfile
-gem "qsql", github: "sam-saffron-jarvis/qsql", require: "qsql/rails"
+gem "qsql", require: "qsql/rails"
 
 # app/queries/user_queries.rb
 module UserQueries
