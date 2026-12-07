@@ -2,22 +2,29 @@
 
 module Qsql
   Event = Struct.new(:label, :sql, :prepared, :rows, :duration, :connection, :error, keyword_init: true)
+  PipelineEvent = Struct.new(:statement_count, :sync_count, :connection, keyword_init: true)
 
   class << self
-    attr_reader :subscribers
+    attr_reader :subscribers, :pipeline_subscribers
 
     # Notifications run synchronously. A subscription returns its unsubscribe handle.
-    def subscribe(&listener)
+    def subscribe(event = :statement, &listener)
       raise ArgumentError, "pass a block to Qsql.subscribe" unless listener
-      LOCK.synchronize { @subscribers = [*@subscribers, listener].freeze }
+      slot = case event
+             when :statement then :@subscribers
+             when :pipeline then :@pipeline_subscribers
+             else raise ArgumentError, "unknown qsql event #{event.inspect}"
+             end
+      LOCK.synchronize { instance_variable_set(slot, [*instance_variable_get(slot), listener].freeze) }
       listener
     end
 
     def unsubscribe(listener)
       LOCK.synchronize do
-        remaining = @subscribers&.reject { |callback| callback.equal?(listener) }
-        @subscribers = remaining.freeze if remaining && !remaining.empty?
-        @subscribers = nil if remaining&.empty?
+        [:@subscribers, :@pipeline_subscribers].each do |slot|
+          remaining = instance_variable_get(slot)&.reject { |callback| callback.equal?(listener) }
+          instance_variable_set(slot, remaining.empty? ? nil : remaining.freeze) if remaining
+        end
       end
       nil
     end

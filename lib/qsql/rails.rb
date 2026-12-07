@@ -33,8 +33,8 @@ module Qsql
         @options = { prepare:, max_prepared:, pooler: }.freeze
       end
 
-      def with
-        adapter = ActiveRecord::Base.lease_connection
+      def with(connection_owner: ActiveRecord::Base)
+        adapter = connection_owner.lease_connection
         # A fatal qsql operation can finish the raw connection outside Rails' execution path.
         # Replace it only on future work, and never restore a transaction on a different session.
         if adapter.instance_variable_get(:@raw_connection)&.finished?

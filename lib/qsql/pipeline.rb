@@ -86,6 +86,7 @@ module Qsql
           send_error = error
         ensure
           drain(commands)
+          synced = true
         end
         @pg.exit_pipeline_mode
         reconcile_prepared(send_error)
@@ -109,6 +110,9 @@ module Qsql
           @subscribers.each { |call| call.call(item.event) } if item.event
         end
       end
+      if synced && (listeners = Qsql.pipeline_subscribers)
+        publish_sync(commands, listeners)
+      end
       failure = @entries.find { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) }
       failure&.future&.value
       if @sync_error
@@ -125,6 +129,12 @@ module Qsql
     end
 
     private
+
+    def publish_sync(commands, listeners)
+      statement_count = commands.count { |kind,| kind == :execute }
+      event = PipelineEvent.new(statement_count:, sync_count: 1, connection: @pg).freeze
+      listeners.each { |listener| listener.call(event) }
+    end
 
     def send_entry(entry, pending, commands)
       statement = entry.statement
