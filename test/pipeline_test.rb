@@ -51,7 +51,44 @@ class PipelineTest < QsqlTest
     end
   end
 
+  def test_pipeline_subscriber_counts_execution_syncs_not_statements_or_describes
+    q = queries do
+      const_set(:Skip, many("SELECT id FROM users WHERE id = ANY(:ids)").skip_if_empty(:ids))
+    end
+    Forum::UserById.compile!(db)
+    syncs = 0
+    @pg.define_singleton_method(:pipeline_sync) { syncs += 1; super() }
+    events = []
+    subscription = Qsql.subscribe(:pipeline) do |event|
+      assert_equal PG::PQ_PIPELINE_OFF, @pg.pipeline_status
+      events << event
+    end
+    first, second, skipped = @batch_db.pipeline do |p|
+      [p.call(Forum::UserById, id: 1), p.call(Forum::UserById, id: 2), p.call(q::Skip, ids: [])]
+    end
+    assert_equal %w[user1 user2], [first.value.username, second.value.username]
+    assert_empty skipped.value
+    assert_equal 2, syncs # one cold Describe for Skip, one batch containing Prepare + two Executes
+    assert_equal 1, events.size
+    event = events.first
+    assert_equal [2, 1], [event.statement_count, event.sync_count]
+    assert_same @pg, event.connection
+
+    @batch_db.pipeline { |p| p.call(q::Skip, ids: []) }
+    @batch_db.pipeline {}
+    Forum::UserById.call(@batch_db, id: 1)
+    assert_equal 1, events.size
+
+    Qsql.unsubscribe(subscription)
+    @batch_db.pipeline { |p| p.call(Forum::UserById, id: 1) }
+    assert_equal 1, events.size
+  ensure
+    Qsql.unsubscribe(subscription) if subscription
+  end
+
   def test_sql_error_names_the_statement_and_reports_skipped_calls
+    events = []
+    subscription = Qsql.subscribe(:pipeline) { |event| events << event }
     q = queries do
       const_set(:Divide, value("SELECT 6 / :divisor::int AS quotient"))
       const_set(:Other, value("SELECT 7 AS n"))
@@ -71,6 +108,9 @@ class PipelineTest < QsqlTest
     assert_match(/#{q::Other.label}: skipped after #{q::Divide.label}/, assert_raises(Qsql::PipelineSkipped) { futures[2].value }.message)
     assert_equal [q::Divide.pg_name], prepared_names
     assert_equal 7, q::Other.call(@batch_db)
+    assert_equal [[3, 1]], events.map { |event| [event.statement_count, event.sync_count] }
+  ensure
+    Qsql.unsubscribe(subscription) if subscription
   end
 
   def test_write_counts_and_an_error_leaves_an_explicit_transaction_aborted
@@ -214,6 +254,8 @@ class PipelineTest < QsqlTest
   end
 
   def test_a_connection_lost_in_the_batch_is_not_reused_or_replayed
+    events = []
+    subscription = Qsql.subscribe(:pipeline) { |event| events << event }
     q = queries do
       const_set(:Terminated, value("SELECT pg_terminate_backend(pg_backend_pid()) AS stopped"))
       const_set(:Later, value("SELECT 1 AS n"))
@@ -231,6 +273,9 @@ class PipelineTest < QsqlTest
     assert_kind_of Qsql::PipelineError, later.error
     assert @pg.finished?
     assert_empty @batch_db.prepared
+    assert_empty events # Sync was not acknowledged
+  ensure
+    Qsql.unsubscribe(subscription) if subscription
   end
 
   def test_instrumentation_runs_after_libpq_exits_pipeline_mode

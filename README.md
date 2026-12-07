@@ -360,7 +360,19 @@ end
 Qsql.unsubscribe(subscription)
 ```
 
-Events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` on failure. Associations and pipelines emit their statements too. Without a subscriber there is no event allocated and no clock read.
+Statement events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` on failure. Associations and pipelines emit their statements too. Without a statement subscriber there is no statement event allocated and no clock read.
+
+To count pipeline batches instead of statements, subscribe separately (also available in Rails):
+
+```ruby
+subscription = Qsql.subscribe(:pipeline) do |event|
+  metrics.increment("qsql.pipeline.statements", event.statement_count)
+  metrics.increment("qsql.pipeline.syncs", event.sync_count)
+end
+# Later: Qsql.unsubscribe(subscription)
+```
+
+A pipeline event includes the raw `connection`. It counts statements sent, including commands PostgreSQL skips after an earlier SQL error, and one acknowledged execution Sync. It excludes unsent calls (including `skip_if_empty`), prepares and cold Describe, post-Sync prepared-cache maintenance, standalone queries, and batches that never get a Sync response. Use it to count warmed pipeline boundaries, not every network exchange. `sql.qsql` still reports individual statements. Without a pipeline subscriber, qsql does not count commands or allocate a pipeline event.
 
 ## Benchmarks
 
