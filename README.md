@@ -135,6 +135,8 @@ ApplicationRecord.connected_to(role: :reading) do
 end
 ```
 
+A role switch only covers the queries you run inside that scope. If a serializer or other later code still issues SQL, check its role separately. Testing two pools on the same database can prove pool selection, not behavior under replica lag.
+
 Writes respect Rails' write guard (`while_preventing_writes`, reading roles) before anything is sent, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. qsql decides what is a write from the SQL, not from `one` or `exec`: anything that inserts, updates, deletes, merges or locks rows (`FOR UPDATE`/`FOR SHARE`), including inside a `WITH`, and any statement that does not start with a read such as `SELECT`. `qsql check --json` shows the reason as `writes`. A function that writes behind a `SELECT` cannot be seen; PostgreSQL still refuses it in a read-only transaction.
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
@@ -222,6 +224,26 @@ Forum::LatestTopics.call(db, viewer: 1, limit: 30).first.tags
 - Without `pluck:` the children are rows of the child query.
 - `key:` is the parent column to match, `:id` by default.
 - The child may take other binds if the parent takes them too. A child that filters on `:viewer` gets the parent's `:viewer`.
+
+## Paired array binds
+
+For keys such as `(shortcode, domain)`, where a `NULL` domain means local, pass two equal-length typed arrays to `unnest`. It zips the arrays by position. Use `IS NOT DISTINCT FROM` to match a null domain to another null domain, and `EXISTS` so repeated input pairs don't duplicate result rows.
+
+```ruby
+ByKeys = many <<~SQL
+  SELECT e.shortcode, e.domain FROM custom_emojis e
+  WHERE EXISTS (
+    SELECT 1 FROM unnest(:shortcodes::text[], :domains::text[]) AS wanted(shortcode, domain)
+    WHERE wanted.shortcode = e.shortcode AND wanted.domain IS NOT DISTINCT FROM e.domain
+  )
+SQL
+
+pairs = [["party", nil], ["wave", "example.org"]]
+shortcodes, domains = pairs.empty? ? [[], []] : pairs.transpose
+ByKeys.call(db, shortcodes:, domains:)
+```
+
+Don't use separate `ANY` predicates: that would combine keys that never appeared together. Build both arrays from the same list; PostgreSQL pads a shorter `unnest` input with `NULL`.
 
 ## Optional parts and shared SQL
 
@@ -320,6 +342,8 @@ end
 
 `db.transaction` commits when the block runs to its end. An exception, `throw`, `break` or `return` rolls back. It does not nest and raises if a transaction is already open.
 
+Under Rails, open the transaction on the Active Record connection owner and run qsql on the same lease (`ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)`, for example). A qsql write participates in that transaction but does not create or save an Active Record model. Database constraints and triggers still apply; model validations, callbacks (including `after_commit`), and association behavior such as `dependent: :destroy` do not run for the qsql write. Keep the model operation where those effects are needed, or handle them explicitly and test commit and rollback behavior.
+
 ## Plans
 
 By default a statement is prepared once per connection, and PostgreSQL may reuse one plan for every call. When the best plan depends on the values, say so, and that query is parsed and planned on every call instead:
@@ -347,6 +371,18 @@ topic_ids.value
 ```
 
 Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
+
+Batch by dependency, not by loader method. For example, Home can load the page of statuses and the viewer's filters together, then use the resolved status and poll IDs to pipeline mentions, tags and attachments. Once the results supply the account IDs, load accounts in a later stage. A helper can accept the caller's pipeline and return handles; the caller reads `.value` only after the whole stage returns. Don't start a separate pipeline per helper or move reads across a real data dependency.
+
+In two Mastodon experiments, the sequential and pipelined versions used the same SQL and renderer: **20 statements** (5 Active Record auth + 15 qsql data). Warm libpq traces counted **20 → 11 database round trips**: 5 unchanged auth trips, and **15 → 6** data trips (4 pipeline Syncs + 2 standalone reads). These are execution boundaries, not packet counts. Whole-request p50, in milliseconds:
+
+| Measured added DB RTT vs Unix (sweep 1 / 2) | Sequential (1 / 2) | Pipelined (1 / 2) |
+| --- | ---: | ---: |
+| Unix socket (0 / 0 ms) | 16.32 / 15.94 | 15.42 / 15.11 |
+| +0.3125 / +0.3123 ms | 22.80 / 22.85 | 19.47 / 19.54 |
+| +1.0141 / +1.0149 ms | 39.24 / 37.59 | 28.86 / 28.80 |
+
+Typical viewer's first 40 home statuses on a synthetic fixture; warmed, in-process Rails with local Redis, 50 warmups total per point and 8 × 10 measured requests per arm per point. TCP used a delay relay calibrated by median `SELECT 1` RTT minus direct Unix (500 samples per route). The Unix-socket round medians overlap; the larger gains are at higher added RTT. These are request timings, not per-statement costs or production predictions.
 
 A failed statement raises `Qsql::PipelineError` naming the query, with the PostgreSQL error as its cause. Later statements the server skipped raise `Qsql::PipelineSkipped` on `.value`. Earlier successful results are readable even if PostgreSQL rolls writes back. An error that surfaces only at commit names the batch, not a particular statement. The batch is not replayed. A batch may briefly exceed `max_prepared`; qsql trims with protocol Close after Sync.
 

@@ -80,6 +80,26 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_qsql_write_shares_the_transaction_without_running_model_callbacks
+    boot <<~RUBY
+      committed = []
+      class Widget < ActiveRecord::Base
+        validates :label, exclusion: { in: ["sql_only"] }
+      end
+      Widget.after_commit { committed << label }
+
+      Widget.transaction do
+        assert_raises(ActiveRecord::RecordInvalid) { Widget.create!(label: "sql_only") }
+        Widget.create!(label: "model_write")
+        Qsql.with { |db| assert_equal 1, ItemQueries::Insert.call(db, label: "sql_only") }
+        assert Widget.exists?(label: "sql_only"), "the qsql write is visible to Rails before commit"
+        assert_empty committed
+      end
+      assert Widget.exists?(label: "sql_only")
+      assert_equal ["model_write"], committed
+    RUBY
+  end
+
   def test_reconnecting_the_same_pg_object_clears_old_statement_names_before_a_transaction
     boot <<~RUBY
       base = ActiveRecord::Base

@@ -29,6 +29,24 @@ class ReadingTest < QsqlTest
     assert_equal [[1, "user1"], [2, "user2"]], q::Pairs.call(db, id: 3)
   end
 
+  def test_typed_unnest_binds_preserve_pairs_and_null_keys
+    q = queries do
+      const_set(:ByKeys, tuples(<<~SQL))
+        SELECT e.shortcode, e.domain
+        FROM (VALUES ('party', NULL), ('party', 'example.org'), ('wave', NULL), ('wave', 'example.org')) e(shortcode, domain)
+        WHERE EXISTS (
+          SELECT 1 FROM unnest(:shortcodes::text[], :domains::text[]) AS wanted(shortcode, domain)
+          WHERE wanted.shortcode = e.shortcode AND wanted.domain IS NOT DISTINCT FROM e.domain
+        )
+        ORDER BY e.shortcode
+      SQL
+    end
+    pairs = [["party", nil], ["wave", "example.org"], ["party", nil]]
+    shortcodes, domains = pairs.transpose
+    assert_equal pairs.uniq, q::ByKeys.call(db, shortcodes:, domains:)
+    assert_empty q::ByKeys.call(db, shortcodes: [], domains: [])
+  end
+
   def test_timestamps_without_a_zone_are_utc
     assert_equal Time.utc(2026, 1, 1, 0, 2), Forum::UserById.call(db, id: 2).created_at
   end
