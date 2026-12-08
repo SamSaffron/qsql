@@ -321,7 +321,7 @@ A `?` after a type means the value can be `nil`. A column is only shown as not n
 
 ## Writes and transactions
 
-Writes are queries like any other. To read back what changed, use `RETURNING` with `value`, `one` or `many`.
+Writes are queries like any other. To read back what changed, use `RETURNING` with `value`, `one` or `many`. A `many` query can return typed rows from a bulk `INSERT … SELECT FROM unnest(:keys::bigint[], :values::text[]) … RETURNING` (supply equally sized arrays), including server-generated IDs. Use plain SQL for atomic counters (`SET count = count + :delta`), `ON CONFLICT`, and row locks. Do not zip `RETURNING` rows back to inputs by position; return a correlation key. Batch only independent writes in a pipeline, and move dependent writes to the next stage on the same transaction.
 
 ```ruby
 MarkRead = value <<~SQL
