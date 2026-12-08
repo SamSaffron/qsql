@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- In Rails, `Qsql.source.transaction` shares Active Record's transaction and callbacks. `Qsql::Rails.instantiate(Model, row)` checks a complete qsql row against the model's columns before handing it to Active Record.
+- `has_many` rejects write-classified child queries. Forwarded binds keep their values regardless of name. Plans with multiple children now batch sibling reads after the parent returns.
+- `db.transaction` raises `Qsql::TransactionRolledBack` if PostgreSQL rolls back instead of committing. Pipelines no longer copy the connection's prepared-statement cache.
+- `qsql check --strict` requires nonempty, exhaustive coverage. `qsql show` can inspect an exact variant or a named load plan and its child statements.
+- **Notification API change:** on failure, `event.error` (Rails: `payload[:error]`) contains `class_name` and `sqlstate`, not the original exception. The caller still receives the exception. Integer-bind errors no longer echo supplied values.
+
+## 0.2.0
+
+- Fixed the Rails integration to hold Active Record's adapter lock throughout `Qsql.with`, preventing QSQL and Rails queries from interleaving on connections shared across threads, such as in transactional system tests.
+- Added `Qsql.source.with(connection_owner: ApplicationRecord)` so Rails apps can follow role and shard switches scoped to an abstract model. The default remains `ActiveRecord::Base`.
+- Added opt-in pipeline instrumentation via `Qsql.subscribe(:pipeline)`, reporting the statement count and acknowledged PostgreSQL Syncs for execution batches.
+- Expanded the benchmarks and documented practical patterns for batching, nullable key pairs, and porting Rails reads to QSQL.
+
 ## 0.1.0
 
 Initial RubyGems release of qsql, a SQL-first data access layer for Ruby and PostgreSQL.

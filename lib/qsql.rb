@@ -62,12 +62,12 @@ module Qsql
     def int(name, value)
       return value if Integer === value || value.nil?
       return value.to_i if String === value && value.match?(/\A-?\d+\z/)
-      raise ArgumentError, "bind :#{name} expects an integer, got #{value.inspect}"
+      raise ArgumentError, "bind :#{name} expects an integer, got #{value.class}"
     end
 
     def ints(name, values)
       return values if values.nil?
-      Array === values or raise ArgumentError, "bind :#{name} expects an array of integers, got #{values.inspect}"
+      Array === values or raise ArgumentError, "bind :#{name} expects an array of integers, got #{values.class}"
       values.all?(Integer) ? values : values.map { |value| int(name, value) }
     end
 

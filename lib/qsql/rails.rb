@@ -46,22 +46,26 @@ module Qsql
 
       def with(connection_owner: ActiveRecord::Base)
         adapter = connection_owner.lease_connection
-        # A fatal qsql operation can finish the raw connection outside Rails' execution path.
-        # Replace it only on future work, and never restore a transaction on a different session.
-        if adapter.instance_variable_get(:@raw_connection)&.finished?
-          raise PG::ConnectionBad, "qsql connection was lost; leave the Rails transaction before retrying" if adapter.transaction_open?
-          adapter.reconnect!
+        # raw_connection releases the adapter lock before returning the PG connection.
+        # Keep Rails and qsql from interleaving on a shared (e.g. fixture-pinned) lease.
+        adapter.lock.synchronize do
+          # A fatal qsql operation can finish the raw connection outside Rails' execution path.
+          # Replace it only on future work, and never restore a transaction on a different session.
+          if adapter.instance_variable_get(:@raw_connection)&.finished?
+            raise PG::ConnectionBad, "qsql connection was lost; leave the Rails transaction before retrying" if adapter.transaction_open?
+            adapter.reconnect!
+          end
+          # Materializes lazy transactions and marks the connection dirty; Rails must not retry
+          # by silently replacing the session after qsql has run anything on it.
+          raw = adapter.raw_connection
+          db = Qsql.connect(raw, **@options)
+          db.sync_session!
+          # Once per adapter class, not per connection: singleton classes would make every
+          # pooled adapter its own class and defeat method caches on Active Record's hot path.
+          adapter.class.prepend(LifecycleHook) unless adapter.is_a?(LifecycleHook)
+          db.policy ||= Policy.new(adapter)
+          yield db
         end
-        # Materializes lazy transactions and marks the connection dirty; Rails must not retry
-        # by silently replacing the session after qsql has run anything on it.
-        raw = adapter.raw_connection
-        db = Qsql.connect(raw, **@options)
-        db.sync_session!
-        # Once per adapter class, not per connection: singleton classes would make every
-        # pooled adapter its own class and defeat method caches on Active Record's hot path.
-        adapter.class.prepend(LifecycleHook) unless adapter.is_a?(LifecycleHook)
-        db.policy ||= Policy.new(adapter)
-        yield db
       end
     end
 

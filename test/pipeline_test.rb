@@ -32,6 +32,16 @@ class PipelineTest < QsqlTest
     assert_equal [query.pg_name], @batch_db.prepared
   end
 
+  def test_unnamed_batches_do_not_copy_the_named_statement_cache
+    Forum::UserById.call(@batch_db, id: 1)
+    cache = @batch_db.instance_variable_get(:@prepared)
+    cache.define_singleton_method(:dup) { raise "a batch must not copy the connection's prepared cache" }
+    names = @batch_db.prepared
+    handle = @batch_db.unprepared.pipeline { |p| p.call(Forum::UserById, id: 2) }
+    assert_equal "user2", handle.value.username
+    assert_equal names, @batch_db.prepared
+  end
+
   def test_unnamed_custom_and_first_compile_work_inside_a_transaction
     q = queries do
       const_set(:Cold, column("SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id /*small*/"))
