@@ -306,7 +306,7 @@ module Qsql
 
     # All variants share one row class and one result shape.
     def row_class_for(statement)
-      shape = statement.columns.map { |c| [c.name, c.type] }
+      shape = statement.columns.each_with_index.map { |c, i| [c.name, statement.signature[i][1]] }
       @shape ||= shape
       shape == @shape or statement.fail!("returns different columns than #{name}; optional parts must not change the SELECT list")
       return unless %i[many one].include?(@arity)
@@ -316,7 +316,7 @@ module Qsql
         statement.fail!("does not select #{@keyed.last}; select it or change the key column")
       end
       @row_source ||= Row.source(self, statement.columns)
-      @row_class ||= Row.build(self, @row_source, @row_blocks)
+      @row_class ||= Row.build(self, @row_source, @row_blocks, @shape)
     end
 
     def seal! = @sealed = true

@@ -356,6 +356,22 @@ The source defaults to `ActiveRecord::Base`. It joins the selected owner's exist
 
 An existing `ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)` is also valid. A qsql write participates in the transaction but does not run model validation, model callbacks (including model `after_commit`), or associations' `dependent: :destroy` behavior. Keep those model operations in Rails if you need them. Do not move an in-transaction effect to `after_commit` if its original timing is required.
 
+For a hybrid path, hand a **complete** qsql row back to Active Record when the write still needs model behavior:
+
+```ruby
+# MarkerQueries::Owned selects every Marker column from one owned row.
+Qsql.source.transaction(connection_owner: Marker) do |db, _transaction|
+  if (row = MarkerQueries::Owned.call(db, id: marker_id, user_id: current_user.id))
+    marker = Qsql::Rails.instantiate(Marker, row)
+    marker.update!(last_read_id: new_id)
+  end
+end
+```
+
+`Qsql::Rails.instantiate(Model, row, columns: { id: :marker_id })` maps model column names to explicit row aliases when needed. Other columns map by name; extra query columns are ignored. Pass a `one`/`many` row from the model's database and role, with each model column (including every key, the lock version and the STI column when present) at its original PostgreSQL type. Missing columns, incompatible PostgreSQL types and NULL required fields raise `ArgumentError` before instantiation. The helper checks the shape, not row provenance or authorization.
+
+Hydration supports the common scalar types (including bigint, timestamps, UUIDs and database or integer-backed Rails enums) and boolean, integer and text arrays. Keep the normal Rails finder for unsupported types such as JSON/JSONB: a qsql-decoded JSON `null` may already be indistinguishable from SQL `NULL`. The helper runs Active Record's normal persisted-record instantiation, including STI and find/initialize callbacks. Only the later `update!` or `destroy!` runs the model's write lifecycle. Hydrating an `INSERT … RETURNING` result does not retroactively run create callbacks.
+
 ## Plans
 
 By default a statement is prepared once per connection, and PostgreSQL may reuse one plan for every call. When the best plan depends on the values, say so, and that query is parsed and planned on every call instead:

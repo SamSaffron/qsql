@@ -3,6 +3,7 @@
 require "qsql"
 require "rails"
 require "active_support/notifications"
+require_relative "rails/hydration"
 
 module Qsql
   module Rails

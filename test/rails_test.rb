@@ -206,6 +206,134 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_checked_hydration_preserves_types_sti_and_the_normal_model_lifecycle
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      base.lease_connection.execute(<<~SQL)
+        CREATE TYPE hydration_mood AS ENUM ('ok', 'sad');
+        CREATE TABLE markers (
+          marker_id bigint PRIMARY KEY, type text, version integer NOT NULL DEFAULT 0,
+          phase integer NOT NULL, mood hydration_mood NOT NULL, note text, visible boolean NOT NULL,
+          updated_at timestamp(6) NOT NULL, created_at timestamptz(6) NOT NULL
+        );
+        INSERT INTO markers VALUES (4294967297, 'SpecialMarker', 0, 1, 'ok', NULL, false,
+          '2026-01-02 03:04:05.123456', '2026-01-02 05:04:05.654321+02');
+      SQL
+      class Marker < ActiveRecord::Base
+        self.primary_key = "marker_id"
+        self.locking_column = "version"
+        enum :phase, { inactive: 0, active: 1 }
+        validates :note, exclusion: { in: ["invalid"] }
+      end
+      class SpecialMarker < Marker
+        self.locking_column = "version"
+      end
+      module MarkerQueries
+        extend Qsql::Queries
+        Find = one("SELECT marker_id AS mid, type, version, phase, mood, note, visible, updated_at, created_at, 1 AS extra FROM markers")
+      end
+      events = []
+      Marker.after_find { events << :find }
+      Marker.after_update { events << :update }
+      Marker.after_destroy { events << :destroy }
+      stock = Marker.find(4294967297)
+      row = Qsql.with { |db| MarkerQueries::Find.call(db) }
+      marker = Qsql::Rails.instantiate(Marker, row, columns: { marker_id: :mid })
+      assert_instance_of SpecialMarker, marker
+      assert marker.persisted?
+      refute marker.changed?
+      assert_equal stock.attributes, marker.attributes
+      assert_equal 4294967297, marker.id
+      assert_equal "active", marker.phase
+      assert_equal "ok", marker.mood
+      assert_nil marker.note
+      assert_equal false, marker.visible
+      assert_equal 123456, marker.updated_at.usec
+      assert_equal 654321, marker.created_at.usec
+      assert_equal [:find, :find], events
+      assert_raises(ActiveRecord::RecordInvalid) { marker.update!(note: "invalid") }
+      stock.update!(note: "first update")
+      assert_raises(ActiveRecord::StaleObjectError) { marker.update!(note: "stale update") }
+      fresh = Qsql.with { |db| MarkerQueries::Find.call(db) }
+      marker = Qsql::Rails.instantiate(Marker, fresh, columns: { marker_id: :mid })
+      marker.update!(note: "checked update")
+      assert_equal 2, marker.version
+      marker.destroy!
+      assert_equal [:find, :find, :update, :find, :update, :destroy], events
+      refute Marker.exists?(4294967297)
+    RUBY
+  end
+
+  def test_checked_hydration_rejects_incomplete_or_incompatible_rows_before_callbacks
+    boot <<~RUBY
+      class Widget < ActiveRecord::Base
+        after_find { raise "must not instantiate invalid projection" }
+      end
+      ActiveRecord::Base.lease_connection.execute(<<~SQL)
+        ALTER TABLE widgets ADD COLUMN lock_version integer NOT NULL DEFAULT 0;
+      SQL
+      module ProjectionQueries
+        extend Qsql::Queries
+        MissingId = one("SELECT label, lock_version FROM widgets")
+        MissingLock = one("SELECT id, label FROM widgets")
+        TextId = one("SELECT id::text, label, lock_version FROM widgets")
+        NullId = one("SELECT NULL::integer AS id, label, lock_version FROM widgets")
+        Full = one("SELECT * FROM widgets")
+      end
+      Qsql.with do |db|
+        { MissingId: /missing column "id"/, MissingLock: /missing column "lock_version"/,
+          TextId: /expected integer [(]OID/, NullId: /must not be NULL/ }.each do |query, message|
+          row = ProjectionQueries.const_get(query).call(db)
+          assert_match message, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Widget, row) }.message
+        end
+        row = ProjectionQueries::Full.call(db)
+        assert_match(/unknown model columns/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { typo: :id })
+        end.message)
+        assert_match(/missing column "typo"/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { id: :typo })
+        end.message)
+        assert_match(/distinct row column/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { id: :lock_version })
+        end.message)
+      end
+      assert_raises(ArgumentError) { Qsql::Rails.instantiate(Widget, { id: 1 }) }
+    RUBY
+  end
+
+  def test_checked_hydration_composite_key_local_timestamp_and_unsupported_database_types
+    boot <<~RUBY
+      ENV["TZ"] = "America/New_York"
+      ActiveRecord.default_timezone = :local
+      ActiveRecord::Base.lease_connection.execute(<<~SQL)
+        CREATE TABLE members (team_id bigint, person_id uuid, seen_at timestamp, languages text[], PRIMARY KEY (team_id, person_id));
+        INSERT INTO members VALUES (42, '00000000-0000-0000-0000-000000000042', '2026-03-01 08:30:00.000001', ARRAY['en', NULL]);
+        CREATE TABLE payloads (id bigint PRIMARY KEY, document jsonb);
+        INSERT INTO payloads VALUES (42, 'null'::jsonb);
+      SQL
+      class Member < ActiveRecord::Base; end
+      class Payload < ActiveRecord::Base; end
+      module HydrationQueries
+        extend Qsql::Queries
+        MemberRow = one("SELECT * FROM members")
+        PayloadRow = one("SELECT * FROM payloads")
+      end
+      member, payload = Qsql.with do |db|
+        [HydrationQueries::MemberRow.call(db), HydrationQueries::PayloadRow.call(db)]
+      end
+      record = Qsql::Rails.instantiate(Member, member)
+      assert_equal [42, "00000000-0000-0000-0000-000000000042"], record.id
+      assert_equal Member.first.attributes, record.attributes
+      assert_equal Time.local(2026, 3, 1, 8, 30, 0, 1), record.seen_at
+      assert_equal ["en", nil], record.languages
+      record.languages << "fr"
+      assert record.languages_changed?
+      record.save!
+      assert_equal ["en", nil, "fr"], record.reload.languages
+      assert_match(/does not support jsonb/, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Payload, payload) }.message)
+    RUBY
+  end
+
   def test_reconnecting_the_same_pg_object_clears_old_statement_names_before_a_transaction
     boot <<~RUBY
       base = ActiveRecord::Base
