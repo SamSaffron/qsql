@@ -333,6 +333,30 @@ MarkRead = value <<~SQL
 SQL
 ```
 
+Use a data-modifying CTE when the next write needs the first write's results. In this example, rows locked by another worker are skipped; `Logged` returns the actual updated attempts as typed rows:
+
+```ruby
+Logged = many <<~SQL
+  WITH input AS (
+    SELECT * FROM unnest(:ids::bigint[], :deltas::integer[]) AS batch(id, delta)
+  ), locked AS (
+    SELECT j.id, input.delta FROM jobs j JOIN input USING (id)
+    ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+  ), changed AS (
+    UPDATE jobs j SET attempts = j.attempts + locked.delta
+    FROM locked WHERE j.id = locked.id RETURNING j.id, j.attempts
+  ), logged AS (
+    INSERT INTO job_audit (job_id, attempts)
+    SELECT id, attempts FROM changed RETURNING job_id, attempts
+  )
+  SELECT job_id, attempts FROM logged
+SQL
+```
+
+Build the arrays from the same pairs and make the input keys unique: PostgreSQL pads shorter arrays with NULL, and an `UPDATE ... FROM` can choose an arbitrary match if the input repeats a key. Inside data-modifying CTEs, use `RETURNING` to pass changed rows between steps; do not reread the base table expecting to see a sibling CTE's changes.
+
+Use `ON CONFLICT` for unique-key upserts. For more general conditional DML, `MERGE` works with `exec` on PostgreSQL 15+, or with `one`/`many` and `RETURNING` on PostgreSQL 17+. `MERGE` has different concurrency guarantees from `INSERT ... ON CONFLICT`; choose based on the semantics you need, not just syntax.
+
 ```ruby
 db.transaction do
   Forum::MarkRead.call(db, topic_id: 1, viewer: 9, post_number: 4)   # => 4

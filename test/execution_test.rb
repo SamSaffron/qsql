@@ -44,6 +44,66 @@ class ExecutionTest < QsqlTest
     pg&.close
   end
 
+  def test_locked_cte_can_batch_update_and_feed_typed_returning_into_another_write
+    db.pg.exec(<<~SQL).clear
+      CREATE TABLE write_jobs (id bigint PRIMARY KEY, attempts integer NOT NULL);
+      CREATE TABLE write_audit (job_id bigint, attempts integer);
+      INSERT INTO write_jobs VALUES (4294967297, 0), (4294967298, 2), (4294967299, 0);
+    SQL
+    q = queries do
+      const_set(:Claim, many(<<~SQL))
+        WITH input AS (
+          SELECT * FROM unnest(:ids::bigint[], :deltas::integer[]) AS batch(id, delta)
+        ), locked AS (
+          SELECT j.id, input.delta FROM write_jobs j JOIN input USING (id)
+          ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+        ), changed AS (
+          UPDATE write_jobs j SET attempts = j.attempts + locked.delta
+          FROM locked WHERE j.id = locked.id RETURNING j.id, j.attempts
+        ), logged AS (
+          INSERT INTO write_audit SELECT id, attempts FROM changed RETURNING job_id, attempts
+        )
+        SELECT job_id, attempts FROM logged ORDER BY job_id
+      SQL
+    end
+    q::Claim.compile!(db)
+    assert q::Claim.write?
+    PG.connect(db.pg.conninfo_hash.compact) do |locker|
+      locker.exec("BEGIN; SELECT id FROM write_jobs WHERE id = 4294967299 FOR UPDATE").clear
+      rows = q::Claim.call(db, ids: [4294967297, 4294967298, "4294967299"], deltas: [1, "2", 3])
+      assert_equal [[4294967297, 1], [4294967298, 4]], rows.map { |r| [r.job_id, r.attempts] }
+      assert_equal [["1"], ["4"]], db.catalog("SELECT attempts FROM write_audit ORDER BY job_id")
+      locker.exec("ROLLBACK").clear
+    end
+    assert_equal [["1"], ["4"], ["0"]], db.catalog("SELECT attempts FROM write_jobs ORDER BY id")
+  ensure
+    db.pg.exec("DROP TABLE IF EXISTS write_audit, write_jobs").clear
+  end
+
+  def test_merge_returning_with_typed_batch_input
+    skip "MERGE RETURNING requires PostgreSQL 17+" if db.pg.server_version < 170_000
+    db.pg.exec(<<~SQL).clear
+      CREATE TABLE write_merge (id bigint PRIMARY KEY, count integer NOT NULL);
+      INSERT INTO write_merge VALUES (4294967297, 2);
+    SQL
+    q = queries do
+      const_set(:MergeBatch, many(<<~SQL))
+        MERGE INTO write_merge AS target
+        USING unnest(:ids::bigint[], :deltas::integer[]) AS source(id, delta)
+        ON target.id = source.id
+        WHEN MATCHED THEN UPDATE SET count = target.count + source.delta
+        WHEN NOT MATCHED THEN INSERT (id, count) VALUES (source.id, source.delta)
+        RETURNING merge_action() AS action, target.id, target.count
+      SQL
+    end
+    q::MergeBatch.compile!(db)
+    assert_equal "MERGE", q::MergeBatch.write_reason
+    rows = q::MergeBatch.call(db, ids: [4294967297, 4294967298], deltas: [5, 9])
+    assert_equal [[4294967297, "UPDATE", 7], [4294967298, "INSERT", 9]], rows.map { |r| [r.id, r.action, r.count] }.sort
+  ensure
+    db.pg.exec("DROP TABLE IF EXISTS write_merge").clear if q
+  end
+
   def test_notifications_include_unnamed_calls_associations_and_rows_affected
     events = []
     handle = Qsql.subscribe { |event| events << event }
