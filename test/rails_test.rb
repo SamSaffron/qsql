@@ -80,6 +80,34 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_qsql_holds_the_rails_lock_for_the_pinned_connection_block
+    boot <<~RUBY
+      require "timeout"
+      base = ActiveRecord::Base
+      pool = base.connection_pool
+      pool.pin_connection!(true)
+      begin
+        adapter = base.lease_connection
+        worker = nil
+        begin
+          Qsql.with do |db|
+            # The contender can only stop by waiting for the lock or by exiting.
+            # It does no database I/O that could also put it to sleep.
+            worker = Thread.new { adapter.lock.synchronize { :acquired } }
+            Timeout.timeout(5) { Thread.pass until worker.stop? }
+            assert_equal "sleep", worker.status, "Rails' lock must still be held inside Qsql.with"
+            assert_equal "primary", ItemQueries::First.call(db)
+          end
+        ensure
+          assert worker.join(5), "Qsql.with did not release Rails' lock" if worker
+        end
+        assert_equal :acquired, worker.value
+      ensure
+        pool.unpin_connection!
+      end
+    RUBY
+  end
+
   def test_qsql_write_shares_the_transaction_without_running_model_callbacks
     boot <<~RUBY
       committed = []

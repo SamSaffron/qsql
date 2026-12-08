@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Fixed the Rails integration to hold Active Record's adapter lock throughout `Qsql.with`, preventing QSQL and Rails queries from interleaving on connections shared across threads, such as in transactional system tests.
+- Added `Qsql.source.with(connection_owner: ApplicationRecord)` so Rails apps can follow role and shard switches scoped to an abstract model. The default remains `ActiveRecord::Base`.
+- Added opt-in pipeline instrumentation via `Qsql.subscribe(:pipeline)`, reporting the statement count and acknowledged PostgreSQL Syncs for execution batches.
+- Expanded the benchmarks and documented practical patterns for batching, nullable key pairs, and porting Rails reads to QSQL.
+
 ## 0.1.0
 
 Initial RubyGems release of qsql, a SQL-first data access layer for Ruby and PostgreSQL.
