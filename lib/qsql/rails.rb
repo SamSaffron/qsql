@@ -3,6 +3,7 @@
 require "qsql"
 require "rails"
 require "active_support/notifications"
+require_relative "rails/hydration"
 
 module Qsql
   module Rails
@@ -31,6 +32,16 @@ module Qsql
     class Source
       def initialize(prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)
         @options = { prepare:, max_prepared:, pooler: }.freeze
+      end
+
+      # Let Rails manage transaction nesting and callback promotion. The existing
+      # source will materialize that transaction on the same owner's lease.
+      def transaction(connection_owner: ActiveRecord::Base, requires_new: false, isolation: nil)
+        connection_owner.with_connection(prevent_permanent_checkout: true) do
+          connection_owner.transaction(requires_new:, isolation:) do |transaction|
+            with(connection_owner:) { |db| yield db, transaction }
+          end
+        end
       end
 
       def with(connection_owner: ActiveRecord::Base)

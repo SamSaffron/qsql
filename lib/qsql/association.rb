@@ -4,7 +4,7 @@ module Qsql
   # has_many: one extra fixed-shape statement, stitched to its parents by generated code.
   class Association
     # Child binds, other than the array of keys, that are passed on from the parent's binds.
-    attr_reader :forwarded
+    attr_reader :forwarded, :child, :name
 
     def initialize(parent, name, child, key, foreign_key, bind, pluck)
       @parent, @name, @child, @key, @foreign_key, @bind, @pluck = parent, name, child, key, foreign_key, bind, pluck
@@ -14,7 +14,7 @@ module Qsql
 
     # parent is the statement being loaded: the query itself or one of its variants.
     def compile!(parent)
-      return self if @forwarded
+      fail!("#{@child.label} is classified as a write (#{@child.write_reason}); use a read-only many query as the child") if @child.write?
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
       parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
       arrays = @child.params.select { |param| param.type.end_with?("[]") }.map(&:name)
@@ -26,24 +26,36 @@ module Qsql
       forwarded = @child.params.reject { |param| param.name == @bind }
       missing = forwarded.map(&:name) - parent.params.map(&:name)
       missing.empty? or fail!("#{@child.label} takes :#{missing.first}, which #{@parent.name} does not; a child can only share its parent's binds")
-      values = @child.params.map { |param| param.name == @bind ? "buckets.keys" : param.name }
-      instance_eval(<<~RUBY, __FILE__, __LINE__ + 1)
-        def load(db, rows#{forwarded.map { |param| ", #{param.name}" }.join})
-          return if rows.empty?
-          #{Statement.coercions(forwarded).join("\n          ")}
+      # Validation above is per parent variant. Only the loader is shared across variants.
+      return self if @forwarded
+      locals = forwarded.each_with_index.to_h { |param, i| [param.name, "bind#{i}"] }
+      values = @child.params.map { |param| param.name == @bind ? "buckets.keys" : locals.fetch(param.name) }
+      singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+        def load(db, rows, pipeline#{locals.values.map { |local| ", #{local}" }.join})
+          #{Statement.coercions(forwarded, locals).join("\n          ")}
           buckets = {}
           rows.each do |row|
             key = row.#{@key}
             row.#{@name} = key.nil? ? [] : (buckets[key] ||= [])
           end
           return if buckets.empty?
-          result = db.exec(@child, [#{values.join(', ')}])
-          #{stitch}
+          params = [#{values.join(', ')}]
+          if pipeline
+            pipeline.__send__(:enqueue, @child, params) { |typed| stitch_result(typed, buckets) }
+          else
+            result = db.exec(@child, params)
+            stitch_result(result, buckets)
+          end
         ensure
           result&.clear
         end
+
+        private def stitch_result(result, buckets)
+          #{stitch}
+          buckets
+        end
       RUBY
-      @forwarded = forwarded.map(&:name)
+      @forwarded = locals.keys.freeze
       self
     end
 

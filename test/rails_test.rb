@@ -128,6 +128,240 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_source_transaction_uses_the_selected_owner_and_releases_its_checkout
+    boot <<~RUBY
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to shards: { default: { writing: :primary }, other: { writing: :alternate } }
+      end
+
+      events = []
+      ApplicationRecord.connected_to(role: :writing, shard: :other) do
+        refute ApplicationRecord.connection_pool.active_connection?
+        result = Qsql.source.transaction(connection_owner: ApplicationRecord) do |db, transaction|
+          adapter = ApplicationRecord.lease_connection
+          assert_same transaction, ApplicationRecord.current_transaction
+          assert_same adapter.raw_connection, db.pg
+          assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
+          assert_equal adapter.select_value("SELECT pg_backend_pid()"), db.catalog("SELECT pg_backend_pid()").dig(0, 0).to_i
+          assert_equal "alternate", ItemQueries::First.call(db)
+          ItemQueries::Insert.call(db, label: "alternate write")
+          assert_equal 2, adapter.select_value("SELECT COUNT(*) FROM widgets")
+          transaction.after_commit { events << :commit }
+          transaction.after_rollback { events << :rollback }
+          assert_empty events
+          :result
+        end
+        assert_equal :result, result
+        refute ApplicationRecord.connection_pool.active_connection?
+        assert_equal [:commit], events
+      end
+      assert_equal 1, ActiveRecord::Base.with_connection { |c| c.select_value("SELECT COUNT(*) FROM widgets") }
+    RUBY
+  end
+
+  def test_source_transaction_joins_and_promotes_or_rolls_back_savepoint_callbacks
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      events = []
+      base.transaction do |outer|
+        Qsql.source.transaction do |db, joined|
+          assert_same outer, joined
+          ItemQueries::Insert.call(db, label: "joined")
+          joined.after_rollback { events << :joined_rollback }
+        end
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          refute_same outer, inner
+          ItemQueries::Insert.call(db, label: "rolled back at savepoint")
+          inner.after_commit { events << :unexpected_commit }
+          inner.after_rollback { events << :savepoint_rollback }
+          raise ActiveRecord::Rollback
+        end
+        assert_equal [:savepoint_rollback], events
+        assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          ItemQueries::Insert.call(db, label: "released savepoint")
+          inner.after_commit { events << :unexpected_commit }
+          inner.after_rollback { events << :promoted_rollback }
+        end
+        assert_equal [:savepoint_rollback], events
+        raise ActiveRecord::Rollback
+      end
+      assert_equal [:savepoint_rollback, :joined_rollback, :promoted_rollback], events
+      assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+
+      base.transaction do
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          ItemQueries::Insert.call(db, label: "committed savepoint")
+          inner.after_commit { events << :promoted_commit }
+        end
+        refute_includes events, :promoted_commit
+      end
+      assert_equal :promoted_commit, events.last
+      assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_source_transaction_propagates_qsql_failure_without_replay
+    boot <<~RUBY
+      module FailureQueries
+        extend Qsql::Queries
+        Fail = value("SELECT 9 / :n::int AS n")
+      end
+      attempts = 0
+      events = []
+      base = ActiveRecord::Base
+      base.transaction do
+        base.lease_connection.execute("SELECT 1") # force a real savepoint, not Rails' restart optimization
+        error = assert_raises(Qsql::PipelineError) do
+          Qsql.source.transaction(requires_new: true) do |db, transaction|
+            attempts += 1
+            transaction.after_commit { events << :unexpected_commit }
+            transaction.after_rollback { events << :rollback }
+            db.pipeline do |batch|
+              batch.call(ItemQueries::Insert, label: "rolled back")
+              batch.call(FailureQueries::Fail, n: 0)
+            end
+          end
+        end
+        assert_instance_of PG::DivisionByZero, error.cause
+        assert_equal [:rollback], events
+        assert_equal 1, attempts
+        assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+        Qsql.with { |db| ItemQueries::Insert.call(db, label: "still usable") }
+      end
+      assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_checked_hydration_preserves_types_sti_and_the_normal_model_lifecycle
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      base.lease_connection.execute(<<~SQL)
+        CREATE TYPE hydration_mood AS ENUM ('ok', 'sad');
+        CREATE TABLE markers (
+          marker_id bigint PRIMARY KEY, type text, version integer NOT NULL DEFAULT 0,
+          phase integer NOT NULL, mood hydration_mood NOT NULL, note text, visible boolean NOT NULL,
+          updated_at timestamp(6) NOT NULL, created_at timestamptz(6) NOT NULL
+        );
+        INSERT INTO markers VALUES (4294967297, 'SpecialMarker', 0, 1, 'ok', NULL, false,
+          '2026-01-02 03:04:05.123456', '2026-01-02 05:04:05.654321+02');
+      SQL
+      class Marker < ActiveRecord::Base
+        self.primary_key = "marker_id"
+        self.locking_column = "version"
+        enum :phase, { inactive: 0, active: 1 }
+        validates :note, exclusion: { in: ["invalid"] }
+      end
+      class SpecialMarker < Marker
+        self.locking_column = "version"
+      end
+      module MarkerQueries
+        extend Qsql::Queries
+        Find = one("SELECT marker_id AS mid, type, version, phase, mood, note, visible, updated_at, created_at, 1 AS extra FROM markers")
+      end
+      events = []
+      Marker.after_find { events << :find }
+      Marker.after_update { events << :update }
+      Marker.after_destroy { events << :destroy }
+      stock = Marker.find(4294967297)
+      row = Qsql.with { |db| MarkerQueries::Find.call(db) }
+      marker = Qsql::Rails.instantiate(Marker, row, columns: { marker_id: :mid })
+      assert_instance_of SpecialMarker, marker
+      assert marker.persisted?
+      refute marker.changed?
+      assert_equal stock.attributes, marker.attributes
+      assert_equal 4294967297, marker.id
+      assert_equal "active", marker.phase
+      assert_equal "ok", marker.mood
+      assert_nil marker.note
+      assert_equal false, marker.visible
+      assert_equal 123456, marker.updated_at.usec
+      assert_equal 654321, marker.created_at.usec
+      assert_equal [:find, :find], events
+      assert_raises(ActiveRecord::RecordInvalid) { marker.update!(note: "invalid") }
+      stock.update!(note: "first update")
+      assert_raises(ActiveRecord::StaleObjectError) { marker.update!(note: "stale update") }
+      fresh = Qsql.with { |db| MarkerQueries::Find.call(db) }
+      marker = Qsql::Rails.instantiate(Marker, fresh, columns: { marker_id: :mid })
+      marker.update!(note: "checked update")
+      assert_equal 2, marker.version
+      marker.destroy!
+      assert_equal [:find, :find, :update, :find, :update, :destroy], events
+      refute Marker.exists?(4294967297)
+    RUBY
+  end
+
+  def test_checked_hydration_rejects_incomplete_or_incompatible_rows_before_callbacks
+    boot <<~RUBY
+      class Widget < ActiveRecord::Base
+        after_find { raise "must not instantiate invalid projection" }
+      end
+      ActiveRecord::Base.lease_connection.execute(<<~SQL)
+        ALTER TABLE widgets ADD COLUMN lock_version integer NOT NULL DEFAULT 0;
+      SQL
+      module ProjectionQueries
+        extend Qsql::Queries
+        MissingId = one("SELECT label, lock_version FROM widgets")
+        MissingLock = one("SELECT id, label FROM widgets")
+        TextId = one("SELECT id::text, label, lock_version FROM widgets")
+        NullId = one("SELECT NULL::integer AS id, label, lock_version FROM widgets")
+        Full = one("SELECT * FROM widgets")
+      end
+      Qsql.with do |db|
+        { MissingId: /missing column "id"/, MissingLock: /missing column "lock_version"/,
+          TextId: /expected integer [(]OID/, NullId: /must not be NULL/ }.each do |query, message|
+          row = ProjectionQueries.const_get(query).call(db)
+          assert_match message, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Widget, row) }.message
+        end
+        row = ProjectionQueries::Full.call(db)
+        assert_match(/unknown model columns/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { typo: :id })
+        end.message)
+        assert_match(/missing column "typo"/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { id: :typo })
+        end.message)
+        assert_match(/distinct row column/, assert_raises(ArgumentError) do
+          Qsql::Rails.instantiate(Widget, row, columns: { id: :lock_version })
+        end.message)
+      end
+      assert_raises(ArgumentError) { Qsql::Rails.instantiate(Widget, { id: 1 }) }
+    RUBY
+  end
+
+  def test_checked_hydration_composite_key_local_timestamp_and_unsupported_database_types
+    boot <<~RUBY
+      ENV["TZ"] = "America/New_York"
+      ActiveRecord.default_timezone = :local
+      ActiveRecord::Base.lease_connection.execute(<<~SQL)
+        CREATE TABLE members (team_id bigint, person_id uuid, seen_at timestamp, languages text[], PRIMARY KEY (team_id, person_id));
+        INSERT INTO members VALUES (42, '00000000-0000-0000-0000-000000000042', '2026-03-01 08:30:00.000001', ARRAY['en', NULL]);
+        CREATE TABLE payloads (id bigint PRIMARY KEY, document jsonb);
+        INSERT INTO payloads VALUES (42, 'null'::jsonb);
+      SQL
+      class Member < ActiveRecord::Base; end
+      class Payload < ActiveRecord::Base; end
+      module HydrationQueries
+        extend Qsql::Queries
+        MemberRow = one("SELECT * FROM members")
+        PayloadRow = one("SELECT * FROM payloads")
+      end
+      member, payload = Qsql.with do |db|
+        [HydrationQueries::MemberRow.call(db), HydrationQueries::PayloadRow.call(db)]
+      end
+      record = Qsql::Rails.instantiate(Member, member)
+      assert_equal [42, "00000000-0000-0000-0000-000000000042"], record.id
+      assert_equal Member.first.attributes, record.attributes
+      assert_equal Time.local(2026, 3, 1, 8, 30, 0, 1), record.seen_at
+      assert_equal ["en", nil], record.languages
+      record.languages << "fr"
+      assert record.languages_changed?
+      record.save!
+      assert_equal ["en", nil, "fr"], record.reload.languages
+      assert_match(/does not support jsonb/, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Payload, payload) }.message)
+    RUBY
+  end
+
   def test_reconnecting_the_same_pg_object_clears_old_statement_names_before_a_transaction
     boot <<~RUBY
       base = ActiveRecord::Base
@@ -242,6 +476,27 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_read_only_rails_source_rejects_writable_cte_locks_and_merge
+    boot <<~RUBY
+      module GuardedWrites
+        extend Qsql::Queries
+        Cte = many("WITH inserted AS (INSERT INTO widgets (label) VALUES (:label) RETURNING id, label) SELECT * FROM inserted")
+        Lock = one("WITH locked AS (SELECT id FROM widgets FOR UPDATE SKIP LOCKED) SELECT * FROM locked")
+        Merge = exec("MERGE INTO widgets w USING (SELECT :label::text AS label) s ON w.label = s.label WHEN NOT MATCHED THEN INSERT (label) VALUES (s.label)")
+      end
+      ActiveRecord::Base.while_preventing_writes do
+        Qsql.source.transaction do |db, _transaction|
+          queries = [[GuardedWrites::Cte, { label: "cte" }], [GuardedWrites::Lock, {}]]
+          queries << [GuardedWrites::Merge, { label: "merge" }] if db.pg.server_version >= 150_000
+          queries.each do |query, binds|
+            assert_raises(ActiveRecord::ReadOnlyError) { query.call(db, **binds) }
+            refute_includes db.prepared, query.pg_name
+          end
+        end
+      end
+    RUBY
+  end
+
   def test_rails_read_only_is_checked_before_send_and_server_error_is_translated
     boot <<~RUBY
       base = ActiveRecord::Base
@@ -271,7 +526,7 @@ class QsqlRailsTest < Minitest::Test
           Qsql.with do |db|
             error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked by postgres") }
             assert_instance_of PG::ReadOnlySqlTransaction, error.cause
-            assert_same error, events.fetch(0).payload.fetch(:error)
+            assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), events.fetch(0).payload.fetch(:error)
           end
         end
         assert_equal 1, events.size
@@ -343,6 +598,34 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_notification_bridge_does_not_publish_server_details_or_translated_causes
+    @pg.exec(<<~SQL).clear
+      CREATE FUNCTION #{@schema}.reject_widget() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'sample server message' USING ERRCODE = '25006', DETAIL = NEW.label;
+      END $$;
+      CREATE TRIGGER reject_widget BEFORE INSERT ON #{@schema}.widgets
+        FOR EACH ROW EXECUTE FUNCTION #{@schema}.reject_widget();
+    SQL
+    boot <<~RUBY
+      events = []
+      marker = "sample-private-widget"
+      ActiveSupport::Notifications.subscribed(->(event) { events << event }, "sql.qsql") do
+        Qsql.with do |db|
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: marker) }
+          assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+          assert_equal marker, error.cause.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
+          assert_includes error.message, marker
+        end
+      end
+      assert_equal 1, events.size
+      payload = events.first.payload
+      assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), payload.fetch(:error)
+      refute_includes payload.inspect, marker
+      refute_includes payload.inspect, "sample server message"
+    RUBY
+  end
+
   def test_notification_bridge_preserves_payload_and_elapsed_time
     boot <<~RUBY
       notifications = ActiveSupport::Notifications
@@ -394,6 +677,23 @@ class QsqlRailsTest < Minitest::Test
     assert results.all? { |entry| entry.fetch("status") == "ok" }
     assert_equal({ "ItemQueries::Insert" => "INSERT", "ItemQueries::Rename" => "UPDATE" },
                  results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
+  end
+
+  def test_rake_strict_mode_uses_the_configured_variant_limit_without_boot
+    File.write(File.join(@root, "extra_queries/filtered_queries.rb"), <<~RUBY)
+      module FilteredQueries
+        extend Qsql::Queries
+        List = value("SELECT 1 AS n /*small*/").optional(:small, "LIMIT 1")
+      end
+    RUBY
+    env = FORBID_BOOT.merge("QSQL_CHECK_STRICT" => "1", "QSQL_MAX_VARIANTS" => "1")
+    stdout, stderr, status = rake("qsql:check:json", env:)
+    assert_equal 1, status.exitstatus, stderr
+    gap = JSON.parse(stdout).find { |entry| entry["coverage"] == "incomplete" }
+    assert_equal ["FilteredQueries::List", "fail"], gap.values_at("name", "status")
+    stdout, stderr, status = rake("qsql:check:json", env: env.merge("QSQL_MAX_VARIANTS" => "2"))
+    assert status.success?, "#{stdout}\n#{stderr}"
+    refute JSON.parse(stdout).any? { |entry| entry["coverage"] }
   end
 
   def test_rake_check_fails_on_bad_queries_and_redacts_db_config_errors

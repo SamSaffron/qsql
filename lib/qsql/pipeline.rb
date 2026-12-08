@@ -34,7 +34,7 @@ module Qsql
       def settled? = @settled
     end
 
-    Entry = Struct.new(:statement, :params, :future, :prepared, :started, :result, :event)
+    Entry = Struct.new(:statement, :params, :future, :prepared, :started, :result, :event, :consume)
     private_constant :Entry
 
     def initialize(db, prepared, checked)
@@ -52,14 +52,7 @@ module Qsql
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
       @db.check_write!(statement) if statement.write?
-      future = Result.new(statement)
-      params = statement.pipeline_params(**binds)
-      if params
-        @entries << Entry.new(statement, params, future, @db.prepare? && !statement.custom_plan?)
-      else
-        @entries << Entry.new(statement, nil, future)
-      end
-      future
+      enqueue(statement, statement.pipeline_params(**binds))
     end
 
     def run
@@ -69,7 +62,6 @@ module Qsql
         return
       end
       @subscribers = Qsql.subscribers
-      pending = @prepared.dup # speculative LRU; the real cache changes only on acknowledged results
       commands = []
       @tracked_prepares = @db.tracked_prepares?
       sending = nil
@@ -80,7 +72,7 @@ module Qsql
             next unless entry.params
             sending = entry
             entry.started = Instrumentation.now if @subscribers
-            send_entry(entry, pending, commands)
+            send_entry(entry, commands)
           end
         rescue StandardError => error
           send_error = error
@@ -130,25 +122,33 @@ module Qsql
 
     private
 
+    # A compiled association can supply its own consumer to stitch a typed result before it is cleared.
+    def enqueue(statement, params, &consume)
+      future = Result.new(statement)
+      entry = Entry.new(statement, params, future, params && @db.prepare? && !statement.custom_plan?)
+      entry.consume = consume if consume
+      @entries << entry
+      future
+    end
+
     def publish_sync(commands, listeners)
       statement_count = commands.count { |kind,| kind == :execute }
       event = PipelineEvent.new(statement_count:, sync_count: 1, connection: @pg).freeze
       listeners.each { |listener| listener.call(event) }
     end
 
-    def send_entry(entry, pending, commands)
+    def send_entry(entry, commands)
       statement = entry.statement
       key = statement.key
-      if entry.prepared && !pending.key?(key)
-        # Trim after Sync. PgBouncer also acts on Close before PostgreSQL acknowledges it.
-        @sending_parse = key if @tracked_prepares
-        @pg.send_prepare(statement.pg_name, statement.sql)
-        @sending_parse = nil
-        commands << [:parse, entry, key]
-      end
       if entry.prepared
-        pending.delete(key)
-        pending[key] = true
+        # The real LRU changes only on acknowledgment; remember just the names this batch introduces.
+        unless @prepared.key?(key) || @new_parses&.key?(key)
+          @sending_parse = key if @tracked_prepares
+          @pg.send_prepare(statement.pg_name, statement.sql)
+          @sending_parse = nil
+          commands << [:parse, entry, key]
+          (@new_parses ||= {})[key] = true
+        end
         @pg.send_query_prepared(statement.pg_name, entry.params, statement.format, statement.param_map)
       else
         @pg.send_query_params(statement.sql, entry.params, statement.format, statement.param_map)
@@ -257,7 +257,7 @@ module Qsql
       label = entry.statement.label
       failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
       entry.future.reject(failure, error)
-      entry.event = Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure) if @subscribers && entry.started
+      entry.event = Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure, error) if @subscribers && entry.started
     end
 
     def skip(entry, reason)
@@ -270,7 +270,8 @@ module Qsql
       elsif entry.result
         begin
           entry.result.type_map = entry.statement.result_map
-          entry.future.resolve(entry.statement.load_result(entry.result))
+          value = entry.consume ? entry.consume.call(entry.result) : entry.statement.load_result(entry.result)
+          entry.future.resolve(value)
         rescue StandardError => error
           reject(entry, error)
         end

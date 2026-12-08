@@ -13,12 +13,13 @@ module Qsql
     NO_BINDS = [].freeze
 
     # pg's integer encoder is lossy for strings, so integer binds are checked in Ruby first.
-    def self.coercions(params)
+    def self.coercions(params, locals = nil)
       params.filter_map do |param|
+        local = locals ? locals.fetch(param.name) : param.name
         if INTEGERS.include?(param.type)
-          "#{param.name} = Qsql.int(:#{param.name}, #{param.name}) unless Integer === #{param.name}"
+          "#{local} = Qsql.int(:#{param.name}, #{local}) unless Integer === #{local}"
         elsif INTEGERS.include?(param.type.delete_suffix("[]"))
-          "#{param.name} = Qsql.ints(:#{param.name}, #{param.name})"
+          "#{local} = Qsql.ints(:#{param.name}, #{local})"
         end
       end
     end
@@ -207,7 +208,7 @@ module Qsql
     # Queries are named by the constant they are assigned to.
     def name
       @name ||= begin
-        const = @owner.constants(false).find { |c| @owner.const_get(c).equal?(self) }
+        const = @owner.constants(false).find { |c| !@owner.autoload?(c, false) && @owner.const_get(c, false).equal?(self) }
         const or raise DefinitionError, "the query at #{@location} must be assigned to a constant"
         "#{@owner.name}::#{const}"
       end
@@ -306,7 +307,7 @@ module Qsql
 
     # All variants share one row class and one result shape.
     def row_class_for(statement)
-      shape = statement.columns.map { |c| [c.name, c.type] }
+      shape = statement.columns.each_with_index.map { |c, i| [c.name, statement.signature[i][1]] }
       @shape ||= shape
       shape == @shape or statement.fail!("returns different columns than #{name}; optional parts must not change the SELECT list")
       return unless %i[many one].include?(@arity)
@@ -316,7 +317,7 @@ module Qsql
         statement.fail!("does not select #{@keyed.last}; select it or change the key column")
       end
       @row_source ||= Row.source(self, statement.columns)
-      @row_class ||= Row.build(self, @row_source, @row_blocks)
+      @row_class ||= Row.build(self, @row_source, @row_blocks, @shape)
     end
 
     def seal! = @sealed = true
@@ -356,9 +357,11 @@ module Qsql
 
   # A statement plus the associations to load with it.
   class Plan
+    attr_reader :statement, :associations
+
     def initialize(statement, associations)
       @statement = statement
-      @associations = associations
+      @associations = associations.freeze
     end
 
     def call(db, **binds)
@@ -375,17 +378,26 @@ module Qsql
       LOCK.synchronize do
         next if @compiled
         names = @statement.params.map(&:name)
+        # Only db and result are reserved bind names. Keep all other generated locals
+        # distinct from this statement's public keyword parameters.
+        fresh = lambda do |local|
+          local = "_#{local}" while names.include?(local.to_sym)
+          local
+        end
+        rows = fresh.call("rows")
+        batch = @associations.size > 1 ? fresh.call("pipeline") : nil
         loads = @associations.each_with_index.map do |association, i|
           association.compile!(@statement)
-          "@associations[#{i}].load(db, rows#{association.forwarded.map { |name| ", #{name}" }.join})"
-        end
+          "@associations[#{i}].load(db, #{rows}, #{batch || 'nil'}#{association.forwarded.map { |name| ", #{name}" }.join})"
+        end.join("\n")
         many = @statement.query.arity == :many
         singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
           def execute_call(db#{names.map { |n| ", #{n}:" }.join})
-            found = @statement.call(db#{names.map { |n| ", #{n}: #{n}" }.join})
-            #{many ? 'rows = found' : 'return unless found; rows = [found]'}
-            #{loads.join("\n            ")}
-            found
+            result = @statement.call(db#{names.map { |n| ", #{n}: #{n}" }.join})
+            return result if #{many ? 'result.empty?' : 'result.nil?'}
+            #{rows} = #{many ? 'result' : '[result]'}
+            #{batch ? "db.pipeline do |#{batch}|\n#{loads}\nend" : loads}
+            result
           end
 
           #{Statement.entry(:call, :execute_call, names, 1, "@statement.raise_bind_error")}

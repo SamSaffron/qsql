@@ -1,7 +1,8 @@
 name: CI
 on:
   push:
-    branches: [main]
+    # The Mastodon follow-up is delivered on its original, already-merged PR branch.
+    branches: [main, mastodon-learnings]
   pull_request:
 permissions:
   contents: read

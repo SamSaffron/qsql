@@ -32,6 +32,16 @@ class PipelineTest < QsqlTest
     assert_equal [query.pg_name], @batch_db.prepared
   end
 
+  def test_unnamed_batches_do_not_copy_the_named_statement_cache
+    Forum::UserById.call(@batch_db, id: 1)
+    cache = @batch_db.instance_variable_get(:@prepared)
+    cache.define_singleton_method(:dup) { raise "a batch must not copy the connection's prepared cache" }
+    names = @batch_db.prepared
+    handle = @batch_db.unprepared.pipeline { |p| p.call(Forum::UserById, id: 2) }
+    assert_equal "user2", handle.value.username
+    assert_equal names, @batch_db.prepared
+  end
+
   def test_unnamed_custom_and_first_compile_work_inside_a_transaction
     q = queries do
       const_set(:Cold, column("SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id /*small*/"))
@@ -132,6 +142,50 @@ class PipelineTest < QsqlTest
     assert_equal 1, q::Write.call(@batch_db, id: 1)
   ensure
     drop_fixture(:pipeline_writes)
+  end
+
+  def test_batched_typed_upserts_with_generated_ids_and_row_locks
+    @pg.exec(<<~SQL).clear
+      CREATE SEQUENCE qsql_write_ids;
+      CREATE FUNCTION qsql_write_id() RETURNS bigint LANGUAGE SQL VOLATILE
+        RETURN 4294967296 + nextval('qsql_write_ids');
+      CREATE TABLE qsql_write_rows (id bigint PRIMARY KEY DEFAULT qsql_write_id(), token text UNIQUE, counter integer NOT NULL);
+    SQL
+    q = queries do
+      const_set(:Add, many(<<~SQL))
+        INSERT INTO qsql_write_rows (token, counter)
+        SELECT token, delta FROM unnest(:tokens::text[], :deltas::integer[]) AS input(token, delta)
+        ON CONFLICT (token) DO UPDATE SET counter = qsql_write_rows.counter + EXCLUDED.counter
+        RETURNING id, token, counter
+      SQL
+      const_set(:Lock, one("SELECT id, counter FROM qsql_write_rows WHERE token = :token FOR UPDATE"))
+    end
+
+    records = @batch_db.transaction do
+      batches = @batch_db.pipeline do |batch|
+        [batch.call(q::Add, tokens: %w[a b], deltas: [1, "2"]),
+         batch.call(q::Add, tokens: ["c"], deltas: [3])]
+      end
+      batches.flat_map(&:value)
+    end
+    assert_equal({ "a" => 1, "b" => 2, "c" => 3 }, records.to_h { |row| [row.token, row.counter] })
+    assert_equal 3, records.map(&:id).uniq.size
+    assert records.all? { |row| row.id > 2**32 }
+    assert_raises(ArgumentError) { q::Add.call(@batch_db, tokens: ["a"], deltas: ["9x"]) }
+
+    original = records.find { |row| row.token == "a" }
+    @batch_db.transaction do
+      locked = q::Lock.call(@batch_db, token: "a")
+      assert_equal [original.id, 1], [locked.id, locked.counter]
+      assert_raises(PG::LockNotAvailable) do
+        db.catalog("SELECT id FROM qsql_write_rows WHERE token = 'a' FOR UPDATE NOWAIT")
+      end
+      updated = q::Add.call(@batch_db, tokens: ["a"], deltas: [4]).fetch(0)
+      assert_equal [original.id, 5], [updated.id, updated.counter]
+    end
+    assert_equal [["5"]], db.catalog("SELECT counter FROM qsql_write_rows WHERE token = 'a'")
+  ensure
+    @pg&.exec("DROP TABLE IF EXISTS qsql_write_rows; DROP FUNCTION IF EXISTS qsql_write_id(); DROP SEQUENCE IF EXISTS qsql_write_ids").clear
   end
 
   def test_eviction_and_repreparation_occur_in_order_inside_a_pipeline_and_transaction

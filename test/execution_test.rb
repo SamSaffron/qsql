@@ -44,6 +44,66 @@ class ExecutionTest < QsqlTest
     pg&.close
   end
 
+  def test_locked_cte_can_batch_update_and_feed_typed_returning_into_another_write
+    db.pg.exec(<<~SQL).clear
+      CREATE TABLE write_jobs (id bigint PRIMARY KEY, attempts integer NOT NULL);
+      CREATE TABLE write_audit (job_id bigint, attempts integer);
+      INSERT INTO write_jobs VALUES (4294967297, 0), (4294967298, 2), (4294967299, 0);
+    SQL
+    q = queries do
+      const_set(:Claim, many(<<~SQL))
+        WITH input AS (
+          SELECT * FROM unnest(:ids::bigint[], :deltas::integer[]) AS batch(id, delta)
+        ), locked AS (
+          SELECT j.id, input.delta FROM write_jobs j JOIN input USING (id)
+          ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+        ), changed AS (
+          UPDATE write_jobs j SET attempts = j.attempts + locked.delta
+          FROM locked WHERE j.id = locked.id RETURNING j.id, j.attempts
+        ), logged AS (
+          INSERT INTO write_audit SELECT id, attempts FROM changed RETURNING job_id, attempts
+        )
+        SELECT job_id, attempts FROM logged ORDER BY job_id
+      SQL
+    end
+    q::Claim.compile!(db)
+    assert q::Claim.write?
+    PG.connect(db.pg.conninfo_hash.compact) do |locker|
+      locker.exec("BEGIN; SELECT id FROM write_jobs WHERE id = 4294967299 FOR UPDATE").clear
+      rows = q::Claim.call(db, ids: [4294967297, 4294967298, "4294967299"], deltas: [1, "2", 3])
+      assert_equal [[4294967297, 1], [4294967298, 4]], rows.map { |r| [r.job_id, r.attempts] }
+      assert_equal [["1"], ["4"]], db.catalog("SELECT attempts FROM write_audit ORDER BY job_id")
+      locker.exec("ROLLBACK").clear
+    end
+    assert_equal [["1"], ["4"], ["0"]], db.catalog("SELECT attempts FROM write_jobs ORDER BY id")
+  ensure
+    db.pg.exec("DROP TABLE IF EXISTS write_audit, write_jobs").clear
+  end
+
+  def test_merge_returning_with_typed_batch_input
+    skip "MERGE RETURNING requires PostgreSQL 17+" if db.pg.server_version < 170_000
+    db.pg.exec(<<~SQL).clear
+      CREATE TABLE write_merge (id bigint PRIMARY KEY, count integer NOT NULL);
+      INSERT INTO write_merge VALUES (4294967297, 2);
+    SQL
+    q = queries do
+      const_set(:MergeBatch, many(<<~SQL))
+        MERGE INTO write_merge AS target
+        USING unnest(:ids::bigint[], :deltas::integer[]) AS source(id, delta)
+        ON target.id = source.id
+        WHEN MATCHED THEN UPDATE SET count = target.count + source.delta
+        WHEN NOT MATCHED THEN INSERT (id, count) VALUES (source.id, source.delta)
+        RETURNING merge_action() AS action, target.id, target.count
+      SQL
+    end
+    q::MergeBatch.compile!(db)
+    assert_equal "MERGE", q::MergeBatch.write_reason
+    rows = q::MergeBatch.call(db, ids: [4294967297, 4294967298], deltas: [5, 9])
+    assert_equal [[4294967297, "UPDATE", 7], [4294967298, "INSERT", 9]], rows.map { |r| [r.id, r.action, r.count] }.sort
+  ensure
+    db.pg.exec("DROP TABLE IF EXISTS write_merge").clear if q
+  end
+
   def test_notifications_include_unnamed_calls_associations_and_rows_affected
     events = []
     handle = Qsql.subscribe { |event| events << event }
@@ -65,15 +125,34 @@ class ExecutionTest < QsqlTest
     Qsql.unsubscribe(handle) if handle
   end
 
-  def test_notifications_on_execution_error_preserve_the_error
-    q = queries { const_set(:Divide, value("SELECT 1 / :divisor::int AS quotient")) }
-    event = nil
-    handle = Qsql.subscribe { |item| event = item }
-    error = assert_raises(PG::DivisionByZero) { q::Divide.call(db, divisor: 0) }
-    assert_same error, event.error
-    assert_equal q::Divide.label, event.label
-    assert_nil event.rows
-    assert_equal 1, q::Divide.call(db, divisor: 1)
+  def test_failed_statement_notifications_keep_server_details_only_on_the_raised_error
+    q = queries { const_set(:Insert, exec("INSERT INTO users (id, username) VALUES (-1, :username)")) }
+    marker = "sample-private-username"
+    events = []
+    handle = Qsql.subscribe { |event| events << event }
+    [false, true].each do |pipeline|
+      if pipeline
+        failure = assert_raises(Qsql::PipelineError) { db.pipeline { |p| p.call(q::Insert, username: marker) } }
+        original = failure.cause
+      else
+        original = failure = assert_raises(PG::NotNullViolation) { q::Insert.call(db, username: marker) }
+      end
+      assert_instance_of PG::NotNullViolation, original
+      detail = original.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
+      assert_includes detail, marker
+      assert_includes failure.message, marker
+      event = events.fetch(0)
+      assert_equal 1, events.size
+      events.clear
+      assert_equal q::Insert.label, event.label
+      assert_equal q::Insert.sql, event.sql
+      assert_nil event.rows
+      assert_equal Qsql::ErrorSummary.new(failure.class.name, "23502"), event.error
+      assert_predicate event.error, :frozen?
+      assert_predicate event.error.sqlstate, :frozen?
+      refute_includes event.inspect, marker
+      refute_includes event.inspect, "Failing row"
+    end
   ensure
     Qsql.unsubscribe(handle) if handle
   end

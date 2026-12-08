@@ -2,6 +2,8 @@
 
 module Qsql
   Event = Struct.new(:label, :sql, :prepared, :rows, :duration, :connection, :error, keyword_init: true)
+  # Log-facing metadata only: never retain an exception, its message, result or cause.
+  ErrorSummary = Data.define(:class_name, :sqlstate)
   PipelineEvent = Struct.new(:statement_count, :sync_count, :connection, keyword_init: true)
 
   class << self
@@ -38,9 +40,16 @@ module Qsql
       subscribers.each { |listener| listener.call(event) }
     end
 
-    def self.event(statement, prepared, pg, started, result, error = nil)
+    def self.event(statement, prepared, pg, started, result, error = nil, original_error = nil)
       duration = now - started
       rows = result && (result.nfields.zero? ? result.cmd_tuples : result.ntuples)
+      if error
+        source = original_error || error
+        source = source.cause unless PG::Error === source
+        diagnostic = source.result if PG::Error === source
+        state = diagnostic.error_field(PG::Result::PG_DIAG_SQLSTATE) if diagnostic && !diagnostic.cleared?
+        error = ErrorSummary.new(error.class.name, state&.freeze)
+      end
       Event.new(label: statement.label, sql: statement.sql, prepared: !!prepared, rows:,
                 duration:, connection: pg, error:).freeze
     end

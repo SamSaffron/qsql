@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 module Qsql
+  class TransactionRolledBack < Error; end
+
   # One per PG::Connection, and like the connection it belongs to one thread at a time.
   class DB
     STRINGS = PG::TypeMapAllStrings.new
@@ -211,8 +213,11 @@ module Qsql
       @pg.exec("BEGIN").clear
       begin
         value = yield self
-        @pg.exec("COMMIT").clear
-        committed = true
+        # PostgreSQL accepts COMMIT on a failed transaction but replies with ROLLBACK.
+        committed = @pg.exec("COMMIT") { |result| result.cmd_status == "COMMIT" }
+        unless committed
+          raise TransactionRolledBack, "PostgreSQL rolled back the transaction; rescue database errors outside db.transaction"
+        end
         value
       ensure
         unless committed || @pg.finished? || @pg.status == PG::CONNECTION_BAD || @pg.transaction_status == PG::PQTRANS_IDLE
