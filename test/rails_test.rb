@@ -100,6 +100,112 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_source_transaction_uses_the_selected_owner_and_releases_its_checkout
+    boot <<~RUBY
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to shards: { default: { writing: :primary }, other: { writing: :alternate } }
+      end
+
+      events = []
+      ApplicationRecord.connected_to(role: :writing, shard: :other) do
+        refute ApplicationRecord.connection_pool.active_connection?
+        result = Qsql.source.transaction(connection_owner: ApplicationRecord) do |db, transaction|
+          adapter = ApplicationRecord.lease_connection
+          assert_same transaction, ApplicationRecord.current_transaction
+          assert_same adapter.raw_connection, db.pg
+          assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
+          assert_equal adapter.select_value("SELECT pg_backend_pid()"), db.catalog("SELECT pg_backend_pid()").dig(0, 0).to_i
+          assert_equal "alternate", ItemQueries::First.call(db)
+          ItemQueries::Insert.call(db, label: "alternate write")
+          assert_equal 2, adapter.select_value("SELECT COUNT(*) FROM widgets")
+          transaction.after_commit { events << :commit }
+          transaction.after_rollback { events << :rollback }
+          assert_empty events
+          :result
+        end
+        assert_equal :result, result
+        refute ApplicationRecord.connection_pool.active_connection?
+        assert_equal [:commit], events
+      end
+      assert_equal 1, ActiveRecord::Base.with_connection { |c| c.select_value("SELECT COUNT(*) FROM widgets") }
+    RUBY
+  end
+
+  def test_source_transaction_joins_and_promotes_or_rolls_back_savepoint_callbacks
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      events = []
+      base.transaction do |outer|
+        Qsql.source.transaction do |db, joined|
+          assert_same outer, joined
+          ItemQueries::Insert.call(db, label: "joined")
+          joined.after_rollback { events << :joined_rollback }
+        end
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          refute_same outer, inner
+          ItemQueries::Insert.call(db, label: "rolled back at savepoint")
+          inner.after_commit { events << :unexpected_commit }
+          inner.after_rollback { events << :savepoint_rollback }
+          raise ActiveRecord::Rollback
+        end
+        assert_equal [:savepoint_rollback], events
+        assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          ItemQueries::Insert.call(db, label: "released savepoint")
+          inner.after_commit { events << :unexpected_commit }
+          inner.after_rollback { events << :promoted_rollback }
+        end
+        assert_equal [:savepoint_rollback], events
+        raise ActiveRecord::Rollback
+      end
+      assert_equal [:savepoint_rollback, :joined_rollback, :promoted_rollback], events
+      assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+
+      base.transaction do
+        Qsql.source.transaction(requires_new: true) do |db, inner|
+          ItemQueries::Insert.call(db, label: "committed savepoint")
+          inner.after_commit { events << :promoted_commit }
+        end
+        refute_includes events, :promoted_commit
+      end
+      assert_equal :promoted_commit, events.last
+      assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_source_transaction_propagates_qsql_failure_without_replay
+    boot <<~RUBY
+      module FailureQueries
+        extend Qsql::Queries
+        Fail = value("SELECT 9 / :n::int AS n")
+      end
+      attempts = 0
+      events = []
+      base = ActiveRecord::Base
+      base.transaction do
+        base.lease_connection.execute("SELECT 1") # force a real savepoint, not Rails' restart optimization
+        error = assert_raises(Qsql::PipelineError) do
+          Qsql.source.transaction(requires_new: true) do |db, transaction|
+            attempts += 1
+            transaction.after_commit { events << :unexpected_commit }
+            transaction.after_rollback { events << :rollback }
+            db.pipeline do |batch|
+              batch.call(ItemQueries::Insert, label: "rolled back")
+              batch.call(FailureQueries::Fail, n: 0)
+            end
+          end
+        end
+        assert_instance_of PG::DivisionByZero, error.cause
+        assert_equal [:rollback], events
+        assert_equal 1, attempts
+        assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+        Qsql.with { |db| ItemQueries::Insert.call(db, label: "still usable") }
+      end
+      assert_equal 2, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
   def test_reconnecting_the_same_pg_object_clears_old_statement_names_before_a_transaction
     boot <<~RUBY
       base = ActiveRecord::Base

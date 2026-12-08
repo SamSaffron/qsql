@@ -342,7 +342,19 @@ end
 
 `db.transaction` commits when the block runs to its end. An exception, `throw`, `break` or `return` rolls back. It does not nest and raises if a transaction is already open.
 
-Under Rails, open the transaction on the Active Record connection owner and run qsql on the same lease (`ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)`, for example). A qsql write participates in that transaction but does not create or save an Active Record model. Database constraints and triggers still apply; model validations, callbacks (including `after_commit`), and association behavior such as `dependent: :destroy` do not run for the qsql write. Keep the model operation where those effects are needed, or handle them explicitly and test commit and rollback behavior.
+Under Rails, use the configured Rails source's `transaction` when you need a qsql handle and the Rails transaction together:
+
+```ruby
+Qsql.source.transaction(connection_owner: ApplicationRecord) do |db, transaction|
+  id = ListQueries::Insert.call(db, title: "Favorites")
+  transaction.after_commit { RefreshListsJob.perform_later(id) }
+  id
+end
+```
+
+The source defaults to `ActiveRecord::Base`. It joins the selected owner's existing transaction, or opens one if needed. `requires_new: true` requests Rails' nested transaction semantics (normally a savepoint); `isolation:` is forwarded to Rails. The second argument is Rails' own transaction object, not a qsql callback registry. In a normal joinable transaction, callbacks from a released savepoint follow the outer transaction; rolling back a savepoint runs its rollback callbacks and discards its commit callbacks. Rails controls callback timing, including in non-joinable test transactions. Rescue database errors **outside** the transaction or savepoint that failed; qsql does not replay your block. Do not keep the `db` after the block.
+
+An existing `ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)` is also valid. A qsql write participates in the transaction but does not run model validation, model callbacks (including model `after_commit`), or associations' `dependent: :destroy` behavior. Keep those model operations in Rails if you need them. Do not move an in-transaction effect to `after_commit` if its original timing is required.
 
 ## Plans
 
