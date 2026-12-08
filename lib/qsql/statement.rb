@@ -24,17 +24,18 @@ module Qsql
       end
     end
 
-    attr_reader :query, :parts, :sql, :pg_name, :key, :params, :columns, :signature, :param_map, :result_map, :format, :row_class
+    attr_reader :query, :parts, :sql, :pg_name, :key, :params, :columns, :signature, :result_signature, :param_map, :result_map, :format, :row_class
 
     def initialize(query, parts)
       @query = query
-      @parts = parts
+      @parts = parts.freeze
       @plans = {}
     end
 
-    def label = @parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]"
+    def label = @label ||= (@parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]".freeze)
     def compiled? = !@params.nil?
     def custom_plan? = @query.custom_plan?
+    def local_result_types? = @local_result_types
 
     # Does this statement modify rows or take row locks? See SQL.write_reason. Known once compiled.
     def write? = !@write_reason.nil?
@@ -63,7 +64,7 @@ module Qsql
           body, binds = SQL.number_binds(@query.sql_for(@parts))
           fail!("reset SQL cannot be a query; call db.reset_session!(:discard_all) or db.reset_session!(:deallocate_all) outside a transaction") if SQL.session_reset?(body)
           # The name leads the text, so it shows up in pg_stat_statements and the slow query log.
-          @sql = "/* #{label} */ #{body}"
+          @sql = "/* #{label} */ #{body}".freeze
           [@sql, binds, SQL.write_reason(body), "q_#{Digest::SHA1.hexdigest(@sql)[0, 16]}"]
         end
       end
@@ -74,12 +75,24 @@ module Qsql
       signature = described.nfields.times.map { |i| [described.fname(i), described.ftype(i)] }
       param_map = PG::TypeMapByColumn.new(names.each_index.map { |i| db.types.encoder(described.paramtype(i)) })
       format, result_map = db.types.decoders(described)
+      coders = nil
+      result_signature = signature.each_with_index.map do |(name, oid), i|
+        type = db.result_types.identity(oid)
+        # pg matches coders by *unqualified* typname, then installs them by column.
+        # Never apply (for example) an integer decoder to an enum named int4.
+        if !type.is_a?(Integer) && !type.safe_decoder?(format, (coders ||= result_map.coders)[i])
+          fail!("unsafe pg result decoder for #{type}; cast the column explicitly in SQL")
+        end
+        [name.freeze, type].freeze
+      end.freeze
       columns = Schema.columns(db, self, described, sql)
       params = names.each_index.map { |i| Param.new(names[i], db.types.name(described.paramtype(i))) }
       LOCK.synchronize do
         next if compiled?
         @write_reason, @pg_name, @key = write_reason, pg_name, pg_name.to_sym
         @signature, @param_map, @format, @result_map, @columns = signature, param_map, format, result_map, columns
+        @result_signature = result_signature
+        @local_result_types = result_signature.any? { |_, type| !type.is_a?(Integer) }
         check_arity
         @row_class = @query.row_class_for(self)
         define_call(params)
@@ -190,13 +203,14 @@ module Qsql
 
   # A named query. It is itself the statement with no optional parts.
   class Query < Statement
-    attr_reader :arity, :location, :associations, :row_source, :keyed, :empty_bind
+    attr_reader :arity, :location, :source_path, :associations, :row_source, :keyed, :empty_bind
 
     def initialize(owner, arity, sql, location)
       super(self, [])
       @owner = owner
       @arity = arity
       @template = sql.strip
+      @source_path = File.expand_path(location.absolute_path || location.path).freeze
       @location = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
       @optionals = {}
       @associations = {}
@@ -210,7 +224,7 @@ module Qsql
       @name ||= begin
         const = @owner.constants(false).find { |c| !@owner.autoload?(c, false) && @owner.const_get(c, false).equal?(self) }
         const or raise DefinitionError, "the query at #{@location} must be assigned to a constant"
-        "#{@owner.name}::#{const}"
+        "#{@owner.name}::#{const}".freeze
       end
     end
 
@@ -307,7 +321,7 @@ module Qsql
 
     # All variants share one row class and one result shape.
     def row_class_for(statement)
-      shape = statement.columns.each_with_index.map { |c, i| [c.name, statement.signature[i][1]] }
+      shape = statement.columns.each_with_index.map { |c, i| [c.name, statement.result_signature[i][1]] }
       @shape ||= shape
       shape == @shape or statement.fail!("returns different columns than #{name}; optional parts must not change the SELECT list")
       return unless %i[many one].include?(@arity)
@@ -317,7 +331,7 @@ module Qsql
         statement.fail!("does not select #{@keyed.last}; select it or change the key column")
       end
       @row_source ||= Row.source(self, statement.columns)
-      @row_class ||= Row.build(self, @row_source, @row_blocks, @shape)
+      @row_class ||= Row.build(self, @row_source, @row_blocks, @shape, statement.signature.map(&:last))
     end
 
     def seal! = @sealed = true

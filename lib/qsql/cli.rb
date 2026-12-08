@@ -10,10 +10,27 @@ module Qsql
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], or named load plan
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
+      Only declarations in PATH are audit roots. Required files may supply association children;
+      pass those files too to check their independent queries and variants.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
     TEXT
 
     CHECK_DEFAULTS = { seq_scan_rows: 10_000, max_variants: 4096 }.freeze
+
+    class Inputs
+      attr_reader :queries, :errors
+
+      def initialize(files, errors)
+        @files, @errors = files, errors
+        @queries = files.empty? ? [] : Qsql.queries.select { |query| include_file?(query.source_path) }
+      end
+
+      def all_failed? = @files.empty? && !errors.empty?
+
+      def include_file?(path)
+        path && (@files.include?(path) || (File.file?(path) && @files.include?(File.realpath(path))))
+      end
+    end
 
     def self.run(argv, out: $stdout)
       options = {}
@@ -35,17 +52,17 @@ module Qsql
         raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is only for check"
       end
 
-      broken = load_files(paths)
-      if command == "show" && !broken.empty?
-        out.puts Check.text(broken)
+      inputs = load_files(paths)
+      if command == "show" && !inputs.errors.empty?
+        out.puts Check.text(inputs.errors)
         return 1
       end
-      return check(nil, broken, options, out) if command == "check" && Qsql.queries.empty?
-      target = resolve(name) if command == "show"
+      return check(nil, inputs, options, out) if command == "check" && inputs.queries.empty?
+      target = resolve(name, inputs) if command == "show"
       url = options[:database] || ENV["DATABASE_URL"]
       pg = url ? PG.connect(url) : PG.connect
       db = Qsql.connect(pg)
-      command == "check" ? check(db, broken, options, out) : show(db, name, out, target)
+      command == "check" ? check(db, inputs, options, out) : show(db, name, out, target)
     rescue OptionParser::ParseError => e
       out.puts "qsql: #{e.message}"
       2
@@ -70,26 +87,49 @@ module Qsql
     # A file that does not load is reported like a query that does not compile.
     def self.load_files(paths)
       files = paths.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }
-      files.filter_map do |file|
-        require File.expand_path(file)
+      loaded = Set.new
+      broken = files.uniq.filter_map do |file|
+        path = File.expand_path(file)
+        path += ".rb" if !File.file?(path) && File.file?("#{path}.rb")
+        require path
+        loaded << File.realpath(path)
         nil
       rescue ScriptError, StandardError => e
         Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.to_s.strip}")
       end
+      Inputs.new(loaded, broken)
     end
 
-    def self.check(db, broken, options, out)
-      results = broken + Check.run(db, seq_scan_rows: options[:seq_scan_rows], max_variants: options[:max_variants], strict: options[:strict])
+    def self.check(db, inputs, options, out)
+      broken = inputs.errors
+      checked = inputs.all_failed? ? [] : Check.run(db, inputs.queries, **options.slice(:seq_scan_rows, :max_variants, :strict))
+      results = broken + checked
       out.puts options[:json] ? Check.json(results) : Check.text(results)
-      counts = results.group_by(&:status).transform_values(&:size)
-      out.puts "#{results.count { |r| !r.coverage }} statements: #{counts.map { |status, n| "#{n} #{status}" }.join(', ')}" unless options[:json]
-      counts[:fail] ? 1 : 0
+      unless options[:json]
+        statements, gaps = checked.partition { |result| !result.coverage }
+        counts = statements.map(&:status).tally.map { |status, n| "#{n} #{status}" }
+        summary = ["#{statements.size} statements", counts.join(", ")].reject(&:empty?).join(": ")
+        summary << "; #{broken.size} load errors" unless broken.empty?
+        summary << "; #{gaps.size} coverage gaps" unless gaps.empty?
+        out.puts summary
+      end
+      results.any? { |r| r.status == :fail } ? 1 : 0
     end
 
-    def self.resolve(name)
-      queries = Qsql.queries
+    def self.resolve(name, inputs = nil)
       base, parts = name.match(/\A([^\[\]]+)(?:\[([^\[\]]+)\])?\z/)&.captures
       target = loaded_constant(base) if base
+      if inputs && target
+        # A named alias/plan in an input file can use a required query. In the
+        # other direction, an unrelated host alias does not become an input.
+        in_scope = if Query === target && target.name == base.delete_prefix("::")
+          inputs.queries.include?(target)
+        else
+          inputs.include_file?(Object.const_source_location(base, false)&.first)
+        end
+        target = nil unless in_scope
+      end
+      queries = Qsql.queries
       if Statement === target && queries.include?(target.query)
         return target unless parts
         return target.variant(*parts.split(",", -1).map { |part| part.strip.to_sym }) if Query === target
@@ -102,7 +142,7 @@ module Qsql
     # An alias can live outside the query's namespace. Resolve only exact,
     # already-loaded constants: no inherited lookup, autoload or const_missing.
     def self.loaded_constant(name)
-      name.split("::", -1).reduce(Object) do |owner, key|
+      name.delete_prefix("::").split("::", -1).reduce(Object) do |owner, key|
         return unless Module === owner && Module.instance_method(:const_defined?).bind_call(owner, key, false)
         return if Module.instance_method(:autoload?).bind_call(owner, key, false)
         Module.instance_method(:const_get).bind_call(owner, key, false)
@@ -121,7 +161,12 @@ module Qsql
         out.puts "association #{association.name}: #{association.child.label}"
         status |= show_statement(db, association.child, out)
       end
-      target.compile!(db) if status.zero?
+      if status.zero?
+        target.compile!(db)
+        target.associations.each do |a|
+          out.puts "#{a.name}: key=#{a.key.inspect} foreign_key=#{a.foreign_key.inspect} bind=#{a.bind.inspect} pluck=#{a.pluck.inspect} forwarded=#{a.forwarded.inspect}"
+        end
+      end
       status
     rescue DefinitionError => e
       out.puts "qsql: #{e.message}"
@@ -131,7 +176,13 @@ module Qsql
     def self.show_statement(db, statement, out)
       result = Check.check(db, statement, Float::INFINITY, dependencies: false)
       out.puts Check.text([result]), "", "-- #{statement.query.location}", statement.sql, ""
-      out.puts statement.query.row_source if statement.query.row_source
+      if result.params
+        details = ["mode=#{result.arity}", "plan=#{result.plan}"]
+        details << "skip_if_empty=#{result.skip_if_empty.inspect}" if result.skip_if_empty
+        details << "writes=#{result.writes}" if result.writes
+        out.puts details.join(" ")
+      end
+      out.puts statement.query.row_source if result.status != :fail && statement.query.row_source
       result.status == :fail ? 1 : 0
     end
   end

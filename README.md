@@ -71,7 +71,7 @@ PostsByTopic = many("SELECT topic_id, id FROM posts WHERE topic_id = ANY(:ids) O
   .group_by(:topic_id).skip_if_empty(:ids)
 ```
 
-Only declare `skip_if_empty` when an empty array guarantees no rows. After compilation it returns `[]` or `{}` without SQL. `nil` is still sent to PostgreSQL. Keep association load plans on unkeyed parent queries.
+Only declare `skip_if_empty` when an empty array guarantees no rows **and no required side effects**. After compilation it returns `[]` or `{}` without SQL. `nil` is still sent to PostgreSQL. Keep association load plans on unkeyed parent queries.
 
 ## Call them
 
@@ -140,7 +140,9 @@ end
 
 A role switch only covers the queries you run inside that scope. If a serializer or other later code still issues SQL, check its role separately. Testing two pools on the same database can prove pool selection, not behavior under replica lag.
 
-Writes respect Rails' write guard (`while_preventing_writes`, reading roles) before anything is sent, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. qsql decides what is a write from the SQL, not from `one` or `exec`: anything that inserts, updates, deletes, merges or locks rows (`FOR UPDATE`/`FOR SHARE`), including inside a `WITH`, and any statement that does not start with a read such as `SELECT`. `qsql check --json` shows the reason as `writes`. A function that writes behind a `SELECT` cannot be seen; PostgreSQL still refuses it in a read-only transaction.
+Writes respect Rails' write guard (`while_preventing_writes`, reading roles) before the write is executed, and PostgreSQL read-only errors surface as `ActiveRecord::ReadOnlyError`. Cold compilation can still describe the statement. qsql classifies the SQL, not `one` or `exec`: it recognizes data-modifying commands (including inside `WITH`), row locks, `SELECT INTO`, and `EXECUTE`. `qsql check --json` shows the reason as `writes`. A function that writes behind a `SELECT` cannot be seen by this check; enforce read-only access in PostgreSQL when it is required.
+
+A pipelined write is checked against the Rails role when queued. The batch checks the role again and clears the Rails query cache just before sending writes, so reads cached while collecting the batch do not survive it. An empty `skip_if_empty` call sends nothing and does not clear the cache.
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
@@ -313,12 +315,12 @@ fail Forum::Typo
 6 statements: 4 ok, 1 warn, 1 fail
 ```
 
-`check` parses, describes and plans the declared SQL against PostgreSQL without running those statements or needing bind values. It also checks associations. Query files are Ruby code: both `check` and `show` **load and run those files**. Use trusted code and a database role appropriate for the schema; this is not a sandbox. A passing check does not prove a tenant filter is correct. Test both permitted and excluded rows.
+`check` parses and describes declarations in the requested files without running them or needing bind values. It plans queries where PostgreSQL supports `EXPLAIN`; utility statements such as `SHOW work_mem` are marked as described but not planned. It also checks association declarations and dependencies. Include a dependency’s file in the inputs to check its other queries and variants. Query files are Ruby code: both `check` and `show` **load and run those files**. Use trusted code and a database role appropriate for the schema; this is not a sandbox. A passing check does not prove a tenant filter is correct. Test both permitted and excluded rows.
 
 - For CI, use `qsql check --strict --json app/queries` (Rails: `QSQL_CHECK_STRICT=1 bin/rake qsql:check:json`). Finding no queries or exceeding the variant cap normally produces a warning (`coverage: "empty"` or `"incomplete"` in JSON). Strict mode makes either a failure with exit status 1. Increase `--max-variants N` or `QSQL_MAX_VARIANTS` to check more combinations. A sequential scan remains a performance warning.
 - The database comes from `--database`, `DATABASE_URL` or the `PG*` variables.
 - `qsql check --json app/queries` prints the same facts as JSON: SQL, binds, columns, types, nullability, source location, SQLSTATE.
-- `qsql show 'Forum::LatestTopics[in_category]' app/queries` shows that exact variant, independent of the check cap. `qsql show Forum::TopicList app/queries` shows the plan’s parent and each child, with final SQL, binds, result shape and generated row classes where applicable.
+- `qsql show 'Forum::LatestTopics[in_category]' app/queries` shows that exact variant, independent of the check cap. `qsql show Forum::TopicList app/queries` shows the parent and each child, including their SQL, result shapes, association keys, array bind, forwarded binds and any plucked column.
 
 A `?` after a type means the value can be `nil`. A column is only shown as not null when it is a `NOT NULL` table column that no outer join can null. Override it with an alias: `AS "name?"` or `AS "name!"`.
 
@@ -369,7 +371,7 @@ end
 
 `db.transaction` returns the block value only after PostgreSQL acknowledges the commit. An exception, `throw`, `break` or `return` rolls back. Rescue database errors outside the block: swallowing one can leave the transaction aborted, in which case PostgreSQL rolls it back and qsql raises `Qsql::TransactionRolledBack`. Calls to `db.transaction` cannot be nested.
 
-Under Rails, use the configured Rails source's `transaction` when you need a qsql handle and the Rails transaction together:
+On a Rails-managed handle, `db.transaction` is rejected: a raw transaction would let an intervening model save commit it early. Use the Rails source to get a qsql handle and Rails transaction together:
 
 ```ruby
 Qsql.source.transaction(connection_owner: ApplicationRecord) do |db, transaction|
@@ -379,7 +381,7 @@ Qsql.source.transaction(connection_owner: ApplicationRecord) do |db, transaction
 end
 ```
 
-The source defaults to `ActiveRecord::Base`. It joins the selected owner's existing transaction, or opens one if needed. `requires_new: true` requests Rails' nested transaction semantics (normally a savepoint); `isolation:` is forwarded to Rails. The second argument is Rails' own transaction object, not a qsql callback registry. In a normal joinable transaction, callbacks from a released savepoint follow the outer transaction; rolling back a savepoint runs its rollback callbacks and discards its commit callbacks. Rails controls callback timing, including in non-joinable test transactions. Rescue database errors **outside** the transaction or savepoint that failed; qsql does not replay your block. Do not keep the `db` after the block.
+The source defaults to `ActiveRecord::Base`. It joins the selected owner's existing transaction, or opens one if needed. `requires_new: true` requests Rails' nested transaction semantics (normally a savepoint); `isolation:` is forwarded to Rails. The second argument is Rails' own transaction object, not a qsql callback registry. In a normal joinable transaction, callbacks from a released savepoint follow the outer transaction; rolling back a savepoint runs its rollback callbacks and discards its commit callbacks. Rails controls callback timing, including in non-joinable test transactions. Rescue database errors **outside** the transaction or savepoint that failed. If a rescued error leaves PostgreSQL’s transaction aborted, a Rails transaction that used the qsql lease raises `Qsql::TransactionRolledBack` instead of acknowledging the write or running `after_commit`. qsql does not replay the block. Do not keep the `db` after the block.
 
 An existing `ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)` is also valid. A qsql write participates in the transaction but does not run model validation, model callbacks (including model `after_commit`), or associations' `dependent: :destroy` behavior. Keep those model operations in Rails if you need them. Do not move an in-transaction effect to `after_commit` if its original timing is required.
 
@@ -451,7 +453,7 @@ end
 Qsql.unsubscribe(subscription)
 ```
 
-Statement events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` summary on failure (exception class name and SQLSTATE when available). Associations and pipelines emit their statements too. Without a statement subscriber there is no statement event allocated and no clock read.
+Statement events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` summary on failure (exception class name and SQLSTATE when available). Associations and pipelines emit their statements too. A Ruby error while shaping returned rows (for example, a duplicate `index_by` key) still raises to the caller; it does not turn successful SQL into a failed statement event. Without a statement subscriber there is no statement event allocated and no clock read.
 
 To count pipeline batches instead of statements, subscribe separately (also available in Rails):
 
@@ -494,7 +496,7 @@ raw samples without changing the published report.
 ## Limits
 
 - PostgreSQL only.
-- Every database a process talks to must have the same schema for the queries it runs. Qsql checks the result columns on each connection's first call and raises `Qsql::SchemaMismatch` if they differ.
+- Every database a process talks to must have the same schema for the queries it runs. Qsql checks the result columns on each connection’s first call. PostgreSQL enums and their arrays compare by schema, type name and ordered labels, not a shard’s numeric OID. Other database-local result types are scoped to a database **and its connection endpoint**. This includes a physical replica or a second pooler address for the same database: cast these results to a common SQL type (for example, `citext_column::text`) rather than relying on equal OIDs. A mismatch raises `Qsql::SchemaMismatch`.
 - Deploy schema changes with a restart.
 - `has_many` is the only association. Use a join for the rest.
 - A `timestamp` without time zone is read and written as UTC.
@@ -504,7 +506,7 @@ raw samples without changing the published report.
 
 ```
 eval "$(bin/pg start)"   # a throwaway PostgreSQL under tmp/
-bundle exec rake test    # works in a schema called qsql_test
+bundle exec rake test    # seeds qsql_test; the shard tests create and drop temporary databases
 bundle exec rake bench   # works in a schema called qsql_bench
 bin/pg stop
 ```

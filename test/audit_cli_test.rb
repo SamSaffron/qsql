@@ -14,6 +14,72 @@ class AuditCliTest < QsqlTest
     [status.exitstatus, stdout]
   end
 
+  def in_process(*args)
+    out = StringIO.new
+    [Qsql::CLI.run(args, out: out), out.string]
+  end
+
+  def test_checks_use_declaration_paths_not_the_registry_or_current_directory
+    before = Qsql.queries.dup
+    Dir.mktmpdir do |root|
+      Dir.mkdir(File.join(root, "a"))
+      Dir.mkdir(File.join(root, "b"))
+      Dir.chdir(File.join(root, "a")) do
+        File.write("queries.rb", "module AuditA; extend Qsql::Queries; A = many('SELECT unnest(:ids::int[]) AS id'); end")
+        require File.expand_path("queries.rb")
+      end
+      Dir.chdir(File.join(root, "b")) do
+        File.write("queries.rb", "require_relative '../a/queries'")
+        File.write("family.rb", <<~RUBY)
+          require_relative '../a/queries'
+          module AuditB
+            extend Qsql::Queries
+            B = many('SELECT 2 AS id')
+            B.has_many :children, AuditA::A, foreign_key: :id
+            List = B.with(:children)
+          end
+        RUBY
+        code, out = in_process("check", "--strict", "--json", "queries.rb")
+        assert_equal 1, code
+        assert_equal ["empty"], JSON.parse(out).map { |r| r["coverage"] }
+        2.times do
+          code, out = in_process("check", "--strict", "--json", "family.rb", "../a/queries.rb")
+          assert_equal 0, code, out
+          assert_equal %w[AuditA::A AuditB::B], JSON.parse(out).map { |r| r["name"] }.sort
+        end
+        File.write("aliases.rb", "module AuditA; Outside = AuditB::List; end")
+        require File.expand_path("aliases.rb")
+        code, out = in_process("show", "AuditA::Outside", "family.rb")
+        assert_equal 1, code
+        assert_includes out, "no query or plan named AuditA::Outside"
+        code, out = in_process("show", "AuditA::A", "family.rb")
+        assert_equal 1, code
+        assert_includes out, "no query or plan named AuditA::A"
+        code, out = in_process("show", "::AuditB::List", "family.rb")
+        assert_equal 0, code, out
+        assert_includes out, "association children: AuditA::A"
+      end
+    end
+  ensure
+    Qsql.queries.replace(before)
+    %i[AuditA AuditB].each { |name| Object.send(:remove_const, name) if Object.const_defined?(name, false) }
+  end
+
+  def test_rails_standalone_strict_empty_despite_preloaded_queries
+    script = <<~RUBY
+      require_relative "test/fixtures/rails_app/config/application"
+      require_relative "examples/forum"
+      require "qsql/rails/standalone_check"
+      Rails.application.config.qsql.query_globs = []
+      exit Qsql::Rails::StandaloneCheck.run(Rails.application, json: true)
+    RUBY
+    env = { "QSQL_CHECK_STRICT" => "1", "RAILS_ENV" => "development", "QSQL_RAILS_TEST_SCHEMA" => "qsql_test" }
+    out, err, status = Open3.capture3(env, RbConfig.ruby, "-Ilib", "-e", script)
+    assert_empty err
+    assert_equal 1, status.exitstatus
+    assert_equal [["fail", "empty"]], JSON.parse(out).map { |r| r.values_at("status", "coverage") }
+  end
+
   def test_empty_input_and_load_errors_are_not_clean_checks
     Dir.mktmpdir do |dir|
       [[], ["--strict"]].each do |flags|
@@ -22,6 +88,9 @@ class AuditCliTest < QsqlTest
         assert_equal [flags.empty? ? "warn" : "fail", "empty"], JSON.parse(out).fetch(0).values_at("status", "coverage")
       end
       missing = File.join(dir, "missing.rb")
+      code, out = in_process("check", "--strict", "--json", missing)
+      assert_equal 1, code
+      assert_equal [missing], JSON.parse(out).map { |r| r["name"] }
       code, out = cli("show", "Forum::UserById", "examples/forum.rb", missing)
       assert_equal 1, code
       assert_includes out, missing
@@ -78,6 +147,8 @@ class AuditCliTest < QsqlTest
     assert_equal 0, code, out
     assert_includes out, "parent: Forum::LatestTopics[in_category]"
     assert_includes out, "association tags: Forum::TagNames"
+    assert_includes out, "key=:id foreign_key=:topic_id bind=:topic_ids pluck=:name forwarded=[]"
+    assert_includes out, "mode=many plan=prepared"
     assert_includes out, "AND t.category_id = $2"
     assert_includes out, "WHERE tt.topic_id = ANY($1)"
     assert_includes out, "(topic_ids int4[]) ->"
@@ -90,9 +161,9 @@ class AuditCliTest < QsqlTest
       File.write(file, <<~RUBY)
         module Family
           extend Qsql::Queries
-          Parents = many("SELECT 1 AS id")
-          Children = many("SELECT unnest(:ids::int[]) AS parent_id /*ordered*/")
-          Children.optional(:ordered, "ORDER BY parent_id")
+          Parents = many("SELECT :limit::int AS id")
+          Children = many("SELECT unnest(:ids::int[]) AS parent_id LIMIT :limit /*ordered*/").skip_if_empty(:ids)
+          Children.optional(:ordered, "OFFSET 0")
           Omitted = many("SELECT missing_column")
           Parents.has_many :children, Children, foreign_key: :parent_id
           Parents.has_many :ordered, Children.variant(:ordered), foreign_key: :parent_id
@@ -104,7 +175,9 @@ class AuditCliTest < QsqlTest
       assert_equal 0, code, out
       assert_includes out, "association children: Family::Children"
       assert_includes out, "association ordered: Family::Children[ordered]"
-      assert_includes out, "ORDER BY parent_id"
+      assert_includes out, "OFFSET 0"
+      assert_includes out, "bind=:ids pluck=nil forwarded=[:limit]"
+      assert_includes out, "skip_if_empty=:ids"
       refute_includes out, "Family::Omitted"
     end
   end
@@ -113,16 +186,17 @@ class AuditCliTest < QsqlTest
     Dir.mktmpdir do |dir|
       file = File.join(dir, "aliases.rb")
       File.write(file, <<~RUBY)
+        require #{File.expand_path("../examples/forum", __dir__).inspect}
         module Reports
           ByAuthor = Forum::LatestTopics.variant(:by_author)
           Tagged = ByAuthor.with(:tags)
         end
       RUBY
-      code, out = cli("show", "Reports::ByAuthor", "examples/forum.rb", file)
+      code, out = cli("show", "Reports::ByAuthor", file)
       assert_equal 0, code, out
       assert_includes out, "Forum::LatestTopics[by_author]"
       assert_includes out, "AND t.user_id = $2"
-      code, out = cli("show", "Reports::Tagged", "examples/forum.rb", file)
+      code, out = cli("show", "Reports::Tagged", file)
       assert_equal 0, code, out
       assert_includes out, "parent: Forum::LatestTopics[by_author]"
       assert_includes out, "association tags: Forum::TagNames"
@@ -137,6 +211,84 @@ class AuditCliTest < QsqlTest
     assert Forum.autoload?(:AuditDeferred)
   ensure
     Forum.send(:remove_const, :AuditDeferred)
+  end
+
+  def test_has_many_needs_unkeyed_row_parents_even_without_a_plan
+    q = queries do
+      const_set(:Child, many("SELECT unnest(:ids::int[]) AS id"))
+      const_set(:Scalar, value("SELECT 1 AS id")).has_many(:children, self::Child, foreign_key: :id)
+      const_set(:Keyed, many("SELECT 1 AS id").group_by(:id)).has_many(:children, self::Child, foreign_key: :id)
+    end
+    scalar, keyed = Qsql::Check.run(db, [q::Scalar, q::Keyed])
+    assert_equal [:fail, :fail], [scalar.status, keyed.status]
+    assert_includes scalar.message, "many or one"
+    assert_includes keyed.message, "unkeyed"
+  end
+
+  def test_unnamed_definition_has_a_structured_diagnostic
+    unnamed = nil
+    queries { unnamed = value("SELECT 1") }
+    row, = JSON.parse(Qsql::Check.json(Qsql::Check.run(db, [unnamed])))
+    assert_equal "fail", row.fetch("status")
+    assert_match(/audit_cli_test.rb:\d+/, row.fetch("location"))
+    assert_includes row.fetch("message"), "must be assigned to a constant"
+  end
+
+  def test_utilities_are_described_but_never_executed_and_sql_errors_still_fail
+    q = queries do
+      const_set(:Setting, value("-- comment\nSHOW work_mem /*detail*/").optional(:detail, "/*detail enabled*/"))
+      const_set(:Change, exec("SET work_mem = '777kB'"))
+      const_set(:BadSetting, value("SHOW unknown_audit_setting"))
+      const_set(:BadPlan, value("SELECT 1 / 0 AS n"))
+    end
+    old = db.catalog("SHOW work_mem")
+    results = Qsql::Check.run(db, [q::Setting, q::Change, q::BadSetting, q::BadPlan], strict: true)
+    assert_equal [:ok, :ok, :ok, :fail, :fail], results.map(&:status), Qsql::Check.text(results)
+    assert_equal old, db.catalog("SHOW work_mem")
+    assert_equal [false, false, false], results.first(3).map(&:planned)
+    assert_includes Qsql::Check.text(results), "described, not planned"
+    assert_equal %w[42704 22012], results.last(2).map(&:sqlstate)
+    gap = Qsql::Check.run(db, [q::Setting], strict: true, max_variants: 1).last
+    assert_equal [:incomplete, :fail], [gap.coverage, gap.status]
+  end
+
+  def test_cached_roots_utilities_and_plan_children_must_match_the_audit_search_path
+    q = queries do
+      const_set(:Rows, many("SELECT id FROM audit_rows"))
+      const_set(:Fetch, many("FETCH NEXT FROM audit_cursor"))
+      const_set(:Children, many("SELECT id, unnest(:ids::int[]) AS parent_id FROM audit_rows"))
+      const_set(:Parents, many("SELECT 1 AS id")).has_many(:children, self::Children, foreign_key: :parent_id)
+      const_set(:Listed, self::Parents.with(:children))
+    end
+    db.pg.exec("BEGIN").clear
+    db.pg.exec(<<~SQL).clear
+      CREATE SCHEMA audit_first;
+      CREATE SCHEMA audit_second;
+      CREATE TABLE audit_first.audit_rows (id integer);
+      CREATE TABLE audit_second.audit_rows (id text);
+      SET LOCAL search_path = audit_first;
+      DECLARE audit_cursor CURSOR FOR SELECT id FROM audit_rows;
+    SQL
+    roots = [q::Rows, q::Fetch, q::Parents]
+    initial = Qsql::Check.run(db, roots, strict: true)
+    assert_equal [:ok] * 3, initial.map(&:status), Qsql::Check.text(initial)
+
+    db.pg.exec(<<~SQL).clear
+      CLOSE audit_cursor;
+      SET LOCAL search_path = audit_second;
+      DECLARE audit_cursor CURSOR FOR SELECT id FROM audit_rows;
+    SQL
+    rows = JSON.parse(Qsql::Check.json(Qsql::Check.run(db, roots, strict: true)))
+    assert_equal ["fail"] * 3, rows.map { |r| r.fetch("status") }
+    rows.each do |r|
+      assert_match(/returns \(id text.*but was compiled for \(id int4/, r.fetch("message"))
+    end
+    assert_includes rows.last.fetch("message"), q::Children.label
+    out = StringIO.new
+    assert_equal 1, Qsql::CLI.show(db, "Listed", out, q::Listed)
+    assert_includes out.string, "#{q::Children.label} returns (id text"
+  ensure
+    db.pg.exec("ROLLBACK").clear
   end
 
   def test_parse_failure_includes_final_sql

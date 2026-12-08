@@ -7,6 +7,16 @@ require_relative "rails/hydration"
 
 module Qsql
   module Rails
+    # Rails can commit a nested transaction without SQL (RestartParentTransaction).
+    # Check at the logical commit, after before_commit and before Rails moves callbacks.
+    module CheckedNestedCommit
+      def commit
+        connection.qsql_check_transaction_status!
+        super
+      end
+    end
+    private_constant :CheckedNestedCommit
+
     # Rails 8.1 sends DISCARD ALL itself in PostgreSQLAdapter#reset!, even with its
     # prepared_statements disabled. clear_cache! alone does not reset the frontend.
     module LifecycleHook
@@ -21,10 +31,97 @@ module Qsql
         raise
       end
 
-      def rollback_db_transaction
-        # A finished libpq connection has already rolled back. Rails' retry check
-        # otherwise asks the closed object for transaction_status and masks the root error.
+      # raw_connection must keep transactions eager while a caller can issue SQL
+      # directly (including Rails transactions opened *inside* the qsql block).
+      # Only undo our own disable, not a subsequent intentional raw checkout.
+      def disable_lazy_transactions!
+        @qsql_restore_lazy = false
+        super
+      end
+
+      def qsql_with_raw_connection
+        enclosing_lease = @qsql_lease_open
+        if @raw_connection&.finished?
+          raise PG::ConnectionBad, "qsql connection was lost; leave the Rails transaction before retrying" if transaction_open?
+          reconnect!
+        end
+
+        restore = transaction_manager.lazy_transactions_enabled?
+        outer = @qsql_restore_lazy
+        raw = raw_connection
+        @qsql_restore_lazy = restore || outer
+        @qsql_lease_open = true
+        qsql_enlist_transaction if transaction_open?
+        yield raw
+      ensure
+        @qsql_lease_open = enclosing_lease
+        if restore && @qsql_restore_lazy
+          @qsql_restore_lazy = false
+          enable_lazy_transactions!
+        end
+        disconnect! if @raw_connection&.finished? && !transaction_open?
+      end
+
+      def within_new_transaction(**options)
+        return super unless @qsql_lease_open
+
+        super(**options) do |transaction|
+          # Rails cannot see raw reads/writes made on the already-yielded db.
+          # Never restart this parent in place of a savepoint and lose its writes.
+          dirty_current_transaction
+          qsql_enlist_transaction
+          yield transaction
+        end
+      end
+
+      def qsql_transaction
+        yield
+      rescue Exception => error
+        raise
+      ensure
+        qsql_check_transaction_status! unless error
+      end
+
+      def commit_db_transaction
+        qsql_check_transaction_status! if @qsql_check_commit
+        super
+      ensure
+        @qsql_check_commit = false
+      end
+
+      # Keep the dead-frontend branches below Rails' QueryCache wrappers,
+      # which invalidate cached reads before delegating to these exec_* methods.
+      def exec_rollback_db_transaction
+        @qsql_check_commit = false
+        # libpq already rolled back. Forget the dead frontend so ordinary
+        # Active Record work on the returned lease also gets a fresh one.
+        @raw_connection&.finished? ? disconnect! : super
+      end
+
+      # A requires_new inside an untouched transaction may restart its parent
+      # instead of rolling back a savepoint. Neither is possible (or needed)
+      # on a finished frontend. Leave the outer transaction on the dead lease.
+      def exec_restart_db_transaction
         super unless @raw_connection&.finished?
+      end
+
+      def exec_rollback_to_savepoint(...)
+        super unless @raw_connection&.finished?
+      end
+
+      def qsql_check_transaction_status!
+        unless @raw_connection && !@raw_connection.finished? && @raw_connection.transaction_status == PG::PQTRANS_INTRANS
+          raise TransactionRolledBack, "PostgreSQL transaction is no longer active; rescue database errors outside the failed Rails transaction"
+        end
+      end
+
+      private
+
+      def qsql_enlist_transaction
+        @qsql_check_commit = true # survives leaving the qsql block, until top-level COMMIT/ROLLBACK
+        if open_transactions > 1 && !current_transaction.is_a?(CheckedNestedCommit)
+          current_transaction.extend(CheckedNestedCommit)
+        end
       end
     end
     private_constant :LifecycleHook
@@ -37,9 +134,9 @@ module Qsql
       # Let Rails manage transaction nesting and callback promotion. The existing
       # source will materialize that transaction on the same owner's lease.
       def transaction(connection_owner: ActiveRecord::Base, requires_new: false, isolation: nil)
-        connection_owner.with_connection(prevent_permanent_checkout: true) do
+        connection_owner.with_connection(prevent_permanent_checkout: true) do |adapter|
           connection_owner.transaction(requires_new:, isolation:) do |transaction|
-            with(connection_owner:) { |db| yield db, transaction }
+            with(connection_owner:) { |db| adapter.qsql_transaction { yield db, transaction } }
           end
         end
       end
@@ -49,22 +146,14 @@ module Qsql
         # raw_connection releases the adapter lock before returning the PG connection.
         # Keep Rails and qsql from interleaving on a shared (e.g. fixture-pinned) lease.
         adapter.lock.synchronize do
-          # A fatal qsql operation can finish the raw connection outside Rails' execution path.
-          # Replace it only on future work, and never restore a transaction on a different session.
-          if adapter.instance_variable_get(:@raw_connection)&.finished?
-            raise PG::ConnectionBad, "qsql connection was lost; leave the Rails transaction before retrying" if adapter.transaction_open?
-            adapter.reconnect!
-          end
-          # Materializes lazy transactions and marks the connection dirty; Rails must not retry
-          # by silently replacing the session after qsql has run anything on it.
-          raw = adapter.raw_connection
-          db = Qsql.connect(raw, **@options)
-          db.sync_session!
-          # Once per adapter class, not per connection: singleton classes would make every
-          # pooled adapter its own class and defeat method caches on Active Record's hot path.
+          # Install once per class, not per pooled adapter's singleton class.
           adapter.class.prepend(LifecycleHook) unless adapter.is_a?(LifecycleHook)
-          db.policy ||= Policy.new(adapter)
-          yield db
+          adapter.qsql_with_raw_connection do |raw|
+            db = Qsql.connect(raw, **@options)
+            db.sync_session!
+            db.policy ||= Policy.new(adapter)
+            yield db
+          end
         end
       end
     end
@@ -72,10 +161,18 @@ module Qsql
     class Policy
       def initialize(adapter) = @adapter = adapter
 
-      def check_write!(statement)
+      def check_transaction!
+        raise Error, "Active Record owns this lease; use Qsql.source.transaction (pass connection_owner: for a role/shard on another model)"
+      end
+
+      def check_write_allowed!(statement)
         if @adapter.preventing_writes?
           raise ActiveRecord::ReadOnlyError, "#{statement.label}: write query (#{statement.write_reason}) attempted while in readonly mode"
         end
+      end
+
+      def check_write!(statement)
+        check_write_allowed!(statement)
         if @adapter.pool.dirties_query_cache
           ActiveRecord::Base.clear_query_caches_for_current_thread
         end
@@ -106,7 +203,7 @@ module Qsql
       end
       paths = reloadable.to_h { |file| [file, true] }
       Qsql.queries.each_with_object({}.compare_by_identity) do |query, tracked|
-        tracked[query] = true if paths[File.expand_path(query.location.sub(/:\d+\z/, ""))]
+        tracked[query] = true if paths[query.source_path]
       end
     end
 

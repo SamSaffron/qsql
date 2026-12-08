@@ -333,6 +333,10 @@ class ShapeTest < QsqlTest
     assert_nil w.("/* update */ WITH x AS (SELECT 1) SELECT * FROM x")
     assert_nil w.(%(SELECT "delete" FROM t))
     assert_nil w.("SELECT updated_at, inserted FROM t")
+    assert_nil w.("SELECT key, share FROM positions")
+    assert_equal "FOR SHARE", w.("SELECT id FROM topics FOR SHARE")
+    assert_equal "SELECT INTO", w.("SELECT id INTO TEMP topic_copy FROM topics")
+    assert_equal "EXECUTE", w.("EXECUTE saved_statement")
     assert_equal "UPDATE", w.("UPDATE users SET name = $1 RETURNING id")
     assert_equal "INSERT", w.("  INSERT INTO t VALUES (1)")
     assert_equal "DELETE", w.("WITH gone AS (DELETE FROM t RETURNING id) SELECT count(*) FROM gone")
@@ -436,6 +440,8 @@ class SchemaTest < QsqlTest
   def test_binds_cannot_be_ruby_keywords
     error = assert_raises(Qsql::DefinitionError) { columns("SELECT id FROM users WHERE id < :end") }
     assert_match(/bind :end is a reserved word in Ruby; rename it/, error.message)
+    error = assert_raises(Qsql::DefinitionError) { columns("SELECT :_1::int AS id") }
+    assert_includes error.message, "bind :_1 is a reserved word"
   end
 
   def test_queries_are_sealed_once_compiled

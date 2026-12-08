@@ -17,11 +17,16 @@ class ShapingTest < QsqlTest
     q = queries do
       const_set(:Posts, many("SELECT topic_id, post_number FROM posts WHERE topic_id < 3 AND post_number <= 5 ORDER BY id").index_by(:topic_id))
     end
+    events = []
+    listener = Qsql.subscribe { |event| events << event }
     message = "#{q}::Posts.index_by(:topic_id): 10 rows but 2 distinct keys; use group_by(:topic_id) to keep every row"
     assert_equal message, assert_raises(Qsql::Error) { q::Posts.call(db) }.message
     error = assert_raises(Qsql::PipelineError) { db.pipeline { |p| p.call(q::Posts) } }
     assert_equal message, error.message
     assert_instance_of Qsql::Error, error.cause
+    assert_equal [[10, nil], [10, nil]], events.map { |event| [event.rows, event.error] }
+  ensure
+    Qsql.unsubscribe(listener) if listener
   end
 
   def test_rejects_rekeying_a_query

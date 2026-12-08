@@ -115,12 +115,27 @@ class ExecutionTest < QsqlTest
     events.each do |event|
       assert_same db.pg, event.connection
       assert_includes event.sql, "/* #{event.label} */"
+      assert_predicate event.sql, :frozen? # a subscriber cannot change SQL on the compiled statement
+      assert_predicate event.label, :frozen?
       assert_operator event.duration, :>=, 0
       assert_nil event.error
     end
     Qsql.unsubscribe(handle)
     Forum::UserById.call(db, id: 1)
     assert_equal 3, events.size
+  ensure
+    Qsql.unsubscribe(handle) if handle
+  end
+
+  def test_warm_variant_notifications_share_an_immutable_label
+    events = []
+    handle = Qsql.subscribe { |event| events << event }
+    variant = Forum::LatestTopics.variant(:by_author)
+    variant.call(db, viewer: 1, author_id: 1, limit: 1)
+    db.pipeline { |p| p.call(variant, viewer: 1, author_id: 1, limit: 1) }
+    assert_equal %w[Forum::LatestTopics[by_author] Forum::LatestTopics[by_author]], events.map(&:label)
+    events.each { |event| assert_same variant.label, event.label }
+    assert_predicate variant.label, :frozen?
   ensure
     Qsql.unsubscribe(handle) if handle
   end

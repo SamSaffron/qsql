@@ -70,7 +70,8 @@ module BenchReport
 
       The warm forum workloads compare both matched controls and common application styles.
       The other sections measure different costs: fresh process/connection lifecycle,
-      the Rails integration, result shaping and dispatch, and independent reads in a pipeline.
+      the Rails integration, result shaping and dispatch, independent reads in a pipeline,
+      and writes, model hydration and transaction boundaries.
       Smaller times are better. Bracketed min–max ranges are the spread of **round averages**,
       not request percentiles or confidence intervals. Small gaps may not be resolved by a run.
 

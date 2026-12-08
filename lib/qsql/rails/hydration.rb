@@ -9,8 +9,8 @@ module Qsql
     # The model's real columns, not Active Record attribute aliases or associations.
     # Keep the projection checked and complete before instantiate runs any find callbacks.
     def self.instantiate(model, row, columns: nil)
-      oids = row.class.column_oids if row.is_a?(Row)
-      raise ArgumentError, "expected a qsql row from a one or many query" unless oids
+      shape = row.class.column_types if row.is_a?(Row)
+      raise ArgumentError, "expected a qsql row from a one or many query" unless shape
 
       schema = model.columns_hash
       primary_keys = Array(model.primary_key)
@@ -27,12 +27,22 @@ module Qsql
       end
       values = row.to_h
       attributes = {}
-      schema.each_pair do |name, column|
+      # The model memoizes its projection (including ignored columns), but its
+      # OIDs may be from another shard. Use the current pool's cached column metadata.
+      local_schema = model.schema_cache.columns_hash(model.table_name)
+      local_types = nil
+      schema.each_key do |name|
         source = aliases&.fetch(name, name)&.to_s || name
-        oid = oids[source]
-        raise ArgumentError, "#{model.name}: row is missing column #{source.inspect} for #{name.inspect}" unless oid
-        unless oid == column.oid
-          raise ArgumentError, "#{model.name}##{name}: row column #{source.inspect} has PostgreSQL type OID #{oid}; expected #{column.sql_type} (OID #{column.oid})"
+        type = shape[source]
+        raise ArgumentError, "#{model.name}: row is missing column #{source.inspect} for #{name.inspect}" unless type
+        column = local_schema.fetch(name) { raise ArgumentError, "#{model.name}: current database is missing column #{name.inspect}" }
+        expected = column.oid
+        if expected >= ResultTypes::FIRST_GENERATED_OID
+          local_types = hydration_types(model, expected) unless local_types&.key?(expected)
+          expected = local_types.fetch(expected)
+        end
+        unless type == expected
+          raise ArgumentError, "#{model.name}##{name}: row column #{source.inspect} has PostgreSQL type #{type}; expected #{column.sql_type} (OID #{column.oid})"
         end
         types = column.array? ? HYDRATABLE_ARRAY_TYPES : HYDRATABLE_TYPES
         unless types.include?(column.type)
@@ -51,5 +61,34 @@ module Qsql
       end
       model.instantiate(attributes)
     end
+
+    def self.hydration_types(model, oid)
+      model.with_connection(prevent_permanent_checkout: true) do |adapter|
+        # Inspect only libpq/Ruby state. allow_retry skips Rails' preflight verify!
+        # for an unverified frontend. Never issue SQL or mark it verified here.
+        snapshot = adapter.send(:with_raw_connection, allow_retry: true, materialize_transactions: false) do |pg|
+          frontend = adapter.transaction_manager.instance_variable_get(:@qsql_hydration_frontend)
+          ResultTypes.for(pg).snapshot if frontend && frontend.first.equal?(pg) && frontend.last == pg.backend_pid
+        end
+        next snapshot if snapshot&.key?(oid)
+
+        # A catalog read must see this transaction. Use Rails' normal non-retrying
+        # access and check the frontend again: verification can replace it.
+        adapter.send(:with_raw_connection) do |pg|
+          types = ResultTypes.for(pg)
+          manager = adapter.transaction_manager
+          frontend = manager.instance_variable_get(:@qsql_hydration_frontend)
+          pid = pg.backend_pid
+          # Rails replaces the manager on reset!, even if the PG object and PID survive.
+          unless frontend && frontend.first.equal?(pg) && frontend.last == pid
+            types.reset
+            manager.instance_variable_set(:@qsql_hydration_frontend, [pg, pid])
+          end
+          types.identity(oid) # refresh on a newly migrated type, or fail closed
+          types.snapshot
+        end
+      end
+    end
+    private_class_method :hydration_types
   end
 end

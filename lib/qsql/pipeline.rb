@@ -51,8 +51,18 @@ module Qsql
       rescue PG::Error => error
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
-      @db.check_write!(statement) if statement.write?
-      enqueue(statement, statement.pipeline_params(**binds))
+      params = statement.pipeline_params(**binds)
+      if params && statement.write?
+        policy = @db.policy
+        if policy.respond_to?(:check_write_allowed!)
+          # Honor the caller's role now; invalidate its query cache only if the batch actually runs.
+          policy.check_write_allowed!(statement)
+          @first_write ||= statement
+        else
+          policy&.check_write!(statement)
+        end
+      end
+      enqueue(statement, params)
     end
 
     def run
@@ -61,6 +71,8 @@ module Qsql
         @entries.each { |entry| entry.future.resolve(entry.statement.empty_result) }
         return
       end
+      # Recheck the lease and clear any Rails reads cached during collection, once per write batch.
+      @db.check_write!(@first_write) if @first_write
       @subscribers = Qsql.subscribers
       commands = []
       @tracked_prepares = @db.tracked_prepares?
@@ -124,6 +136,8 @@ module Qsql
 
     # A compiled association can supply its own consumer to stitch a typed result before it is cleared.
     def enqueue(statement, params, &consume)
+      # A cold, shard-local result needs type metadata before entering libpq pipeline mode.
+      @db.result_types.prime if params && statement.local_result_types?
       future = Result.new(statement)
       entry = Entry.new(statement, params, future, params && @db.prepare? && !statement.custom_plan?)
       entry.consume = consume if consume
@@ -257,7 +271,8 @@ module Qsql
       label = entry.statement.label
       failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
       entry.future.reject(failure, error)
-      entry.event = Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure, error) if @subscribers && entry.started
+      # A later Ruby shaping error rejects the handle, not the already completed SQL execution.
+      entry.event ||= Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure, error) if @subscribers && entry.started
     end
 
     def skip(entry, reason)

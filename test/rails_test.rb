@@ -202,6 +202,237 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_rails_owns_even_an_idle_qsql_transaction
+    boot <<~RUBY
+      check = ->(db) do
+        status = db.pg.transaction_status
+        error = assert_raises(Qsql::Error) { db.transaction { flunk "raw transaction ran" } }
+        assert_includes error.message, "Qsql.source.transaction"
+        assert_includes error.message, "connection_owner:"
+        assert_equal status, db.pg.transaction_status
+      end
+      Qsql.with { |db| check.call(db) }
+      Qsql.source.transaction { |db, _| check.call(db) }
+    RUBY
+  end
+
+  def test_rescued_pg_error_rolls_back_instead_of_running_commit_callbacks
+    boot <<~RUBY
+      events = []
+      fail_scope = ->(db, tx) do
+        tx.after_commit { events << :wrong }
+        tx.after_rollback { events << :rollback }
+        ItemQueries::Insert.call(db, label: "rolled back")
+        assert_raises(PG::DivisionByZero) { db.catalog("SELECT 1 / 0") }
+        :not_success
+      end
+      assert_raises(Qsql::TransactionRolledBack) { Qsql.source.transaction(&fail_scope) }
+      base = ActiveRecord::Base
+      base.transaction do
+        adapter = base.lease_connection
+        assert_equal 1, adapter.select_value("SELECT count(*) FROM widgets") # force a savepoint
+        assert_raises(Qsql::TransactionRolledBack) { Qsql.source.transaction(requires_new: true, &fail_scope) }
+        assert_equal 1, adapter.select_value("SELECT count(*) FROM widgets")
+      end
+      assert_raises(Qsql::TransactionRolledBack) do
+        base.transaction do
+          # A join can't repair its parent if the application rescues here.
+          assert_raises(Qsql::TransactionRolledBack) { Qsql.source.transaction(&fail_scope) }
+        end
+      end
+      assert_equal [:rollback] * 3, events
+      assert_equal 1, base.lease_connection.select_value("SELECT count(*) FROM widgets")
+
+      assert_equal :nonlocal, catch(:done) {
+        Qsql.source.transaction do |db, tx|
+          tx.after_commit { events << :commit }
+          throw :done, :nonlocal
+        end
+      }
+      assert_equal :commit, events.last
+      original = RuntimeError.new("block error after PG error")
+      raised = assert_raises(RuntimeError) do
+        Qsql.source.transaction do |db, _|
+          assert_raises(PG::DivisionByZero) { db.catalog("SELECT 1 / 0") }
+          raise original
+        end
+      end
+      assert_same original, raised
+    RUBY
+  end
+
+  def test_plain_rails_commit_rejects_aborted_transactions_in_both_lease_orders
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      adapter = base.lease_connection
+      events = []
+      fail_scope = ->(db, tx) do
+        tx.after_commit { events << :wrong }
+        tx.after_rollback { events << :rollback }
+        ItemQueries::Insert.call(db, label: "rolled back")
+        assert_raises(PG::DivisionByZero) { db.catalog("SELECT 1 / 0") }
+        :not_success
+      end
+      assert_raises(Qsql::TransactionRolledBack) do
+        base.transaction { |tx| Qsql.with { |db| fail_scope.call(db, tx) } }
+      end
+      assert_equal [:rollback], events
+      assert_equal 1, adapter.select_value("SELECT count(*) FROM widgets")
+      assert_raises(Qsql::TransactionRolledBack) do
+        Qsql.with { |db| base.transaction { |tx| fail_scope.call(db, tx) } }
+      end
+      assert_equal [:rollback, :rollback], events
+      assert_equal 1, adapter.select_value("SELECT count(*) FROM widgets")
+
+      # A materialized, pure Rails transaction on the same adapter is not enlisted.
+      def adapter.qsql_check_transaction_status! = raise("qsql guard escaped its transaction")
+      result = base.transaction do |tx|
+        tx.after_commit { events << :pure_commit }
+        adapter.select_value("SELECT label FROM widgets")
+      end
+      assert_equal "primary", result
+      assert_equal :pure_commit, events.last
+    RUBY
+  end
+
+  def test_plain_rails_requires_new_with_qsql_rolls_back_only_the_failed_scope
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      events = []
+      fail_scope = ->(db, inner) do
+        inner.after_commit { events << :wrong }
+        inner.after_rollback { events << :inner_rollback }
+        ItemQueries::Insert.call(db, label: "lost")
+        assert_raises(PG::DivisionByZero) { db.catalog("SELECT 1 / 0") }
+      end
+      base.transaction do |outer|
+        outer.after_commit { events << :outer_commit }
+        # The untouched parent allows Rails to restart rather than use a savepoint.
+        assert_raises(Qsql::TransactionRolledBack) do
+          base.transaction(requires_new: true) { |inner| Qsql.with { |db| fail_scope.call(db, inner) } }
+        end
+        assert_equal [:inner_rollback], events
+        assert_equal 1, base.lease_connection.select_value("SELECT count(*) FROM widgets")
+      end
+      Qsql.with do |db|
+        base.transaction do |outer|
+          outer.after_commit { events << :outer_commit }
+          ItemQueries::Insert.call(db, label: "keep")
+          assert_raises(Qsql::TransactionRolledBack) do
+            base.transaction(requires_new: true) { |inner| fail_scope.call(db, inner) }
+          end
+          assert_equal [:inner_rollback, :outer_commit, :inner_rollback], events
+        end
+      end
+      assert_equal [:inner_rollback, :outer_commit] * 2, events
+      assert_equal %w[primary keep], base.lease_connection.select_values("SELECT label FROM widgets ORDER BY id")
+    RUBY
+  end
+
+  def test_rails_savepoint_rollback_preserves_an_earlier_qsql_pipeline_write
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      events = []
+      Qsql.with do |db|
+        base.transaction do |outer|
+          # No Rails query has marked the parent dirty. The pipeline's write
+          # would be lost if Rails restarted the parent on nested rollback.
+          db.pipeline { |batch| batch.call(ItemQueries::Insert, label: "from pipeline") }
+          outer.after_commit { events << :outer_commit }
+          base.transaction(requires_new: true) do |inner|
+            inner.after_rollback { events << :inner_rollback }
+            ItemQueries::Insert.call(db, label: "lost")
+            raise ActiveRecord::Rollback
+          end
+        end
+      end
+      assert_equal [:inner_rollback, :outer_commit], events
+      assert_equal ["primary", "from pipeline"], base.lease_connection.select_values("SELECT label FROM widgets ORDER BY id")
+    RUBY
+  end
+
+  def test_retired_frontend_rollback_invalidates_the_active_record_query_cache
+    boot <<~RUBY
+      class Widget < ActiveRecord::Base; end
+      original = RuntimeError.new("original failure")
+      ActiveRecord::Base.cache do
+        error = assert_raises(RuntimeError) do
+          ActiveRecord::Base.transaction do
+            Qsql.with do |db|
+              ItemQueries::Insert.call(db, label: "not committed")
+              assert_equal 2, Widget.count # cache the uncommitted result
+              db.retire!
+              raise original
+            end
+          end
+        end
+        assert_same original, error
+        assert_equal 1, Widget.count # same SQL and cache scope after rollback
+      end
+    RUBY
+  end
+
+  def test_retired_frontend_preserves_original_failure_and_returns_a_usable_rails_lease
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      [false, true].each do |use_savepoint|
+        original = RuntimeError.new("original failure")
+        commits = []
+        error = assert_raises(RuntimeError) do
+          base.transaction do
+            base.lease_connection.select_value("SELECT 1") if use_savepoint
+            begin
+              Qsql.source.transaction(requires_new: true) do |db, tx|
+                tx.after_commit { commits << :wrong }
+                ItemQueries::Insert.call(db, label: "lost write")
+                db.retire!
+                raise original
+              end
+            rescue RuntimeError
+              assert_raises(PG::ConnectionBad) { Qsql.with { flunk "reconnected in transaction" } }
+              raise
+            end
+          end
+        end
+        assert_same original, error
+        assert_empty commits
+        base.with_connection do |adapter|
+          assert_equal 1, adapter.select_value("SELECT count(*) FROM widgets")
+        end
+      end
+    RUBY
+  end
+
+  def test_scoped_raw_access_preserves_lazy_transactions_and_intentional_raw_access
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      adapter = base.lease_connection
+      manager = adapter.transaction_manager
+      assert manager.lazy_transactions_enabled?
+      assert_raises(RuntimeError) do
+        Qsql.with do |db|
+          Qsql.with { |nested| assert_same db, nested }
+          base.transaction do
+            assert_equal PG::PQTRANS_INTRANS, db.pg.transaction_status
+            ItemQueries::Insert.call(db, label: "rollback")
+            raise ActiveRecord::Rollback
+          end
+          raise "leave qsql"
+        end
+      end
+      assert manager.lazy_transactions_enabled?
+      sql = []
+      ActiveSupport::Notifications.subscribed(->(event) { sql << event.payload[:sql] }, "sql.active_record") do
+        base.transaction { refute adapter.current_transaction.materialized? }
+      end
+      assert_empty sql
+      Qsql.with { Qsql.with { adapter.raw_connection } }
+      refute manager.lazy_transactions_enabled?, "user raw access during qsql must stick"
+      Qsql.with { |db| assert_equal "primary", ItemQueries::First.call(db) }
+      refute manager.lazy_transactions_enabled?, "qsql must not undo a preexisting disable"
+    RUBY
+  end
+
   def test_source_transaction_propagates_qsql_failure_without_replay
     boot <<~RUBY
       module FailureQueries
@@ -543,6 +774,37 @@ class QsqlRailsTest < Minitest::Test
         raise ActiveRecord::Rollback
       end
       assert_equal 1, base.lease_connection.select_value("SELECT COUNT(*) FROM widgets")
+    RUBY
+  end
+
+  def test_pipeline_invalidates_rails_cache_at_send_and_skips_genuine_no_ops
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      class Widget < ActiveRecord::Base; end
+      module BulkWrites
+        extend Qsql::Queries
+        Touch = many("UPDATE widgets SET label = label WHERE id = ANY(:ids::int[]) RETURNING id").skip_if_empty(:ids)
+      end
+      base.cache do
+        Qsql.with do |db|
+          assert_equal "primary", Widget.find(1).label
+          write = db.pipeline do |p|
+            future = p.call(ItemQueries::Rename, label: "updated")
+            assert_equal "primary", Widget.find(1).label
+            future
+          end
+          assert_equal 1, write.value
+          assert_equal "updated", Widget.find(1).label
+
+          base.while_preventing_writes do
+            assert_empty BulkWrites::Touch.call(db, ids: [])
+            assert_empty db.pipeline { |p| p.call(BulkWrites::Touch, ids: []) }.value
+            assert_raises(ActiveRecord::ReadOnlyError) do
+              db.pipeline { |p| p.call(BulkWrites::Touch, ids: [1]) }
+            end
+          end
+        end
+      end
     RUBY
   end
 

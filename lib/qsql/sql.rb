@@ -22,7 +22,7 @@ module Qsql
     RESERVED = %w[
       alias and begin break case class def defined do else elsif end ensure false for if in module
       next nil not or redo rescue retry return self super then true undef unless until when while yield
-      __FILE__ __LINE__ __ENCODING__ db result
+      __FILE__ __LINE__ __ENCODING__ db result _1 _2 _3 _4 _5 _6 _7 _8 _9
     ].freeze
 
     # Replace {name} with its fragment.
@@ -51,7 +51,7 @@ module Qsql
 
     # Statements that start with these only read, unless they also modify rows or lock them.
     READS = %w[select values table with explain show set reset begin start commit end rollback abort
-               savepoint release declare fetch move close listen unlisten prepare execute discard].to_set.freeze
+               savepoint release declare fetch move close listen unlisten prepare discard].to_set.freeze
     MODIFIES = %w[insert update delete merge].to_set.freeze
 
     # nil for a read, else the word that makes it a write. Decided from the SQL, not from how the
@@ -64,7 +64,8 @@ module Qsql
       return first.upcase unless READS.include?(first)
       words.each_with_index do |word, i|
         return word.upcase if MODIFIES.include?(word)
-        return "FOR #{word.upcase}" if word == "share" && %w[for key].include?(words[i - 1])
+        return "SELECT INTO" if word == "into" && %w[select with explain].include?(first)
+        return "FOR SHARE" if word == "share" && (words[i - 1] == "for" || (i >= 2 && words[i - 2, 2] == %w[for key]))
       end
       nil
     end

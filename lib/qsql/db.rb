@@ -13,7 +13,7 @@ module Qsql
     Pooler = Data.define(:version, :pool_mode, :max_prepared_statements)
     RESET_COMMANDS = { discard_all: "DISCARD ALL", deallocate_all: "DEALLOCATE ALL" }.freeze
 
-    attr_reader :pg, :types, :max_prepared, :pooler_setting
+    attr_reader :pg, :types, :result_types, :max_prepared, :pooler_setting
 
     # prepare: false never creates named prepared statements: every call is parsed and planned again.
     # max_prepared: cap the named statements with protocol Close; otherwise keep names until reset.
@@ -27,6 +27,7 @@ module Qsql
       @state = {} # connection-wide policy, frontend identity and pipeline ownership, shared by both views
       detect_session
       @types = Types.for(pg)
+      @result_types = ResultTypes.for(pg)
       @checked = {}  # unnamed statements whose result columns this connection has checked
       @prepared = {} # named statements on the server, least recently used first
     end
@@ -64,6 +65,7 @@ module Qsql
     def session_reset!
       @prepared.clear
       @checked.clear
+      @result_types.reset
       detect_session
       nil
     rescue StandardError
@@ -200,14 +202,16 @@ module Qsql
 
     # Both protocol paths check metadata before letting a decoder read the result.
     def check_signature!(statement, result)
-      found = result.nfields.times.map { |i| [result.fname(i), result.ftype(i)] }
-      return if found == statement.signature
+      found = result.nfields.times.map { |i| [result.fname(i), @result_types.identity(result.ftype(i))] }
+      return if found == statement.result_signature
       raise SchemaMismatch, "#{statement.label} returns #{describe_columns(found)} on database #{@pg.db}, " \
-                            "but was compiled for #{describe_columns(statement.signature)}. Every database must have the same schema."
+                            "but was compiled for #{describe_columns(statement.result_signature)}. " \
+                            "Every database must return the same columns; cast database-local types to a common SQL type across endpoints."
     end
 
     # Commits when the block runs to its end. An exception, throw, break or return rolls back.
     def transaction
+      policy.check_transaction! if policy.respond_to?(:check_transaction!)
       @pg.transaction_status == PG::PQTRANS_IDLE or
         raise Error, "already in a transaction; they do not nest. If ActiveRecord owns the transaction, just call your queries inside it"
       @pg.exec("BEGIN").clear
@@ -327,7 +331,7 @@ module Qsql
       close_prepared(@prepared.each_key.first) while @prepared.size > keep
     end
 
-    def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{@types.name(oid)}" }.join(', ')})"
+    def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{Integer === oid ? @types.name(oid) : oid}" }.join(', ')})"
 
     def prepare(statement)
       @pg.prepare(statement.pg_name, statement.sql).clear
@@ -346,6 +350,79 @@ module Qsql
       raise
     end
 
+  end
+
+  # PostgreSQL assigns user OIDs independently in each database. Resolve them on the
+  # actual frontend, not from Types' process-wide cache. Only bootstrap types with
+  # pinned OIDs (below FirstGenbkiObjectId) can be compared by number alone.
+  class ResultTypes
+    FIRST_GENERATED_OID = 10_000
+    Identity = Data.define(:schema, :name, :kind, :labels, :scope) do
+      def to_s
+        detail = if scope
+          (host, port, db), oid = scope
+          "database-local OID #{oid} on #{host}:#{port}/#{db}"
+        else
+          labels
+        end
+        "#{schema}.#{name} (#{kind} #{detail})"
+      end
+
+      # Enums send their label in both formats. pg's string decoders are safe
+      # even if the enum name matched a registered type such as text. Other
+      # user types have no such binary representation guarantee.
+      def safe_decoder?(format, coder)
+        if format.zero?
+          return true if coder.nil? || coder.instance_of?(PG::TextDecoder::String)
+          return kind == "enum[]" && coder.instance_of?(PG::TextDecoder::Array) && coder.elements_type.instance_of?(PG::TextDecoder::String)
+        end
+        kind == "e" && coder.instance_of?(PG::BinaryDecoder::String)
+      end
+    end
+
+    # Hydration may need only catalog identities, before anyone chooses the
+    # connection's prepare/pooler options. Share the resolver, not a DB wrapper.
+    def self.for(pg)
+      pg.instance_variable_get(:@qsql_result_types) || pg.instance_variable_set(:@qsql_result_types, new(pg))
+    end
+
+    def initialize(pg) = @pg = pg
+    def reset = @by_oid = nil
+
+    def identity(oid)
+      return oid if oid < FIRST_GENERATED_OID
+      known = @by_oid && @by_oid[oid]
+      return known if known
+      # A migration may have added a type since the snapshot. Never issue SQL during drain.
+      refresh if @pg.pipeline_status == PG::PQ_PIPELINE_OFF
+      (@by_oid && @by_oid[oid]) || raise(SchemaMismatch, "unknown PostgreSQL result type OID #{oid} on #{@pg.db}; reset the session after migrations")
+    end
+
+    def snapshot = @by_oid # frozen once loaded; never queries the database
+    def prime = @by_oid || refresh
+
+    private
+
+    def refresh
+      sql = <<~SQL
+        SELECT t.oid, n.nspname, t.typname, t.typtype, elem.typname,
+               ARRAY(SELECT enumlabel FROM pg_catalog.pg_enum
+                     WHERE enumtypid = COALESCE(elem.oid, t.oid) ORDER BY enumsortorder)::text
+        FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+        LEFT JOIN pg_catalog.pg_type elem ON elem.typarray = t.oid AND elem.typtype = 'e'
+        WHERE t.oid >= #{FIRST_GENERATED_OID}
+      SQL
+      database = [@pg.host, @pg.port, @pg.db].map(&:freeze).freeze
+      @by_oid = @pg.exec(sql) do |result|
+        result.type_map = DB::STRINGS
+        result.values.to_h do |oid, schema, name, kind, element, labels|
+          # For an enum array, identify the element (internal array names can acquire extra underscores).
+          # For other catalog types a qualified name alone doesn't prove compatible definitions.
+          scope = [database, oid.to_i].freeze unless kind == "e" || element
+          [oid.to_i, Identity.new(-schema, -(element || name), element ? "enum[]" : -kind, -labels, scope)]
+        end.freeze
+      end
+    end
   end
 
   # Type information for one database, read from the catalog once per process.

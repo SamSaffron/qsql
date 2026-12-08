@@ -3,9 +3,10 @@
 module Qsql
   # Base of every generated row class. Rows are plain objects: one ivar and one reader per column.
   class Row
-    # Only the Rails hydration path needs a name-to-OID index. Retain the
-    # compiled shape and build the index on demand, not during row decoding.
-    def self.column_oids = (@column_oids ||= @shape.to_h.freeze if @shape)
+    # These indexes are per generated class, never per decoded row. OIDs describe
+    # the compilation database; only column_types can be compared across shards.
+    def self.column_types = (@column_types ||= @shape.to_h.freeze if @shape)
+    def self.column_oids = (@column_oids ||= column_types.keys.zip(@oids).to_h.freeze if @shape)
 
     # A column or association with one of these names would overwrite a method rows need.
     def self.taken?(name) = method_defined?(name) || %w[initialize to_h deconstruct_keys method_missing respond_to_missing?].include?(name.to_s)
@@ -83,9 +84,10 @@ module Qsql
       RUBY
     end
 
-    def self.build(query, source, blocks, shape)
+    def self.build(query, source, blocks, shape, oids)
       row_class = eval(source, TOPLEVEL_BINDING, "(row #{query.name})", 1) # rubocop:disable Security/Eval
       row_class.instance_variable_set(:@shape, shape)
+      row_class.instance_variable_set(:@oids, oids)
       row_class.set_temporary_name("row(#{query.name})")
       blocks.each { |block| row_class.class_eval(&block) }
       row_class

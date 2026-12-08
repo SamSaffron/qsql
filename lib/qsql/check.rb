@@ -3,9 +3,9 @@
 require "json"
 
 module Qsql
-  # Static verification: parse, describe and plan every statement. None of them is executed.
+  # Static verification: parse and describe statements, and plan optimizable SQL without executing it.
   module Check
-    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes, :coverage) do
+    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes, :coverage, :planned) do
       def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
     end
 
@@ -38,20 +38,27 @@ module Qsql
 
     def self.check(db, statement, seq_scan_rows, dependencies: true)
       query = statement.query
-      result = Result.new(statement.label, query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
-      statement.compile!(db)
+      result = Result.new("(unnamed)", query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
+      result.name = statement.label
+      verify_signature!(db, statement)
       result.keyed, result.skip_if_empty = query.keyed, query.empty_bind
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
       result.writes = statement.write_reason
       # Associations and load plans are checked with the statement they hang off.
-      if dependencies && query.row_class
+      if dependencies
         query.associations.each_value do |association|
-          association.compile_child!(db)
+          verify_signature!(db, association.child)
           LOCK.synchronize { association.compile!(statement) }
         end
+        statement.plans.each { |plan| plan.compile!(db) }
       end
-      statement.plans.each { |plan| plan.compile!(db) } if dependencies
+      unless plannable?(statement.sql)
+        result.planned = false
+        result.message = "described, not planned (utility statement)"
+        return result
+      end
       plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{statement.sql}")[0][0])[0]["Plan"]
+      result.planned = true
       result.cost = plan["Total Cost"]
       # A custom_plan query is planned with real values on each call, so its generic plan says little.
       return result if statement.custom_plan?
@@ -66,9 +73,29 @@ module Qsql
       result.sql = statement.sql
       result.sqlstate = e.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
       result
+    rescue SchemaMismatch => e
+      result.status, result.message, result.sql = :fail, e.message, statement.sql
+      result
     rescue DefinitionError => e
       result.status, result.message = :fail, e.message.sub(/\A.*?\): /, "")
       result
+    end
+
+    # Compilation is process-wide (and another thread may win even a cold compile).
+    # Verify its installed result signature on the actual audit connection.
+    def self.verify_signature!(db, statement)
+      statement.compile!(db)
+      described = db.describe(statement.sql)
+      db.check_signature!(statement, described)
+    ensure
+      described&.clear
+    end
+
+    # Only prefix optimizable statements with EXPLAIN. Utility commands can be
+    # described but must never be executed to discover their effect.
+    def self.plannable?(sql)
+      body = sql.gsub(SQL::TOKEN) { $~[:line] || $~[:block] ? " " : $& }
+      body.match?(/\A[\s;(]*(?:SELECT|VALUES|TABLE|WITH|INSERT|UPDATE|DELETE|MERGE)\b/i)
     end
 
     def self.seq_scans(node)

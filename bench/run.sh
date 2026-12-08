@@ -58,7 +58,7 @@ if [ "$mode" != smoke ] && [ "${yjit[0]}" = --yjit ]; then
   ROUNDS="${ROUNDS:-15}" bundle exec ruby --disable-yjit bench/run.rb --json > "$root/forum-no-yjit.json"
   parts+=("$root/forum-no-yjit.json")
 fi
-for script in lifecycle rails overhead pipeline; do
+for script in lifecycle rails overhead pipeline writes; do
   run "$script" "$script"
   parts+=("$root/$script.json")
 done

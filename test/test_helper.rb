@@ -7,7 +7,7 @@ require_relative "../examples/forum"
 require_relative "../examples/seed"
 
 # Needs a PostgreSQL: eval "$(bin/pg start)" or set DATABASE_URL.
-# Everything happens in a schema called qsql_test. Nothing outside it is touched.
+# Seed qsql_test. Rails and result-identity tests also use disposable schemas/databases.
 require_relative "pgbouncer_helper"
 connect = -> { ENV["DATABASE_URL"] ? PG.connect(ENV["DATABASE_URL"]) : PG.connect }
 seeding = connect.()

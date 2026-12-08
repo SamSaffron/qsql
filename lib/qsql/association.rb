@@ -4,7 +4,7 @@ module Qsql
   # has_many: one extra fixed-shape statement, stitched to its parents by generated code.
   class Association
     # Child binds, other than the array of keys, that are passed on from the parent's binds.
-    attr_reader :forwarded, :child, :name
+    attr_reader :forwarded, :child, :name, :key, :foreign_key, :bind, :pluck
 
     def initialize(parent, name, child, key, foreign_key, bind, pluck)
       @parent, @name, @child, @key, @foreign_key, @bind, @pluck = parent, name, child, key, foreign_key, bind, pluck
@@ -14,6 +14,8 @@ module Qsql
 
     # parent is the statement being loaded: the query itself or one of its variants.
     def compile!(parent)
+      fail!("associations need a many or one query") unless %i[many one].include?(@parent.arity)
+      fail!("association load plans need an unkeyed query; remove index_by or group_by") if @parent.keyed
       fail!("#{@child.label} is classified as a write (#{@child.write_reason}); use a read-only many query as the child") if @child.write?
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
       parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
