@@ -1,9 +1,12 @@
 # qsql
 
-A data access layer for PostgreSQL and Ruby, built on two rules:
+A data access layer for PostgreSQL and Ruby, built on three rules:
 
-1. **Fast by design.** A warm call encodes its binds, runs the SQL and builds results. Query compilation happens at boot or first use. The [benchmarks](#benchmarks) show where qsql matches hand-written `pg` and where the choice of result shape or transport matters.
-2. **Agent first.** You write SQL. Every query has a name and lives in one place. One command checks all of them against the schema without booting your app, and every error says what to change.
+1. **Fast by design.** Compile queries at boot or first use. A warm call encodes its binds, runs the SQL and builds the requested result. [Measure it against hand-written `pg`](#benchmarks).
+2. **Easy to secure, easy to audit.** Make the safe path the fast path: declare SQL and its variants in source, and pass request values separately as binds. Inspect the final SQL with `qsql show` when reviewing access rules. A query can pass a schema check and still be missing its tenant filter.
+3. **Agent first.** Optimize for the tokens an agent needs to get a change right, not for the shortest call site. An agent's context window is finite: an explicit `JOIN` costs one line, but a helper that hides it can take three files to understand. Keep the SQL, its binds and its result shape in one named definition.
+
+   Errors are part of the API: make mistakes hard to miss and easy to fix. Reading a column the query didn't select raises instead of returning `nil` or fetching more data. The message names the query, lists the available columns and points to the `SELECT`, so the agent can decide whether to fix the caller or the SQL. [`qsql check --json app/queries`](#check) checks a SQL edit against the schema without booting the app.
 
 ## Installation
 
