@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # DATABASE_URL=postgres:///qsql_dev bundle exec ruby --yjit bench/writes.rb
-# Repeat with QSQL_BENCH_LIB=../qsql-writes-baseline/lib to measure the stacked base.
+# From the baseline worktree, run the same script by relative path with QSQL_BENCH_LIB=lib.
 $LOAD_PATH.unshift File.expand_path(ENV.fetch("QSQL_BENCH_LIB", "../lib"), ENV.key?("QSQL_BENCH_LIB") ? Dir.pwd : __dir__)
 require "active_record"
 require "qsql/rails"
