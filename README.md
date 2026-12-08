@@ -6,7 +6,7 @@ A data access layer for PostgreSQL and Ruby, built on three rules:
 2. **Easy to secure, easy to audit.** Make the safe path the fast path: declare SQL and its variants in source, and pass request values separately as binds. Inspect the final SQL with `qsql show` when reviewing access rules. A query can pass a schema check and still be missing its tenant filter.
 3. **Agent first.** Optimize for the tokens an agent needs to get a change right, not for the shortest call site. An agent's context window is finite: an explicit `JOIN` costs one line, but a helper that hides it can take three files to understand. Keep the SQL, its binds and its result shape in one named definition.
 
-   Errors are part of the API: make mistakes hard to miss and easy to fix. Reading a column the query didn't select raises instead of returning `nil` or fetching more data. The message names the query, lists the available columns and points to the `SELECT`, so the agent can decide whether to fix the caller or the SQL. [`qsql check --json app/queries`](#check) checks a SQL edit against the schema without booting the app.
+   Errors are part of the API: make mistakes hard to miss and easy to fix. Reading a column the query didn't select raises instead of returning `nil` or fetching more data. The message names the query, lists the available columns and points to the `SELECT`, so the agent can decide whether to fix the caller or the SQL. [`qsql check --strict --json app/queries`](#check) checks the SQL against the schema and fails on incomplete coverage without booting the app.
 
 ## Installation
 
@@ -91,7 +91,7 @@ Binds are keyword arguments, so mistakes are named:
 
 ```
 Forum::UserById.call(db)             # ArgumentError: Forum::UserById missing bind :id (expects: id)
-Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an integer, got "x"
+Forum::UserById.call(db, id: "x")    # ArgumentError: bind :id expects an integer, got String
 ```
 
 Naming the query and its binds costs a forwarding call (~30ns under YJIT), so it is on outside production (`Qsql.diagnostics`, `QSQL_DIAGNOSTICS=0|1`, Rails `config.qsql.diagnostics`). In production `call` is the generated method itself and Ruby's plain `missing keyword: :id` is raised. Set it before queries compile.
@@ -155,7 +155,7 @@ The tasks use the selected environment's primary Rails database configuration, i
 
 ### SQL logging and profiling
 
-The Railtie publishes `sql.qsql` notifications. Subscribe in an initializer to log qsql statements or show them in rack-mini-profiler. The payload has `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On failure, `error` is the error raised to the caller; a translated PostgreSQL error is available as `error.cause`. The payload does not include bind values. Use `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` to distinguish auxiliary reads from request SQL.
+The Railtie publishes `sql.qsql` notifications. Subscribe in an initializer to log qsql statements or show them in rack-mini-profiler. The payload has `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On failure, `error` is a `Qsql::ErrorSummary` (`class_name` and `sqlstate`), **not an exception**. Notifications do not include bound values or server error text. The caller still gets the full exception and cause, which can contain row values; do not log them unredacted. SQL literals are part of the logged SQL, so keep request data in binds. Use `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` to distinguish auxiliary reads from request SQL.
 
 ```ruby
 ActiveSupport::Notifications.subscribe("sql.qsql") do |event|
@@ -187,7 +187,7 @@ Run the integration suite against a disposable PostgreSQL 18 database with `QSQL
 
 ## Associations
 
-A `has_many` is one more statement, run once for all parents with `= ANY(:ids)`. Nothing loads unless you ask.
+A `has_many` is one more read, run once for all parents with `= ANY(:ids)`. Nothing loads unless you ask. qsql rejects child statements it classifies as writes, including locking reads; run those explicitly instead.
 
 ```ruby
 LatestTopics = many <<~SQL
@@ -284,18 +284,18 @@ ByAuthor = Topics.variant(:by_author)
 
 Replacement SQL can use the module's `{fragments}`. Two parts can target the same marker as alternatives, but cannot be enabled together.
 
-Choose parts per request. A variant compiles on its first call, once per process, and is prepared on a connection only when that connection runs it, so ten optional parts cost nothing until a combination is used:
+Choose parts per request. `Qsql.boot!` compiles the base, individual parts and variants already named; other combinations compile on first use. Each is prepared on a connection only when that connection runs it:
 
 ```ruby
 parts, binds = [], { limit: 30 }
 (parts << :in_category; binds[:category_id] = category_id) if category_id
-(parts << :by_author; binds[:author_id] = author_id) if author_id
+(parts << :by_author; binds[:author] = username) if username
 Forum::Topics.variant(*parts).call(db, **binds)   # a variant takes only the binds its SQL uses
 ```
 
 Missing or unknown binds name the statement, selected parts, and expected binds. Missing row readers list the selected columns and point back to the SQL definition.
 
-`qsql check` checks every combination that can be switched on together (up to `--max-variants`, 4096 by default), so a broken one is found before a request reaches it.
+`qsql check` checks every compatible combination if they fit within `--max-variants` (4096 per query by default). Above that cap it checks the known variants and reports incomplete coverage. Use `--strict` in CI.
 
 ## Check
 
@@ -313,12 +313,12 @@ fail Forum::Typo
 6 statements: 4 ok, 1 warn, 1 fail
 ```
 
-`check` parses, describes and plans each statement. It executes none of them and needs no bind values. It covers every query, every combination of its optional parts, and every association. Exit status is 1 if anything failed.
+`check` parses, describes and plans the declared SQL against PostgreSQL without running those statements or needing bind values. It also checks associations. Query files are Ruby code: both `check` and `show` **load and run those files**. Use trusted code and a database role appropriate for the schema; this is not a sandbox. A passing check does not prove a tenant filter is correct. Test both permitted and excluded rows.
 
-- Query files are loaded on their own, so they must only depend on `qsql`.
+- For CI, use `qsql check --strict --json app/queries` (Rails: `QSQL_CHECK_STRICT=1 bin/rake qsql:check:json`). Finding no queries or exceeding the variant cap normally produces a warning (`coverage: "empty"` or `"incomplete"` in JSON). Strict mode makes either a failure with exit status 1. Increase `--max-variants N` or `QSQL_MAX_VARIANTS` to check more combinations. A sequential scan remains a performance warning.
 - The database comes from `--database`, `DATABASE_URL` or the `PG*` variables.
 - `qsql check --json app/queries` prints the same facts as JSON: SQL, binds, columns, types, nullability, source location, SQLSTATE.
-- `qsql show Forum::UserById app/queries` prints one statement's SQL and its generated row class.
+- `qsql show 'Forum::LatestTopics[in_category]' app/queries` shows that exact variant, independent of the check cap. `qsql show Forum::TopicList app/queries` shows the plan’s parent and each child, with final SQL, binds, result shape and generated row classes where applicable.
 
 A `?` after a type means the value can be `nil`. A column is only shown as not null when it is a `NOT NULL` table column that no outer join can null. Override it with an alias: `AS "name?"` or `AS "name!"`.
 
@@ -343,7 +343,7 @@ db.transaction do
 end
 ```
 
-`db.transaction` commits when the block runs to its end. An exception, `throw`, `break` or `return` rolls back. It does not nest and raises if a transaction is already open.
+`db.transaction` returns the block value only after PostgreSQL acknowledges the commit. An exception, `throw`, `break` or `return` rolls back. Rescue database errors outside the block: swallowing one can leave the transaction aborted, in which case PostgreSQL rolls it back and qsql raises `Qsql::TransactionRolledBack`. Transactions do not nest.
 
 Under Rails, open the transaction on the Active Record connection owner and run qsql on the same lease (`ApplicationRecord.transaction` with `Qsql.source.with(connection_owner: ApplicationRecord)`, for example). A qsql write participates in that transaction but does not create or save an Active Record model. Database constraints and triggers still apply; model validations, callbacks (including `after_commit`), and association behavior such as `dependent: :destroy` do not run for the qsql write. Keep the model operation where those effects are needed, or handle them explicitly and test commit and rollback behavior.
 
@@ -373,7 +373,7 @@ user.value.username
 topic_ids.value
 ```
 
-Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. Association load plans stay sequential: children depend on the parents' results.
+Independent statements execute in one round trip, including first-use named prepares. Run `Qsql.boot!` to move the initial type discovery out of the batch. `db.unprepared.pipeline` uses unnamed statements. Pipelines work inside a transaction and cannot nest. A load plan runs the parent first. One child runs directly; multiple independent children share one pipeline after the parent keys are known.
 
 Batch by dependency, not by loader method. For example, Home can load the page of statuses and the viewer's filters together, then use the resolved status and poll IDs to pipeline mentions, tags and attachments. Once the results supply the account IDs, load accounts in a later stage. A helper can accept the caller's pipeline and return handles; the caller reads `.value` only after the whole stage returns. Don't start a separate pipeline per helper or move reads across a real data dependency.
 
@@ -399,7 +399,7 @@ end
 Qsql.unsubscribe(subscription)
 ```
 
-Statement events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` on failure. Associations and pipelines emit their statements too. Without a statement subscriber there is no statement event allocated and no clock read.
+Statement events include `label`, SQL (no binds), `prepared`, row count, duration in seconds, the raw `connection`, and an `error` summary on failure (exception class name and SQLSTATE when available). Associations and pipelines emit their statements too. Without a statement subscriber there is no statement event allocated and no clock read.
 
 To count pipeline batches instead of statements, subscribe separately (also available in Rails):
 

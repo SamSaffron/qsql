@@ -65,15 +65,34 @@ class ExecutionTest < QsqlTest
     Qsql.unsubscribe(handle) if handle
   end
 
-  def test_notifications_on_execution_error_preserve_the_error
-    q = queries { const_set(:Divide, value("SELECT 1 / :divisor::int AS quotient")) }
-    event = nil
-    handle = Qsql.subscribe { |item| event = item }
-    error = assert_raises(PG::DivisionByZero) { q::Divide.call(db, divisor: 0) }
-    assert_same error, event.error
-    assert_equal q::Divide.label, event.label
-    assert_nil event.rows
-    assert_equal 1, q::Divide.call(db, divisor: 1)
+  def test_failed_statement_notifications_keep_server_details_only_on_the_raised_error
+    q = queries { const_set(:Insert, exec("INSERT INTO users (id, username) VALUES (-1, :username)")) }
+    marker = "sample-private-username"
+    events = []
+    handle = Qsql.subscribe { |event| events << event }
+    [false, true].each do |pipeline|
+      if pipeline
+        failure = assert_raises(Qsql::PipelineError) { db.pipeline { |p| p.call(q::Insert, username: marker) } }
+        original = failure.cause
+      else
+        original = failure = assert_raises(PG::NotNullViolation) { q::Insert.call(db, username: marker) }
+      end
+      assert_instance_of PG::NotNullViolation, original
+      detail = original.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
+      assert_includes detail, marker
+      assert_includes failure.message, marker
+      event = events.fetch(0)
+      assert_equal 1, events.size
+      events.clear
+      assert_equal q::Insert.label, event.label
+      assert_equal q::Insert.sql, event.sql
+      assert_nil event.rows
+      assert_equal Qsql::ErrorSummary.new(failure.class.name, "23502"), event.error
+      assert_predicate event.error, :frozen?
+      assert_predicate event.error.sqlstate, :frozen?
+      refute_includes event.inspect, marker
+      refute_includes event.inspect, "Failing row"
+    end
   ensure
     Qsql.unsubscribe(handle) if handle
   end

@@ -5,28 +5,38 @@ require "json"
 module Qsql
   # Static verification: parse, describe and plan every statement. None of them is executed.
   module Check
-    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes) do
+    Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes, :coverage) do
       def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
     end
 
     # seq_scan_rows: warn when a statement scans a table at least this big (from table statistics).
     # max_variants: check every combination of a query's optional parts, up to this many. Variants
     # compile on first use in the app, so this is where a broken combination is found before then.
-    def self.run(db, queries = Qsql.queries, seq_scan_rows: 10_000, max_variants: 4096)
+    def self.run(db, queries = Qsql.queries, seq_scan_rows: 10_000, max_variants: 4096, strict: false)
+      if queries.empty?
+        return [coverage_gap(:empty, "coverage", nil, "no queries found; check the query paths", strict)]
+      end
+
       queries.flat_map do |query|
         combos = query.combinations(max_variants)
         statements = combos ? combos.map { |parts| query.variant(*parts) } : query.known_statements
         results = statements.map { |statement| check(db, statement, seq_scan_rows) }
         next results if combos
-        results << Result.new(query.name, query.location, :warn,
-                              "more than #{max_variants} combinations of optional parts; checked the #{statements.size} named so far. " \
-                              "Raise --max-variants or name the variants the app uses")
+        results << coverage_gap(:incomplete, query.name, query.location,
+                                "incomplete coverage: more than #{max_variants} combinations of optional parts; checked the #{statements.size} named so far. " \
+                                "Raise --max-variants N or QSQL_MAX_VARIANTS for exhaustive coverage", strict)
       rescue DefinitionError => e
         [Result.new(query.location, query.location, :fail, e.message)]
       end
     end
 
-    def self.check(db, statement, seq_scan_rows)
+    def self.coverage_gap(kind, name, location, message, strict)
+      result = Result.new(name, location, strict ? :fail : :warn, message)
+      result.coverage = kind
+      result
+    end
+
+    def self.check(db, statement, seq_scan_rows, dependencies: true)
       query = statement.query
       result = Result.new(statement.label, query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
       statement.compile!(db)
@@ -34,13 +44,13 @@ module Qsql
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
       result.writes = statement.write_reason
       # Associations and load plans are checked with the statement they hang off.
-      if query.row_class
+      if dependencies && query.row_class
         query.associations.each_value do |association|
           association.compile_child!(db)
           LOCK.synchronize { association.compile!(statement) }
         end
       end
-      statement.plans.each { |plan| plan.compile!(db) }
+      statement.plans.each { |plan| plan.compile!(db) } if dependencies
       plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{statement.sql}")[0][0])[0]["Plan"]
       result.cost = plan["Total Cost"]
       # A custom_plan query is planned with real values on each call, so its generic plan says little.
@@ -53,6 +63,7 @@ module Qsql
       result
     rescue PG::Error => e
       result.status, result.message = :fail, explain(statement.sql, e)
+      result.sql = statement.sql
       result.sqlstate = e.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
       result
     rescue DefinitionError => e
@@ -88,7 +99,7 @@ module Qsql
     def self.text(results)
       results.map do |r|
         signature = "(#{r.params.map { |p| "#{p.name} #{p.type}" }.join(', ')}) -> #{returns(r)}" if r.params
-        ["#{r.status.to_s.ljust(4)} #{r.name}  #{signature}".rstrip, ("     #{r.location}: #{r.message}" if r.message)].compact.join("\n")
+        ["#{r.status.to_s.ljust(4)} #{r.name}  #{signature}".rstrip, ("     #{[r.location, r.message].compact.join(': ')}" if r.message)].compact.join("\n")
       end.join("\n")
     end
 

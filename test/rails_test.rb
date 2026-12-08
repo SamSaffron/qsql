@@ -271,7 +271,7 @@ class QsqlRailsTest < Minitest::Test
           Qsql.with do |db|
             error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "blocked by postgres") }
             assert_instance_of PG::ReadOnlySqlTransaction, error.cause
-            assert_same error, events.fetch(0).payload.fetch(:error)
+            assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), events.fetch(0).payload.fetch(:error)
           end
         end
         assert_equal 1, events.size
@@ -343,6 +343,34 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_notification_bridge_does_not_publish_server_details_or_translated_causes
+    @pg.exec(<<~SQL).clear
+      CREATE FUNCTION #{@schema}.reject_widget() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'sample server message' USING ERRCODE = '25006', DETAIL = NEW.label;
+      END $$;
+      CREATE TRIGGER reject_widget BEFORE INSERT ON #{@schema}.widgets
+        FOR EACH ROW EXECUTE FUNCTION #{@schema}.reject_widget();
+    SQL
+    boot <<~RUBY
+      events = []
+      marker = "sample-private-widget"
+      ActiveSupport::Notifications.subscribed(->(event) { events << event }, "sql.qsql") do
+        Qsql.with do |db|
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: marker) }
+          assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+          assert_equal marker, error.cause.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
+          assert_includes error.message, marker
+        end
+      end
+      assert_equal 1, events.size
+      payload = events.first.payload
+      assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), payload.fetch(:error)
+      refute_includes payload.inspect, marker
+      refute_includes payload.inspect, "sample server message"
+    RUBY
+  end
+
   def test_notification_bridge_preserves_payload_and_elapsed_time
     boot <<~RUBY
       notifications = ActiveSupport::Notifications
@@ -394,6 +422,23 @@ class QsqlRailsTest < Minitest::Test
     assert results.all? { |entry| entry.fetch("status") == "ok" }
     assert_equal({ "ItemQueries::Insert" => "INSERT", "ItemQueries::Rename" => "UPDATE" },
                  results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
+  end
+
+  def test_rake_strict_mode_uses_the_configured_variant_limit_without_boot
+    File.write(File.join(@root, "extra_queries/filtered_queries.rb"), <<~RUBY)
+      module FilteredQueries
+        extend Qsql::Queries
+        List = value("SELECT 1 AS n /*small*/").optional(:small, "LIMIT 1")
+      end
+    RUBY
+    env = FORBID_BOOT.merge("QSQL_CHECK_STRICT" => "1", "QSQL_MAX_VARIANTS" => "1")
+    stdout, stderr, status = rake("qsql:check:json", env:)
+    assert_equal 1, status.exitstatus, stderr
+    gap = JSON.parse(stdout).find { |entry| entry["coverage"] == "incomplete" }
+    assert_equal ["FilteredQueries::List", "fail"], gap.values_at("name", "status")
+    stdout, stderr, status = rake("qsql:check:json", env: env.merge("QSQL_MAX_VARIANTS" => "2"))
+    assert status.success?, "#{stdout}\n#{stderr}"
+    refute JSON.parse(stdout).any? { |entry| entry["coverage"] }
   end
 
   def test_rake_check_fails_on_bad_queries_and_redacts_db_config_errors

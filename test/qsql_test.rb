@@ -111,12 +111,13 @@ class ReadingTest < QsqlTest
   end
 
   def test_binds_are_never_interpolated
-    error = assert_raises(ArgumentError) { Forum::UserById.call(db, id: "1; DROP TABLE users") }
-    assert_equal 'bind :id expects an integer, got "1; DROP TABLE users"', error.message
+    error = assert_raises(ArgumentError) { Forum::UserById.call(db, id: "sample-private-id") }
+    assert_equal "bind :id expects an integer, got String", error.message
     assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1.5) }
     assert_raises(ArgumentError) { Forum::UserById.call(db, id: :"1") }
-    assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: [1, "x"]) }
-    assert_equal "bind :topic_ids expects an array of integers, got 5", assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: 5) }.message
+    member = assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: [1, "sample-private-id"]) }
+    assert_equal "bind :topic_ids expects an integer, got String", member.message
+    assert_equal "bind :topic_ids expects an array of integers, got Integer", assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: 5) }.message
     assert_equal "user7", Forum::UserById.call(db, id: "7").username
     assert_equal 2, Forum::TagNames.call(db, topic_ids: %w[2]).size
     assert_nil Forum::UserById.call(db, id: nil)
@@ -249,6 +250,13 @@ class ShapeTest < QsqlTest
     both = Forum::LatestTopics.variant(:by_author, :in_category).call(db, viewer: 1, limit: 200, category_id: 2, author_id: 6)
     assert_equal all.select { |t| t.category == "Staff" && t.author == "user6" }.map(&:id), both.map(&:id)
     assert_same Forum::LatestTopics.variant(:in_category, :by_author), Forum::LatestTopics.variant(:by_author, :by_author, :in_category)
+  end
+
+  def test_topic_list_in_category_respects_viewer_access
+    allowed = Forum::TopicListInCategory.call(db, viewer: 1, category_id: 2, limit: 30)
+    refute_empty allowed
+    assert allowed.all? { |topic| topic.category == "Staff" }
+    assert_empty Forum::TopicListInCategory.call(db, viewer: 2, category_id: 2, limit: 30)
   end
 
   def test_optional_part_can_replace_multiple_markers_and_use_fragments
@@ -660,7 +668,8 @@ class CheckTest < QsqlTest
 
   def test_cli_checks_and_shows
     out = StringIO.new
-    assert_equal 0, Qsql::CLI.run(%w[check --seq-scan-rows 1000000 examples/forum.rb], out: out)
+    assert_equal 0, Qsql::CLI.run(%w[check --strict --seq-scan-rows 1000000 examples/forum.rb], out: out), out.string
+    assert_includes out.string, "Forum::LatestTopics[by_author,in_category]"
     assert_match(/\d+ statements: \d+ ok\z/, out.string.strip)
     out = StringIO.new
     assert_equal 0, Qsql::CLI.run(%w[show Forum::UserById examples/forum.rb], out: out)

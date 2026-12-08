@@ -13,9 +13,13 @@ module Qsql
       end
 
       def self.run(app, json: false, out: $stdout, err: $stderr)
+        options = CLI.check_options(json:)
         db = connect(app, err) or return 1
         broken = CLI.load_files(Qsql::Rails.query_files(app))
-        CLI.check(db, broken, CLI::CHECK_DEFAULTS.merge(json:), out)
+        CLI.check(db, broken, options, out)
+      rescue OptionParser::ParseError => e
+        err.puts "qsql: #{e.message}"
+        2
       ensure
         Connection.remove_connection
       end
