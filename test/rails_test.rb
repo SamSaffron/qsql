@@ -448,6 +448,27 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_read_only_rails_source_rejects_writable_cte_locks_and_merge
+    boot <<~RUBY
+      module GuardedWrites
+        extend Qsql::Queries
+        Cte = many("WITH inserted AS (INSERT INTO widgets (label) VALUES (:label) RETURNING id, label) SELECT * FROM inserted")
+        Lock = one("WITH locked AS (SELECT id FROM widgets FOR UPDATE SKIP LOCKED) SELECT * FROM locked")
+        Merge = exec("MERGE INTO widgets w USING (SELECT :label::text AS label) s ON w.label = s.label WHEN NOT MATCHED THEN INSERT (label) VALUES (s.label)")
+      end
+      ActiveRecord::Base.while_preventing_writes do
+        Qsql.source.transaction do |db, _transaction|
+          queries = [[GuardedWrites::Cte, { label: "cte" }], [GuardedWrites::Lock, {}]]
+          queries << [GuardedWrites::Merge, { label: "merge" }] if db.pg.server_version >= 150_000
+          queries.each do |query, binds|
+            assert_raises(ActiveRecord::ReadOnlyError) { query.call(db, **binds) }
+            refute_includes db.prepared, query.pg_name
+          end
+        end
+      end
+    RUBY
+  end
+
   def test_rails_read_only_is_checked_before_send_and_server_error_is_translated
     boot <<~RUBY
       base = ActiveRecord::Base
