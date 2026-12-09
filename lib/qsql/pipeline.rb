@@ -120,6 +120,8 @@ module Qsql
       failure = @entries.find { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) }
       failure&.future&.value
       if @sync_error
+        translated = @db.translate_pg_error(@sync_error)
+        raise translated, cause: @sync_error unless translated.equal?(@sync_error)
         raise PipelineError, "pipeline commit failed (#{@entries.filter_map { |item| item.statement.label if item.params }.uniq.join(', ')}): #{@sync_error.message.strip}",
               cause: @sync_error
       end
@@ -264,12 +266,16 @@ module Qsql
     end
 
     def reject(entry, error)
-      translated = @db.translate_error(error)
-      # A source can substitute a public error class (Rails uses ActiveRecord::ReadOnlyError).
-      type = translated.equal?(error) ? PipelineError : translated.class
-      message = translated.message.strip
-      label = entry.statement.label
-      failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
+      # Keep Rails' exception (and its SQL and pool metadata) intact. The
+      # legacy readonly-only policy keeps the existing labeled error below.
+      failure = @db.translate_pg_error(error, entry.statement, entry.params) if error.is_a?(PG::Error)
+      if !failure || failure.equal?(error)
+        translated = @db.translate_error(error)
+        type = translated.equal?(error) ? PipelineError : translated.class
+        message = translated.message.strip
+        label = entry.statement.label
+        failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
+      end
       entry.future.reject(failure, error)
       # A later Ruby shaping error rejects the handle, not the already completed SQL execution.
       entry.event ||= Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, nil, failure, error) if @subscribers && entry.started

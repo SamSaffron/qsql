@@ -9,8 +9,9 @@ module Qsql
       LIBPQ_OPTIONS = (PG::Connection.conndefaults_hash.keys + [:requiressl]).freeze
       private_constant :LIBPQ_OPTIONS
 
-      def initialize(prepare:, max_prepared:, pooler:)
+      def initialize(prepare:, max_prepared:, pooler:, allowed_writes:)
         @options = { prepare:, max_prepared:, pooler: }.freeze
+        @allowed_writes = allowed_writes.map { |label| -String(label) }.to_set.freeze
         @pools = {}
         @lock = Mutex.new
       end
@@ -23,8 +24,8 @@ module Qsql
           @pools[key] ||= build_pool(rails_pool.db_config)
         end
         pool.with do |db|
-          db.policy ||= READ_ONLY
-          yield db
+          policy = (db.policy ||= DirectPolicy.new(@allowed_writes))
+          policy.with_owner(owner, rails_pool) { yield db }
         end
       end
 
@@ -43,11 +44,11 @@ module Qsql
         params[:user] = options[:username] if options[:username]
         prepare = @options[:prepare] && ActiveModel::Type::Boolean.new.cast(options[:prepared_statements]) != false
         size = config.respond_to?(:max_connections) ? config.max_connections : config.pool
-        Pool.new(size:, checkout_timeout: config.checkout_timeout, **@options, prepare:) { connect(params, options) }
+        Pool.new(size:, checkout_timeout: config.checkout_timeout, **@options, prepare:) { connect(config, params, options) }
       end
 
-      def connect(params, options)
-        pg = PG.connect(**params)
+      def connect(config, params, options)
+        pg = config.adapter_class.new_client(params)
         pg.set_client_encoding(options[:encoding]) if options[:encoding]
         # Apply explicit Rails session settings. Do not set a server-side
         # read-only default here: PgBouncer may share the backend with writers.
@@ -72,17 +73,38 @@ module Qsql
       end
     end
 
-    class ReadOnlyPolicy
-      def check_write!(statement)
-        raise ActiveRecord::ReadOnlyError, "#{statement.label}: qsql direct pools are read-only by default"
+    class DirectPolicy
+      def initialize(allowed_writes) = @allowed_writes = allowed_writes
+
+      def with_owner(owner, rails_pool)
+        previous_owner, previous_pool = @owner, @rails_pool
+        @owner, @rails_pool = owner, rails_pool
+        yield
+      ensure
+        @owner, @rails_pool = previous_owner, previous_pool
       end
 
-      def translate_error(error)
-        return error unless error.is_a?(PG::ReadOnlySqlTransaction)
-        ActiveRecord::ReadOnlyError.new(error.message)
+      def check_write_allowed!(statement)
+        if @allowed_writes.include?(statement.label) && @owner && !@rails_pool.db_config.replica? &&
+            @rails_pool.role == ActiveRecord.writing_role && @owner.current_role == ActiveRecord.writing_role &&
+            @owner.current_shard == @rails_pool.shard && !@owner.current_preventing_writes &&
+            !@rails_pool.connection_descriptor.current_preventing_writes
+          return
+        end
+        raise ActiveRecord::ReadOnlyError, "#{statement.label}: write query (#{statement.write_reason}) is not allowed on this direct qsql lease"
+      end
+      alias_method :check_write!, :check_write_allowed!
+
+      def translate_error(error) = error
+
+      def translate_pg_error(error, statement = nil, params = nil)
+        return Rails.translate_pg_error(nil, error) if error.is_a?(PG::ReadOnlySqlTransaction)
+
+        # Rails' translator needs a config and pool descriptor, not a connection.
+        # Instantiate an unconnected adapter lazily rather than copying the SQLSTATE table.
+        Rails.translate_pg_error(@rails_pool.new_connection, error, statement, params)
       end
     end
-    READ_ONLY = ReadOnlyPolicy.new.freeze
-    private_constant :ReadOnlyPolicy, :READ_ONLY
+    private_constant :DirectPolicy
   end
 end

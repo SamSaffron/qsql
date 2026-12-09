@@ -100,6 +100,10 @@ module Qsql
         @params = params
       end
       self
+    rescue PG::Error => error
+      translated = db.translate_pg_error(error, self)
+      raise if translated.equal?(error)
+      raise translated
     rescue DefinitionError => e
       raise if e.message.start_with?(label)
       raise DefinitionError, "#{label} (#{@query.location}): #{e.message}"

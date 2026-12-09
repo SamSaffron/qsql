@@ -146,6 +146,8 @@ A pipelined write is checked against the Rails role when queued. The batch check
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
+For an allocation comparison on the default Rails source, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. The script shows how to select a baseline checkout using the same dependency lock.
+
 ### Direct Rails pools (opt in)
 
 Set `config.qsql.pools = :direct` in the Rails environments where you want qsql to own its PostgreSQL connections. Leave it unset in development or tests if you need qsql to share Active Record transactions, including transactional fixtures.
@@ -153,6 +155,14 @@ Set `config.qsql.pools = :direct` in the Rails environments where you want qsql 
 Direct `Qsql.with` follows the application's primary abstract class (`primary_abstract_class`, or `ApplicationRecord` by convention) and its current `connected_to` role and shard. Use `Qsql.source.with(connection_owner: OtherRecord)` to follow another owner. Configure Rails' `connects_to` as usual; qsql uses the resolved `database.yml` settings for that pool, including replicas and URL overrides. An unconfigured role raises rather than falling back to the writer. If both roles should use the same database, map them both explicitly in `connects_to`.
 
 The extra pools open libpq connections on demand, without checking out an Active Record adapter. Budget each pool separately: its size (`max_connections` or `pool`) must be finite and positive, and waiting is bounded by Rails' `checkout_timeout`. Forked children open their own connections. Direct pools are read-only by default and do not share Rails transactions, query caches or transactional fixtures. Use `db.transaction` for a standalone SQL transaction; `Qsql.source.transaction` is only available in the default Rails-leased mode.
+
+Direct pools reject writes unless the exact declaration is listed, the selected pool is in `ActiveRecord.writing_role`, and Rails isn't preventing writes. For example:
+
+```ruby
+config.qsql.allowed_writes = ["TokenQueries::TouchLastUsed"]
+```
+
+List a variant by its full label (e.g. `TokenQueries::TouchLastUsed[expired]`). The list only applies to direct pools. This is a guard on named statements, not a security boundary: it cannot detect side effects hidden in functions or restrict access to the raw connection. Use PostgreSQL credentials with the minimum grants you need. Both Rails sources translate PostgreSQL execution errors from named queries into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`), with the original PG exception as the cause. Standalone qsql keeps its existing errors.
 
 ### Boot and query discovery
 

@@ -197,10 +197,17 @@ module Qsql
         end
       end
 
-      def translate_error(error)
-        return error unless error.is_a?(PG::ReadOnlySqlTransaction)
-        ActiveRecord::ReadOnlyError.new(error.message)
+      def translate_error(error) = error
+
+      def translate_pg_error(error, statement = nil, params = nil)
+        Rails.translate_pg_error(@adapter, error, statement, params)
       end
+    end
+
+    def self.translate_pg_error(adapter, error, statement = nil, params = nil)
+      return ActiveRecord::ReadOnlyError.new(error.message) if error.is_a?(PG::ReadOnlySqlTransaction)
+
+      adapter.send(:translate_exception_class, error, statement&.sql, params)
     end
 
     def self.query_files(app)
@@ -269,18 +276,19 @@ module Qsql
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
       config.qsql.pools = :rails
+      config.qsql.allowed_writes = [].freeze
       config.qsql.notifications = true
       config.qsql.diagnostics = !::Rails.env.production?
 
       initializer "qsql.source" do |app|
         settings = app.config.qsql
         Qsql.diagnostics = settings.diagnostics
-        source = case settings.pools
-        when :rails then Source
-        when :direct then DirectSource
+        options = { prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler }
+        Qsql.source = case settings.pools
+        when :rails then Source.new(**options)
+        when :direct then DirectSource.new(**options, allowed_writes: settings.allowed_writes)
         else raise ArgumentError, "config.qsql.pools must be :rails or :direct"
         end
-        Qsql.source = source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
         Qsql::Rails.install_notifications if settings.notifications
       end
 
