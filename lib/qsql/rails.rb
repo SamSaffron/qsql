@@ -62,15 +62,26 @@ module Qsql
         disconnect! if @raw_connection&.finished? && !transaction_open?
       end
 
-      def within_new_transaction(**options)
-        return super unless @qsql_lease_open
+      # MRI 3.4+ can forward this call without materializing its arguments.
+      # Keep keyword forwarding on older/other VMs (MRI 3.3 allocates more
+      # with anonymous forwarding).
+      if RUBY_ENGINE == "ruby" && RUBY_VERSION >= "3.4"
+        def within_new_transaction(...)
+          return super(...) unless @qsql_lease_open
 
-        super(**options) do |transaction|
-          # Rails cannot see raw reads/writes made on the already-yielded db.
-          # Never restart this parent in place of a savepoint and lose its writes.
-          dirty_current_transaction
-          qsql_enlist_transaction
-          yield transaction
+          super do |transaction|
+            qsql_enlist_new_transaction
+            yield transaction
+          end
+        end
+      else
+        def within_new_transaction(**options)
+          return super unless @qsql_lease_open
+
+          super(**options) do |transaction|
+            qsql_enlist_new_transaction
+            yield transaction
+          end
         end
       end
 
@@ -116,6 +127,13 @@ module Qsql
       end
 
       private
+
+      def qsql_enlist_new_transaction
+        # Rails cannot see raw reads/writes made on the already-yielded db.
+        # Never restart this parent in place of a savepoint and lose its writes.
+        dirty_current_transaction
+        qsql_enlist_transaction
+      end
 
       def qsql_enlist_transaction
         @qsql_check_commit = true # survives leaving the qsql block, until top-level COMMIT/ROLLBACK

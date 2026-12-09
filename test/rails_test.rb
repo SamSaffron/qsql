@@ -295,6 +295,25 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_rails_transaction_options_are_forwarded_with_and_without_a_qsql_lease
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      adapter = base.lease_connection
+      Qsql.with { |db| assert_same adapter.raw_connection, db.pg }
+
+      run = -> do
+        base.transaction(isolation: :serializable, joinable: false) do
+          refute adapter.current_transaction.joinable?
+          assert_equal "serializable", adapter.select_value("SHOW transaction_isolation")
+          :committed
+        end
+      end
+
+      assert_equal :committed, run.call
+      Qsql.with { assert_equal :committed, run.call }
+    RUBY
+  end
+
   def test_plain_rails_requires_new_with_qsql_rolls_back_only_the_failed_scope
     boot <<~RUBY
       base = ActiveRecord::Base
