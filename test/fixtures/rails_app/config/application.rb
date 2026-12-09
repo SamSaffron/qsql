@@ -14,5 +14,9 @@ module QsqlRailsFixture
     config.qsql.query_globs += ["extra_queries/*_queries.rb"]
     config.autoload_paths << config.root.join("extra_queries")
     config.qsql.skip_boot = ENV["QSQL_RAILS_TEST_SKIP_BOOT"] == "1"
+    config.qsql.pools = :direct if ENV["QSQL_RAILS_TEST_DIRECT"] == "1"
+    if ENV["QSQL_RAILS_TEST_ALLOW_WRITE"] == "1"
+      config.qsql.allowed_writes = ["ItemQueries::Insert"]
+    end
   end
 end

@@ -108,7 +108,7 @@ user = Qsql.with { |db| Forum::UserById.call(db, id: 7) }
 pool.transaction { |db| Forum::RenameUser.call(db, id: 7, name: "Sam") }
 ```
 
-Use the pool outside Rails; inside Rails, use its source rather than open a second set of connections. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. A nested `with` on the same thread or fiber gets the same connection, as in Rails, so an outer transaction covers it. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
+Outside Rails, set `Qsql.source` to the pool. Inside Rails, use its source, which leases Active Record by default. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. A nested `with` on the same thread or fiber gets the same connection, as in Rails, so an outer transaction covers it. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
 
 ## Rails
 
@@ -145,6 +145,26 @@ Writes respect Rails' write guard (`while_preventing_writes`, reading roles) bef
 A pipelined write is checked against the Rails role when queued. The batch checks the role again and clears the Rails query cache just before sending writes, so reads cached while collecting the batch do not survive it. An empty `skip_if_empty` call sends nothing and does not clear the cache.
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
+
+For an allocation comparison on the default Rails source, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. The script shows how to select a baseline checkout using the same dependency lock.
+
+### Direct Rails pools (opt in)
+
+Set `config.qsql.pools = :direct` in the Rails environments where you want qsql to own its PostgreSQL connections. Leave it unset in development or tests if you need qsql to share Active Record transactions, including transactional fixtures.
+
+Direct `Qsql.with` follows the application's primary abstract class (`primary_abstract_class`, or `ApplicationRecord` by convention) and its current `connected_to` role and shard. Use `Qsql.source.with(connection_owner: OtherRecord)` to follow another owner. Configure Rails' `connects_to` as usual; qsql uses the resolved `database.yml` settings for that pool, including replicas and URL overrides. An unconfigured role raises rather than falling back to the writer. If both roles should use the same database, map them both explicitly in `connects_to`.
+
+The extra pools open libpq connections on demand, without checking out an Active Record adapter. Budget each pool separately: its size (`max_connections` or `pool`) must be finite and positive, and waiting is bounded by Rails' `checkout_timeout`. Forked children open their own connections. Direct pools are read-only by default and do not share Rails transactions, query caches or transactional fixtures. Use `db.transaction` for a standalone SQL transaction; `Qsql.source.transaction` is only available in the default Rails-leased mode.
+
+Direct pools reject writes unless the exact declaration is listed, the selected pool is in `ActiveRecord.writing_role`, and Rails isn't preventing writes. For example:
+
+```ruby
+config.qsql.allowed_writes = ["TokenQueries::TouchLastUsed"]
+```
+
+List a variant by its full label (e.g. `TokenQueries::TouchLastUsed[expired]`). The list only applies to direct pools. This is a guard on named statements, not a security boundary: it cannot detect side effects hidden in functions or restrict access to the raw connection. Use PostgreSQL credentials with the minimum grants you need. Both Rails sources translate PostgreSQL execution errors from named queries into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`), with the original PG exception as the cause. Standalone qsql keeps its existing errors.
+
+### Boot and query discovery
 
 Both boot and the Rake tasks discover `app/queries/**/*.rb`. Set `config.qsql.query_globs` in `config/application.rb` to change that; paths are relative to the app root. For development reloading, keep query files in Rails autoload paths and follow Zeitwerk's naming conventions. Query files should only depend on qsql: no `defined?(Qsql)` guards or `git grep` file lists.
 
@@ -400,6 +420,30 @@ end
 `Qsql::Rails.instantiate(Model, row, columns: { id: :marker_id })` maps model column names to explicit row aliases when needed. Other columns map by name; extra query columns are ignored. Pass a `one`/`many` row from the model's database and role, with each model column (including every key, the lock version and the STI column when present) at its original PostgreSQL type. Missing columns, incompatible PostgreSQL types and NULL required fields raise `ArgumentError` before instantiation. The helper checks the shape, not row provenance or authorization.
 
 Hydration supports the common scalar types (including bigint, timestamps, UUIDs and database or integer-backed Rails enums) and boolean, integer and text arrays. Keep the normal Rails finder for unsupported types such as JSON/JSONB: a qsql-decoded JSON `null` may already be indistinguishable from SQL `NULL`. The helper runs Active Record's normal persisted-record instantiation, including STI and find/initialize callbacks. Only the later `update!` or `destroy!` runs the model's write lifecycle. Hydrating an `INSERT … RETURNING` result does not retroactively run create callbacks.
+
+### Hydrate query results with loaded associations
+
+Keep a typed row query or load plan and give it an additional Rails result shape:
+
+```ruby
+module TopicQueries
+  extend Qsql::Queries
+
+  Posts = many("SELECT posts.* FROM posts WHERE topic_id = ANY(:topic_ids) ORDER BY id")
+  Topics = many("SELECT topics.* FROM topics WHERE id = ANY(:ids) ORDER BY id")
+    .has_many(:posts, Posts, foreign_key: :topic_id)
+  WithPosts = Qsql::Rails.hydrate(Topics.with(:posts), "Topic")
+end
+
+topics = Qsql.with { |db| TopicQueries::WithPosts.call(db, ids: [1, 2]) }
+topics.first.posts # Already loaded; no lazy read.
+```
+
+`hydrate` accepts an unkeyed `one` or `many` query, variant, or its `.with(...)` plan. It checks model columns and PostgreSQL types as `Qsql::Rails.instantiate` does and builds the Rails attribute hash straight from typed columns. `columns: { id: :topic_id }` aliases parent columns. Map an association under a different name with `associations: { selected_posts: :posts }`, or give it aliases with `{ selected_posts: { as: :posts, columns: { id: :post_id } } }`.
+
+Targets must be direct, non-polymorphic associations on the same Rails pool; the child query must select the complete model and join on the association's keys. SQL controls which records are loaded and in what order; Rails does not reapply scopes, populate inverse associations, or infer additional loads. An absent child is loaded as `nil` or `[]`; multiple rows for a singular association raise. Model callbacks still run and may issue their own SQL.
+
+The Railtie warms metadata for declared models and already-loaded STI subclasses at boot and reload on the current Rails role and shard. Pass model names as strings so `qsql:check` can inspect the SQL without loading model classes. For other roles or shards, call `TopicQueries::WithPosts.prepare!` at startup inside the matching `connected_to` block. With `skip_boot`, use `prepare!(db)` after the schema is available. Calls on an unwarmed pool raise instead of opening a Rails connection for metadata. Run `bundle exec ruby --yjit bench/hydration.rb` to compare the declarative and hand-wired forms.
 
 ## Plans
 

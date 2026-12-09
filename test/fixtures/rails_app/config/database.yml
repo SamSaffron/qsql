@@ -12,6 +12,10 @@ development:
     sslmode: <%= ENV["QSQL_RAILS_TEST_INVALID_SSLMODE"].to_json %>
     <% end %>
     schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>
+    <% if ENV["QSQL_RAILS_TEST_DIRECT"] == "1" %>
+    max_connections: 1
+    checkout_timeout: 0.05
+    <% end %>
   alternate:
     adapter: postgresql
     prepared_statements: <%= ENV["QSQL_RAILS_DISABLE_PREPARES"] != "1" %>
@@ -19,3 +23,6 @@ development:
     url: <%= ENV["QSQL_RAILS_TEST_DB_URL"].to_json %>
     <% end %>
     schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>_alt
+    <% if ENV["QSQL_RAILS_TEST_DIRECT"] == "1" %>
+    replica: true
+    <% end %>

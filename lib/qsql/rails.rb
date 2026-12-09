@@ -7,6 +7,7 @@ require_relative "rails/hydration"
 
 module Qsql
   module Rails
+    autoload :DirectSource, "qsql/rails/direct_source"
     # Rails can commit a nested transaction without SQL (RestartParentTransaction).
     # Check at the logical commit, after before_commit and before Rails moves callbacks.
     module CheckedNestedCommit
@@ -62,15 +63,26 @@ module Qsql
         disconnect! if @raw_connection&.finished? && !transaction_open?
       end
 
-      def within_new_transaction(**options)
-        return super unless @qsql_lease_open
+      # MRI 3.4+ can forward this call without materializing its arguments.
+      # Keep keyword forwarding on older/other VMs (MRI 3.3 allocates more
+      # with anonymous forwarding).
+      if RUBY_ENGINE == "ruby" && RUBY_VERSION >= "3.4"
+        def within_new_transaction(...)
+          return super(...) unless @qsql_lease_open
 
-        super(**options) do |transaction|
-          # Rails cannot see raw reads/writes made on the already-yielded db.
-          # Never restart this parent in place of a savepoint and lose its writes.
-          dirty_current_transaction
-          qsql_enlist_transaction
-          yield transaction
+          super do |transaction|
+            qsql_enlist_new_transaction
+            yield transaction
+          end
+        end
+      else
+        def within_new_transaction(**options)
+          return super unless @qsql_lease_open
+
+          super(**options) do |transaction|
+            qsql_enlist_new_transaction
+            yield transaction
+          end
         end
       end
 
@@ -116,6 +128,13 @@ module Qsql
       end
 
       private
+
+      def qsql_enlist_new_transaction
+        # Rails cannot see raw reads/writes made on the already-yielded db.
+        # Never restart this parent in place of a savepoint and lose its writes.
+        dirty_current_transaction
+        qsql_enlist_transaction
+      end
 
       def qsql_enlist_transaction
         @qsql_check_commit = true # survives leaving the qsql block, until top-level COMMIT/ROLLBACK
@@ -178,10 +197,17 @@ module Qsql
         end
       end
 
-      def translate_error(error)
-        return error unless error.is_a?(PG::ReadOnlySqlTransaction)
-        ActiveRecord::ReadOnlyError.new(error.message)
+      def translate_error(error) = error
+
+      def translate_pg_error(error, statement = nil, params = nil)
+        Rails.translate_pg_error(@adapter, error, statement, params)
       end
+    end
+
+    def self.translate_pg_error(adapter, error, statement = nil, params = nil)
+      return ActiveRecord::ReadOnlyError.new(error.message) if error.is_a?(PG::ReadOnlySqlTransaction)
+
+      adapter.send(:translate_exception_class, error, statement&.sql, params)
     end
 
     def self.query_files(app)
@@ -210,7 +236,15 @@ module Qsql
     def self.compile_queries(app)
       return if app.config.qsql.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1" || Qsql.queries.empty?
 
-      ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) { Qsql.boot! }
+      if app.config.qsql.pools == :direct
+        Qsql.boot!
+        prepare_hydrations!
+      else
+        ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) do
+          Qsql.boot!
+          prepare_hydrations!
+        end
+      end
     end
 
     # Attribute auxiliary reads to a separate channel without changing other requests.
@@ -245,13 +279,20 @@ module Qsql
       config.qsql.prepare = true
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
+      config.qsql.pools = :rails
+      config.qsql.allowed_writes = [].freeze
       config.qsql.notifications = true
       config.qsql.diagnostics = !::Rails.env.production?
 
       initializer "qsql.source" do |app|
         settings = app.config.qsql
         Qsql.diagnostics = settings.diagnostics
-        Qsql.source = Source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
+        options = { prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler }
+        Qsql.source = case settings.pools
+        when :rails then Source.new(**options)
+        when :direct then DirectSource.new(**options, allowed_writes: settings.allowed_writes)
+        else raise ArgumentError, "config.qsql.pools must be :rails or :direct"
+        end
         Qsql::Rails.install_notifications if settings.notifications
       end
 

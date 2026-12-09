@@ -1,0 +1,65 @@
+# frozen_string_literal: true
+
+# Compare separate processes against the same disposable PostgreSQL database:
+# BUNDLE_GEMFILE=/path/to/base/Gemfile QSQL_BENCH_LIB=/path/to/base/lib bundle exec ruby --disable-yjit bench/rails_allocations.rb
+# bundle exec ruby --disable-yjit bench/rails_allocations.rb
+$LOAD_PATH.unshift File.expand_path(ENV.fetch("QSQL_BENCH_LIB", "../lib"), __dir__)
+require "active_record"
+require "qsql/rails"
+
+module RailsAllocations
+  extend Qsql::Queries
+
+  class Item < ActiveRecord::Base
+    self.table_name = "allocation_items"
+  end
+
+  Row = one("SELECT id, n FROM allocation_items WHERE id = :id")
+  Write = exec("UPDATE allocation_items SET n = :n WHERE id = :id")
+  BLOCK = ->(_transaction) { :ok }
+
+  def self.run
+    Qsql.diagnostics = false
+    pg = PG.connect(*[ENV["DATABASE_URL"]].compact)
+    schema = "qsql_default_alloc_#{Process.pid}"
+    pg.exec("CREATE SCHEMA #{schema}; CREATE TABLE #{schema}.allocation_items (id integer PRIMARY KEY, n integer); " \
+            "INSERT INTO #{schema}.allocation_items VALUES (1, 2)").clear
+    config = pg.conninfo_hash.slice(:host, :port, :password, :sslmode).merge(
+      adapter: "postgresql", database: pg.db, username: pg.user, schema_search_path: schema
+    )
+    ActiveRecord::Base.establish_connection(config)
+    Qsql.source = Qsql::Rails::Source.new
+    Qsql::Rails.install_notifications
+    Qsql.boot!
+    adapter = ActiveRecord::Base.lease_connection
+    typed = Qsql.with { |db| Row.call(db, id: 1) }
+    raise "wrong fixture" unless typed.n == 2 && Qsql::Rails.instantiate(Item, typed).n == 2
+
+    cases = {
+      "Rails transaction, no open qsql block" => -> { adapter.transaction(&BLOCK) },
+      "Default Qsql.with and Rails transaction" => -> { Qsql.with { adapter.transaction(&BLOCK) } },
+      "Default Qsql.with and typed read" => -> { Qsql.with { |db| Row.call(db, id: 1) } },
+      "Default Qsql.with and write" => -> { Qsql.with { |db| Write.call(db, n: 2, id: 1) } },
+      "Default Qsql.with and read pipeline" => -> { Qsql.with { |db| db.pipeline { |p| p.call(Row, id: 1) }.value } },
+      "Checked one-row hydration" => -> { Qsql::Rails.instantiate(Item, typed) }
+    }
+    puts "#{RUBY_DESCRIPTION}; Active Record #{ActiveRecord.version}; PostgreSQL #{pg.server_version}"
+    iterations = 1_000
+    cases.each_value { |work| 250.times { work.call } }
+    cases.each do |name, work|
+      counts = 3.times.map do
+        GC.start
+        before = GC.stat(:total_allocated_objects)
+        iterations.times { work.call }
+        (GC.stat(:total_allocated_objects) - before).fdiv(iterations)
+      end
+      puts "#{name}: #{counts.map { |count| format('%.3f', count) }.join(', ')} objects/call"
+    end
+  ensure
+    ActiveRecord::Base.remove_connection
+    pg&.exec("SET client_min_messages TO warning; DROP SCHEMA IF EXISTS #{schema} CASCADE")&.clear
+    pg&.close
+  end
+end
+
+RailsAllocations.run

@@ -92,7 +92,7 @@ module Qsql
       @prepared.delete(key)
     end
 
-    # Source-specific rules. Only writes and server read-only errors consult these.
+    # Source-specific rules. Consulted only on writes or database errors.
     def policy = @state[:policy]
 
     def policy=(policy)
@@ -101,6 +101,11 @@ module Qsql
 
     def check_write!(statement) = @state[:policy]&.check_write!(statement)
     def translate_error(error) = @state[:policy]&.translate_error(error) || error
+
+    def translate_pg_error(error, statement = nil, params = nil)
+      rules = @state[:policy]
+      rules.respond_to?(:translate_pg_error) ? rules.translate_pg_error(error, statement, params) : error
+    end
 
     # Back under max_prepared after a pipeline that could not close statements while sending.
     def enforce_max_prepared = trim_prepared
@@ -139,13 +144,15 @@ module Qsql
         raise
       end
       result
-    rescue PG::ReadOnlySqlTransaction => error
-      translated = translate_error(error)
+    rescue PG::Error => error
+      translated = translate_pg_error(error, statement, params)
+      if error.is_a?(PG::ReadOnlySqlTransaction)
+        translated = translate_error(error) if translated.equal?(error)
+      else
+        retire! if fatal_connection_error?(error)
+      end
       raise if translated.equal?(error)
       raise translated
-    rescue PG::Error => error
-      retire! if fatal_connection_error?(error)
-      raise
     end
 
     def fatal_connection_error?(error)
@@ -228,6 +235,10 @@ module Qsql
           @pg.exec("ROLLBACK").clear
         end
       end
+    rescue PG::Error => error
+      translated = translate_pg_error(error)
+      raise if translated.equal?(error)
+      raise translated
     end
 
     # Parse and describe in one round trip, so both reach the same backend behind a pooler.

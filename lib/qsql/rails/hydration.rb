@@ -12,6 +12,24 @@ module Qsql
       shape = row.class.column_types if row.is_a?(Row)
       raise ArgumentError, "expected a qsql row from a one or many query" unless shape
 
+      values = row.to_h
+      attributes = {}
+      each_hydration_column(model, shape, columns) do |name, source, required, column|
+        value = values.fetch(source.to_sym)
+        if required && value.nil?
+          raise ArgumentError, "#{model.name}##{name}: row column #{source.inspect} must not be NULL"
+        end
+        # qsql reads a zone-less timestamp as UTC. Rails configured for :local must
+        # interpret the same wall-clock fields in the local zone, not shift the instant.
+        if value.is_a?(Time) && ActiveRecord.default_timezone == :local && column.sql_type.end_with?("without time zone")
+          value = value.strftime("%Y-%m-%d %H:%M:%S.%6N")
+        end
+        attributes[name] = value
+      end
+      model.instantiate(attributes)
+    end
+
+    def self.each_hydration_column(model, shape, columns)
       schema = model.columns_hash
       primary_keys = Array(model.primary_key)
       if primary_keys.empty? || !primary_keys.all? { |key| schema.key?(key) }
@@ -25,8 +43,6 @@ module Qsql
         sources = schema.each_key.map { |name| aliases.fetch(name, name).to_s }
         raise ArgumentError, "#{model.name}: each model column needs a distinct row column" if sources.size != sources.uniq.size
       end
-      values = row.to_h
-      attributes = {}
       # The model memoizes its projection (including ignored columns), but its
       # OIDs may be from another shard. Use the current pool's cached column metadata.
       local_schema = model.schema_cache.columns_hash(model.table_name)
@@ -48,19 +64,11 @@ module Qsql
         unless types.include?(column.type)
           raise ArgumentError, "#{model.name}##{name}: hydration does not support #{column.sql_type_metadata.sql_type}"
         end
-        value = values.fetch(source.to_sym)
-        if value.nil? && (!column.null || name == locking_key || primary_keys.include?(name))
-          raise ArgumentError, "#{model.name}##{name}: row column #{source.inspect} must not be NULL"
-        end
-        # qsql reads a zone-less timestamp as UTC. Rails configured for :local must
-        # interpret the same wall-clock fields in the local zone, not shift the instant.
-        if value.is_a?(Time) && ActiveRecord.default_timezone == :local && column.sql_type.end_with?("without time zone")
-          value = value.strftime("%Y-%m-%d %H:%M:%S.%6N")
-        end
-        attributes[name] = value
+        required = !column.null || name == locking_key || primary_keys.include?(name)
+        yield name, source, required, column
       end
-      model.instantiate(attributes)
     end
+    private_class_method :each_hydration_column
 
     def self.hydration_types(model, oid)
       model.with_connection(prevent_permanent_checkout: true) do |adapter|
@@ -90,5 +98,200 @@ module Qsql
       end
     end
     private_class_method :hydration_types
+
+    # Retain the ordinary query/plan as a typed-row API. Names can be strings so
+    # the PostgreSQL-only checker can load declarations without loading Rails models.
+    def self.hydrate(source, model, columns: nil, associations: {})
+      Hydration.new(source, model, columns, associations)
+    end
+
+    # Call after Qsql.boot!, on boot and after Rails reloads. This is separate
+    # from SQL compilation: checkers and standalone row callers need no models.
+    def self.prepare_hydrations!
+      Qsql.queries.each do |query|
+        query.known_statements.each do |statement|
+          statement.hydrations&.each(&:prepare!)
+        end
+      end
+    end
+
+    class Projection
+      attr_reader :model, :sources
+
+      def initialize(model, shape, aliases)
+        @model = model
+        @sources = {}
+        fields = []
+        Qsql::Rails.__send__(:each_hydration_column, model, shape, aliases) do |name, source, required, column|
+          local_timestamp = column.sql_type.end_with?("without time zone")
+          @sources[name] = source
+          # Use the actual decoded slot, not a row reader that user methods may
+          # override. Only literal names from the checked shape enter this code.
+          value = "row.instance_variable_get(#{:"@#{source}".inspect})"
+          if local_timestamp || required
+            value = "(value = #{value})"
+            if required
+              message = "#{model.name}##{name}: row column #{source.inspect} must not be NULL"
+              value = "(#{value}.nil? ? raise(ArgumentError, #{message.inspect}) : value)"
+            end
+            if local_timestamp
+              value = "(value = #{value}; Time === value && ActiveRecord.default_timezone == :local ? value.strftime('%Y-%m-%d %H:%M:%S.%6N') : value)"
+            end
+          end
+          fields << "#{name.inspect} => #{value}"
+        end
+        # Rails builds default attributes through with_connection even when
+        # the schema cache already knows every column. Warm loaded STI classes
+        # as well as the declared model (Rails still selects the class per row).
+        model.define_attribute_methods
+        model.attributes_builder
+        if @sources.key?(model.inheritance_column)
+          model.descendants.each do |subclass|
+            if !subclass.abstract_class? && subclass.table_name == model.table_name && subclass.connection_pool.equal?(model.connection_pool)
+              subclass.define_attribute_methods
+              subclass.attributes_builder
+            end
+          end
+        end
+        @sources.freeze
+        singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def instantiate(row)
+            @model.instantiate({#{fields.join(",\n")}})
+          end
+        RUBY
+      end
+    end
+    private_constant :Projection
+
+    class Hydration
+      Edge = Struct.new(:source, :reflection, :projection) do
+        def target = reflection.name
+      end
+      private_constant :Edge
+
+      def initialize(source, model, columns, associations)
+        case source
+        when Statement
+          @statement = source
+          @associations = []
+        when Plan
+          @statement = source.statement
+          @associations = source.associations
+        else
+          raise ArgumentError, "hydration requires a qsql statement or association load plan"
+        end
+        @source, @model_reference = source, model
+        @columns = columns&.dup&.freeze
+        @mapping = associations.to_h do |name, mapping|
+          target, aliases = if mapping.is_a?(Hash)
+            unknown = mapping.keys - %i[as columns]
+            @statement.fail!("unknown hydration association option #{unknown.first.inspect}") unless unknown.empty?
+            [mapping.fetch(:as, name), mapping[:columns]]
+          else
+            [mapping, nil]
+          end
+          [name.to_sym, [target.to_sym, aliases&.dup&.freeze].freeze]
+        end.freeze
+        unknown = @mapping.keys - @associations.map { |edge| edge.name.to_sym }
+        @statement.fail!("hydration maps unloaded association #{unknown.first.inspect}; include it in .with") unless unknown.empty?
+        @statement.register_hydration(self)
+      end
+
+      # An explicit preparation hook also supports applications that skip Rails
+      # boot compilation. Metadata I/O must finish before callers use the plan.
+      def prepare!(db = nil)
+        @source.compile!(db) if db
+        query = @statement.query
+        unless %i[many one].include?(query.arity) && !query.keyed
+          @statement.fail!("hydration requires an unkeyed one or many query")
+        end
+        unless @statement.compiled? && @associations.all? { |edge| edge.child.compiled? }
+          @statement.fail!("compile the query or pass a qsql database to hydration.prepare!(db)")
+        end
+        model = @model_reference.is_a?(String) ? Object.const_get(@model_reference) : @model_reference
+        unless model.is_a?(Class) && model < ActiveRecord::Base && !model.abstract_class?
+          @statement.fail!("hydration requires a concrete Active Record model")
+        end
+        pool = model.connection_pool
+        parent = Projection.new(model, @statement.row_class.column_types, @columns)
+        edges = @associations.map { |association| prepare_edge(parent, association, pool) }
+        unless edges.map(&:target).uniq.size == edges.size
+          @statement.fail!("hydration needs a distinct Active Record association for each loaded edge")
+        end
+        prepared = [parent, edges.freeze].freeze
+        LOCK.synchronize do
+          previous_model, by_pool = @prepared
+          # A reload can resolve a different class from the same name.
+          by_pool = {} unless previous_model.equal?(model)
+          @prepared = [model, by_pool.merge(pool => prepared).freeze].freeze
+        end
+        self
+      rescue ArgumentError => error
+        @statement.fail!(error.message)
+      end
+
+      def call(...)
+        model, by_pool = @prepared || @statement.fail!("hydration metadata is not prepared; call Qsql::Rails.prepare_hydrations! at boot or prepare!(db) explicitly")
+        pool = model.connection_pool
+        parent, edges = by_pool[pool] || @statement.fail!("hydration metadata is not prepared for the current Active Record pool; prepare it under this role and shard at boot")
+        if edges.any? { |edge| !edge.projection.model.connection_pool.equal?(pool) }
+          @statement.fail!("hydration requires parent and child on the same prepared Active Record pool")
+        end
+        rows = @source.call(...)
+        if @statement.query.arity == :many
+          rows.map! { |row| hydrate_row(row, parent, edges) }
+        elsif rows
+          hydrate_row(rows, parent, edges)
+        end
+      end
+
+      private
+
+      def prepare_edge(parent, association, pool)
+        name = association.name.to_sym
+        @statement.fail!("hydration cannot load plucked association :#{name}; select complete child rows") if association.pluck
+        target, aliases = @mapping.fetch(name) { [name, nil] }
+        reflection = parent.model.reflect_on_association(target)
+        unless reflection && %i[has_many has_one belongs_to].include?(reflection.macro) &&
+            !reflection.options[:through] && !reflection.options[:polymorphic] && !reflection.options[:as]
+          @statement.fail!("#{parent.model.name}##{target}: hydration requires a direct, non-polymorphic association")
+        end
+        if reflection.macro == :belongs_to
+          parent_key, child_key = reflection.foreign_key, reflection.association_primary_key
+        else
+          parent_key, child_key = reflection.active_record_primary_key, reflection.foreign_key
+        end
+        child_model = reflection.klass
+        unless child_model.connection_pool.equal?(pool)
+          @statement.fail!("#{parent.model.name}##{target}: hydration requires parent and child on the same Active Record pool")
+        end
+        child = Projection.new(child_model, association.child.row_class.column_types, aliases)
+        unless parent.sources[parent_key] == association.key.to_s && child.sources[child_key] == association.foreign_key.to_s
+          @statement.fail!("#{parent.model.name}##{target}: qsql association :#{name} must join the projected Active Record keys #{parent_key.inspect} and #{child_key.inspect}")
+        end
+        Edge.new(name, reflection, child).freeze
+      end
+
+      def hydrate_row(row, projection, edges)
+        record = projection.instantiate(row)
+        edges.each do |edge|
+          association = record.association(edge.target)
+          unless association.reflection.equal?(edge.reflection)
+            raise Error, "#{@statement.label}: #{record.class.name} overrides the prepared association :#{edge.target}"
+          end
+          children = row.public_send(edge.source)
+          target = if edge.reflection.collection?
+            children.map { |child| edge.projection.instantiate(child) }
+          elsif children.size > 1
+            raise Error, "#{@statement.label}: qsql association :#{edge.source} returned multiple rows for #{projection.model.name}##{edge.target}"
+          elsif !children.empty?
+            edge.projection.instantiate(children.first)
+          end
+          association.target = target
+        end
+        record
+      end
+    end
+    private_constant :Hydration
   end
 end
