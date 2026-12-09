@@ -36,6 +36,8 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 
 `has_many` children must be read queries. `.with(:tags, :posts)` reads the parents first, then batches the two children. Use `Qsql.subscribe(:pipeline)` for execution batch counts.
 
+For persisted Rails records with loaded associations, wrap the typed plan: `Qsql::Rails.hydrate(Topics.with(:posts), "Topic")`. Select complete model columns and join the exact Rails association keys; SQL owns the association filtering and order. Rails warms declared metadata at boot. For a different role or shard, call the hydration plan's `.prepare!` inside that role's startup `connected_to` scope. Use a string model name so `qsql:check` can load the query without loading the model.
+
 ## Verify
 
 - Run `qsql check --strict --json PATH`, or `QSQL_CHECK_STRICT=1 bin/rake qsql:check:json` in Rails. Strict mode fails on empty or incomplete coverage, not on a sequential-scan warning. If the variant cap is too small, set `QSQL_MAX_VARIANTS` explicitly.

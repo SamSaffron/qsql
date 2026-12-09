@@ -43,6 +43,14 @@ module Qsql
     def empty_result = @query.keyed ? {} : []
     def plans = @plans.values
 
+    # Rails registers opt-in plans here so metadata has the lifetime of the query,
+    # not of the process (Zeitwerk may unload and replace the query).
+    attr_reader :hydrations
+
+    def register_hydration(hydration)
+      LOCK.synchronize { (@hydrations ||= []) << hydration }
+    end
+
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
     def call(db, **binds)
       compile!(db)

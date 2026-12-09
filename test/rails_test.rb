@@ -243,6 +243,41 @@ class QsqlRailsTest < Minitest::Test
     end
   end
 
+  def test_rails_warms_declared_hydration_at_boot_and_with_reloading_enabled
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/widget.rb"), <<~RUBY)
+      class Widget < ActiveRecord::Base; end
+    RUBY
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Widgets = many("SELECT id, label FROM widgets ORDER BY id")
+          Models = Qsql::Rails.hydrate(Widgets, "Widget")
+        end
+      RUBY
+    end
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      pool = Widget.connection_pool
+      refute pool.active_connection?
+      check = -> do
+        pool.define_singleton_method(:checkout) { |*| raise "hydration checked out a Rails connection" }
+        Qsql.with do |db|
+          record = ItemQueries::Models.call(db).first
+          assert_instance_of Widget, record
+          assert record.persisted?
+          assert_equal "primary", record.label
+        end
+      ensure
+        pool.singleton_class.remove_method(:checkout)
+      end
+      check.call
+      first = ItemQueries::Models
+      Rails.application.reloader.reload!
+      refute_same first, ItemQueries::Models
+      check.call
+    RUBY
+  end
+
   def test_qsql_holds_the_rails_lock_for_the_pinned_connection_block
     boot <<~RUBY
       require "timeout"

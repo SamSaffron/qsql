@@ -238,8 +238,12 @@ module Qsql
 
       if app.config.qsql.pools == :direct
         Qsql.boot!
+        prepare_hydrations!
       else
-        ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) { Qsql.boot! }
+        ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) do
+          Qsql.boot!
+          prepare_hydrations!
+        end
       end
     end
 

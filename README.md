@@ -421,6 +421,30 @@ end
 
 Hydration supports the common scalar types (including bigint, timestamps, UUIDs and database or integer-backed Rails enums) and boolean, integer and text arrays. Keep the normal Rails finder for unsupported types such as JSON/JSONB: a qsql-decoded JSON `null` may already be indistinguishable from SQL `NULL`. The helper runs Active Record's normal persisted-record instantiation, including STI and find/initialize callbacks. Only the later `update!` or `destroy!` runs the model's write lifecycle. Hydrating an `INSERT … RETURNING` result does not retroactively run create callbacks.
 
+### Hydrate query results with loaded associations
+
+Keep a typed row query or load plan and give it an additional Rails result shape:
+
+```ruby
+module TopicQueries
+  extend Qsql::Queries
+
+  Posts = many("SELECT posts.* FROM posts WHERE topic_id = ANY(:topic_ids) ORDER BY id")
+  Topics = many("SELECT topics.* FROM topics WHERE id = ANY(:ids) ORDER BY id")
+    .has_many(:posts, Posts, foreign_key: :topic_id)
+  WithPosts = Qsql::Rails.hydrate(Topics.with(:posts), "Topic")
+end
+
+topics = Qsql.with { |db| TopicQueries::WithPosts.call(db, ids: [1, 2]) }
+topics.first.posts # Already loaded; no lazy read.
+```
+
+`hydrate` accepts an unkeyed `one` or `many` query, variant, or its `.with(...)` plan. It checks model columns and PostgreSQL types as `Qsql::Rails.instantiate` does and builds the Rails attribute hash straight from typed columns. `columns: { id: :topic_id }` aliases parent columns. Map an association under a different name with `associations: { selected_posts: :posts }`, or give it aliases with `{ selected_posts: { as: :posts, columns: { id: :post_id } } }`.
+
+Targets must be direct, non-polymorphic associations on the same Rails pool; the child query must select the complete model and join on the association's keys. SQL controls which records are loaded and in what order; Rails does not reapply scopes, populate inverse associations, or infer additional loads. An absent child is loaded as `nil` or `[]`; multiple rows for a singular association raise. Model callbacks still run and may issue their own SQL.
+
+The Railtie warms metadata for declared models and already-loaded STI subclasses at boot and reload on the current Rails role and shard. Pass model names as strings so `qsql:check` can inspect the SQL without loading model classes. For other roles or shards, call `TopicQueries::WithPosts.prepare!` at startup inside the matching `connected_to` block. With `skip_boot`, use `prepare!(db)` after the schema is available. Calls on an unwarmed pool raise instead of opening a Rails connection for metadata. Run `bundle exec ruby --yjit bench/hydration.rb` to compare the declarative and hand-wired forms.
+
 ## Plans
 
 By default a statement is prepared once per connection, and PostgreSQL may reuse one plan for every call. When the best plan depends on the values, say so, and that query is parsed and planned on every call instead:
