@@ -108,7 +108,7 @@ user = Qsql.with { |db| Forum::UserById.call(db, id: 7) }
 pool.transaction { |db| Forum::RenameUser.call(db, id: 7, name: "Sam") }
 ```
 
-Use the pool outside Rails; inside Rails, use its source rather than open a second set of connections. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. A nested `with` on the same thread or fiber gets the same connection, as in Rails, so an outer transaction covers it. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
+Outside Rails, set `Qsql.source` to the pool. Inside Rails, use its source, which leases Active Record by default. `pool.with` and `Qsql.with` lease for the block; don't keep the `db` afterward. A nested `with` on the same thread or fiber gets the same connection, as in Rails, so an outer transaction covers it. The timeout is in seconds and raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, never retried on your behalf. `pool.disconnect!` closes idle connections immediately and checked-out ones on return. Fork from outside connection setup; children open their own sessions.
 
 ## Rails
 
@@ -145,6 +145,16 @@ Writes respect Rails' write guard (`while_preventing_writes`, reading roles) bef
 A pipelined write is checked against the Rails role when queued. The batch checks the role again and clears the Rails query cache just before sending writes, so reads cached while collecting the batch do not survive it. An empty `skip_if_empty` call sends nothing and does not clear the cache.
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
+
+### Direct Rails pools (opt in)
+
+Set `config.qsql.pools = :direct` in the Rails environments where you want qsql to own its PostgreSQL connections. Leave it unset in development or tests if you need qsql to share Active Record transactions, including transactional fixtures.
+
+Direct `Qsql.with` follows the application's primary abstract class (`primary_abstract_class`, or `ApplicationRecord` by convention) and its current `connected_to` role and shard. Use `Qsql.source.with(connection_owner: OtherRecord)` to follow another owner. Configure Rails' `connects_to` as usual; qsql uses the resolved `database.yml` settings for that pool, including replicas and URL overrides. An unconfigured role raises rather than falling back to the writer. If both roles should use the same database, map them both explicitly in `connects_to`.
+
+The extra pools open libpq connections on demand, without checking out an Active Record adapter. Budget each pool separately: its size (`max_connections` or `pool`) must be finite and positive, and waiting is bounded by Rails' `checkout_timeout`. Forked children open their own connections. Direct pools are read-only by default and do not share Rails transactions, query caches or transactional fixtures. Use `db.transaction` for a standalone SQL transaction; `Qsql.source.transaction` is only available in the default Rails-leased mode.
+
+### Boot and query discovery
 
 Both boot and the Rake tasks discover `app/queries/**/*.rb`. Set `config.qsql.query_globs` in `config/application.rb` to change that; paths are relative to the app root. For development reloading, keep query files in Rails autoload paths and follow Zeitwerk's naming conventions. Query files should only depend on qsql: no `defined?(Qsql)` guards or `git grep` file lists.
 

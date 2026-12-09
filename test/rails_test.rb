@@ -80,6 +80,75 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_direct_pools_route_on_the_current_rails_role_without_checking_out_active_record
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to database: { writing: :primary, reading: :alternate }
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      assert ItemQueries::First.compiled?
+      assert_empty ApplicationRecord.connection_pool.connections, "qsql boot must compile without Active Record"
+      sql = []
+      listener = ->(event) { sql << event.payload[:sql] }
+      ActiveSupport::Notifications.subscribed(listener, "sql.active_record") do
+        Qsql.with do |writer|
+          assert_equal "primary", ItemQueries::First.call(writer)
+          assert_same writer, Qsql.source.with(connection_owner: ApplicationRecord) { |db| db }
+          ApplicationRecord.connected_to(role: :reading) do
+            Qsql.with do |reader|
+              refute_same writer, reader
+              assert_equal "alternate", ItemQueries::First.call(reader)
+              assert_same reader, Qsql.source.with { |db| db }
+              assert_empty ApplicationRecord.connection_pool.connections
+            end
+          end
+          assert_same writer, Qsql.with { |db| db }
+        end
+      end
+      assert_empty sql
+      assert_empty ApplicationRecord.connection_pool.connections
+      assert_raises(Qsql::Error) { Qsql.source.transaction { flunk "opened a Rails transaction" } }
+    RUBY
+  end
+
+  def test_direct_pool_exhaustion_uses_rails_capacity_and_timeout
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      Qsql.with do
+        error = Thread.new do
+          assert_raises(Qsql::Pool::CheckoutTimeout) { Qsql.with { flunk "exceeded capacity" } }
+        end.value
+        assert_includes error.message, "0.05s"
+        assert_includes error.message, "size 1"
+      end
+      Qsql.with { |db| assert_equal "primary", ItemQueries::First.call(db) }
+      assert_empty ActiveRecord::Base.connection_pool.connections
+    RUBY
+  end
+
+  def test_direct_pool_child_does_not_reuse_or_close_the_parent_frontend
+    skip "fork is not supported" unless Process.respond_to?(:fork)
+
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      Qsql.with do |parent|
+        pid = fork do
+          assert parent.pg.finished?, "inherited frontend was not detached"
+          Qsql.with do |child|
+            refute_same parent, child
+            assert_equal "primary", ItemQueries::First.call(child)
+          end
+          assert_empty ActiveRecord::Base.connection_pool.connections
+        end
+        Process.waitpid(pid)
+        assert $?.success?, "child failed: #{$?}"
+        refute parent.pg.finished?
+        assert_equal "primary", ItemQueries::First.call(parent)
+      end
+    RUBY
+  end
+
   def test_qsql_holds_the_rails_lock_for_the_pinned_connection_block
     boot <<~RUBY
       require "timeout"

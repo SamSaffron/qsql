@@ -7,6 +7,7 @@ require_relative "rails/hydration"
 
 module Qsql
   module Rails
+    autoload :DirectSource, "qsql/rails/direct_source"
     # Rails can commit a nested transaction without SQL (RestartParentTransaction).
     # Check at the logical commit, after before_commit and before Rails moves callbacks.
     module CheckedNestedCommit
@@ -228,7 +229,11 @@ module Qsql
     def self.compile_queries(app)
       return if app.config.qsql.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1" || Qsql.queries.empty?
 
-      ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) { Qsql.boot! }
+      if app.config.qsql.pools == :direct
+        Qsql.boot!
+      else
+        ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) { Qsql.boot! }
+      end
     end
 
     # Attribute auxiliary reads to a separate channel without changing other requests.
@@ -263,13 +268,19 @@ module Qsql
       config.qsql.prepare = true
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
+      config.qsql.pools = :rails
       config.qsql.notifications = true
       config.qsql.diagnostics = !::Rails.env.production?
 
       initializer "qsql.source" do |app|
         settings = app.config.qsql
         Qsql.diagnostics = settings.diagnostics
-        Qsql.source = Source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
+        source = case settings.pools
+        when :rails then Source
+        when :direct then DirectSource
+        else raise ArgumentError, "config.qsql.pools must be :rails or :direct"
+        end
+        Qsql.source = source.new(prepare: settings.prepare, max_prepared: settings.max_prepared, pooler: settings.pooler)
         Qsql::Rails.install_notifications if settings.notifications
       end
 
