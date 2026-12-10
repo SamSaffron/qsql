@@ -2,12 +2,13 @@
 
 require "optparse"
 require "qsql"
+require "qsql/rails/hydration"
 
 module Qsql
   module CLI
     USAGE = <<~TEXT
       usage: qsql check [options] PATH...        verify every query against the database
-             qsql show NAME [options] PATH...    inspect a query, Query[part,...], or named load plan
+             qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
       Only declarations in PATH are audit roots. Required files may supply association children;
@@ -118,35 +119,65 @@ module Qsql
 
     def self.resolve(name, inputs = nil)
       base, parts = name.match(/\A([^\[\]]+)(?:\[([^\[\]]+)\])?\z/)&.captures
-      target = loaded_constant(base) if base
-      if inputs && target
-        # A named alias/plan in an input file can use a required query. In the
-        # other direction, an unrelated host alias does not become an input.
-        in_scope = if Query === target && target.name == base.delete_prefix("::")
-          inputs.queries.include?(target)
+      found = loaded_constant(base) if base
+      if found && (!inputs || in_scope?(found.first, base, inputs))
+        target = found.first
+        case target
+        when Statement, Plan
+          if registered_source?(target)
+            return target unless parts
+            return target.variant(*parts.split(",", -1).map { |part| part.strip.to_sym }) if Query === target
+          end
         else
-          inputs.include_file?(Object.const_source_location(base, false)&.first)
+          unless hydration?(target)
+            klass = Kernel === target ? Kernel.instance_method(:class).bind_call(target) : "BasicObject"
+            raise DefinitionError, "#{base} is a #{klass}, not a qsql query, plan or hydration"
+          end
+          if parts
+            raise DefinitionError, "#{base} is a qsql hydration and does not support [part,...]; show #{base} without brackets"
+          end
+          unless registered_source?(target.qsql_hydration_details.fetch(:source))
+            raise DefinitionError, "#{base} wraps an unregistered qsql query or plan; use a declared query or a plan built with .with(...)"
+          end
+          return target
         end
-        target = nil unless in_scope
       end
-      queries = Qsql.queries
-      if Statement === target && queries.include?(target.query)
-        return target unless parts
-        return target.variant(*parts.split(",", -1).map { |part| part.strip.to_sym }) if Query === target
-      elsif Plan === target && !parts && queries.include?(target.statement.query) && target.statement.plans.include?(target)
-        return target
-      end
-      raise DefinitionError, "no query or plan named #{name}; check the namespace and query paths (use Namespace::Query[part,...] for variants)"
+      raise DefinitionError, "no query, plan or hydration named #{name}; check the namespace and query paths (use Namespace::Query[part,...] for variants)"
     end
+
+    def self.in_scope?(target, name, inputs)
+      # A named alias, plan or hydration in an input file can use a required query.
+      # In the other direction, an unrelated host alias does not become an input.
+      if Query === target && target.name == name.delete_prefix("::")
+        inputs.queries.include?(target)
+      else
+        inputs.include_file?(Object.const_source_location(name, false)&.first)
+      end
+    end
+    private_class_method :in_scope?
+
+    def self.registered_source?(source)
+      case source
+      when Statement then Qsql.queries.include?(source.query)
+      when Plan then Qsql.queries.include?(source.statement.query) && source.statement.plans.include?(source)
+      end
+    end
+    private_class_method :registered_source?
+
+    def self.hydration?(target)
+      Kernel === target && Kernel.instance_method(:respond_to?).bind_call(target, :qsql_hydration_details)
+    end
+    private_class_method :hydration?
 
     # An alias can live outside the query's namespace. Resolve only exact,
     # already-loaded constants: no inherited lookup, autoload or const_missing.
     def self.loaded_constant(name)
-      name.delete_prefix("::").split("::", -1).reduce(Object) do |owner, key|
+      target = name.delete_prefix("::").split("::", -1).reduce(Object) do |owner, key|
         return unless Module === owner && Module.instance_method(:const_defined?).bind_call(owner, key, false)
         return if Module.instance_method(:autoload?).bind_call(owner, key, false)
         Module.instance_method(:const_get).bind_call(owner, key, false)
       end
+      [target] # Distinguish a nil or false constant from a missing one.
     rescue NameError # Not a Ruby constant name.
       nil
     end
@@ -154,6 +185,7 @@ module Qsql
     def self.show(db, name, out, target = nil)
       target ||= resolve(name)
       return show_statement(db, target, out) if Statement === target
+      return show_hydration(db, name, out, target.qsql_hydration_details) if hydration?(target)
 
       out.puts "plan #{name}", "parent: #{target.statement.label}"
       status = show_statement(db, target.statement, out)
@@ -172,6 +204,20 @@ module Qsql
       out.puts "qsql: #{e.message}"
       1
     end
+
+    def self.show_hydration(db, name, out, details)
+      out.puts "hydration #{name} model=#{details.fetch(:model_name)}"
+      columns = details.fetch(:columns)
+      out.puts "columns (model -> row): #{columns.inspect}" if columns && !columns.empty?
+      details.fetch(:associations).each do |qsql_name, (rails_name, aliases)|
+        line = "association mapping #{qsql_name} -> #{rails_name}"
+        line << " columns=#{aliases.inspect}" if aliases && !aliases.empty?
+        out.puts line
+      end
+      out.puts
+      show(db, name, out, details.fetch(:source))
+    end
+    private_class_method :show_hydration
 
     def self.show_statement(db, statement, out)
       result = Check.check(db, statement, Float::INFINITY, dependencies: false)

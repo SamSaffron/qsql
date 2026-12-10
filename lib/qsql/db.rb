@@ -92,7 +92,8 @@ module Qsql
       @prepared.delete(key)
     end
 
-    # Source-specific rules. Consulted only on writes or database errors.
+    # Optional source policy: check_transaction!, check_write_allowed! (no side effects),
+    # check_write! (also invalidates caches if needed), and translate_pg_error.
     def policy = @state[:policy]
 
     def policy=(policy)
@@ -100,11 +101,9 @@ module Qsql
     end
 
     def check_write!(statement) = @state[:policy]&.check_write!(statement)
-    def translate_error(error) = @state[:policy]&.translate_error(error) || error
 
     def translate_pg_error(error, statement = nil, params = nil)
-      rules = @state[:policy]
-      rules.respond_to?(:translate_pg_error) ? rules.translate_pg_error(error, statement, params) : error
+      @state[:policy]&.translate_pg_error(error, statement, params) || error
     end
 
     # Back under max_prepared after a pipeline that could not close statements while sending.
@@ -145,14 +144,10 @@ module Qsql
       end
       result
     rescue PG::Error => error
+      retire! if fatal_connection_error?(error)
       translated = translate_pg_error(error, statement, params)
-      if error.is_a?(PG::ReadOnlySqlTransaction)
-        translated = translate_error(error) if translated.equal?(error)
-      else
-        retire! if fatal_connection_error?(error)
-      end
       raise if translated.equal?(error)
-      raise translated
+      raise translated, cause: error
     end
 
     def fatal_connection_error?(error)
@@ -218,7 +213,7 @@ module Qsql
 
     # Commits when the block runs to its end. An exception, throw, break or return rolls back.
     def transaction
-      policy.check_transaction! if policy.respond_to?(:check_transaction!)
+      policy&.check_transaction!
       @pg.transaction_status == PG::PQTRANS_IDLE or
         raise Error, "already in a transaction; they do not nest. If ActiveRecord owns the transaction, just call your queries inside it"
       @pg.exec("BEGIN").clear
@@ -238,7 +233,7 @@ module Qsql
     rescue PG::Error => error
       translated = translate_pg_error(error)
       raise if translated.equal?(error)
-      raise translated
+      raise translated, cause: error
     end
 
     # Parse and describe in one round trip, so both reach the same backend behind a pooler.

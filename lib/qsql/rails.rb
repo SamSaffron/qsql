@@ -147,6 +147,7 @@ module Qsql
 
     class Source
       def initialize(prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)
+        Rails.check_pg_error_translation!
         @options = { prepare:, max_prepared:, pooler: }.freeze
       end
 
@@ -197,17 +198,39 @@ module Qsql
         end
       end
 
-      def translate_error(error) = error
-
       def translate_pg_error(error, statement = nil, params = nil)
         Rails.translate_pg_error(@adapter, error, statement, params)
       end
     end
 
-    def self.translate_pg_error(adapter, error, statement = nil, params = nil)
-      return ActiveRecord::ReadOnlyError.new(error.message) if error.is_a?(PG::ReadOnlySqlTransaction)
+    # Use Rails' private PostgreSQL SQLSTATE mapping rather than maintaining our own.
+    def self.check_pg_error_translation!
+      adapter = ActiveRecord::ConnectionAdapters.resolve("postgresql")
+      name = :translate_exception_class
+      if adapter.method_defined?(name) || adapter.private_method_defined?(name)
+        args = adapter.instance_method(name).parameters.map(&:first)
+        required = args.count(:req)
+        return if required <= 3 && (args.include?(:rest) || required + args.count(:opt) >= 3) && !args.include?(:keyreq)
+      end
+      raise Error, "qsql #{Qsql::VERSION} is incompatible with Active Record #{ActiveRecord.version}: " \
+                   "#{adapter}##{name} must accept three positional arguments to translate PostgreSQL errors. " \
+                   "Use compatible versions of qsql and Rails."
+    end
 
-      adapter.send(:translate_exception_class, error, statement&.sql, params)
+    def self.translate_pg_error(adapter, error, statement = nil, params = nil)
+      translated = if error.is_a?(PG::ReadOnlySqlTransaction)
+        ActiveRecord::ReadOnlyError.new(error.message)
+      else
+        adapter.send(:translate_exception_class, error, statement&.sql, params)
+      end
+      return translated if translated.equal?(error)
+      label = statement&.label
+      return translated if !label || label.empty?
+
+      prefix = "#{label}: "
+      # Exception#exception copies the original exception, including Rails' SQL, binds and pool.
+      message = translated.message
+      message.start_with?(prefix) ? translated : translated.exception(prefix + message)
     end
 
     def self.query_files(app)
@@ -234,9 +257,11 @@ module Qsql
     end
 
     def self.compile_queries(app)
+      direct = app.config.qsql.pools == :direct
+      Qsql.source.validate_allowed_writes! if direct
       return if app.config.qsql.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1" || Qsql.queries.empty?
 
-      if app.config.qsql.pools == :direct
+      if direct
         Qsql.boot!
         prepare_hydrations!
       else
@@ -300,6 +325,12 @@ module Qsql
         managed = Qsql::Rails.load_queries(app)
         Qsql::Rails.compile_queries(app)
         if app.config.reloading_enabled?
+          if app.config.qsql.pools == :direct
+            source = Qsql.source
+            app.autoloaders.main.on_unload do |path, value, _file|
+              source.primary_owner_unloaded(path, value)
+            end
+          end
           # Drop definitions Zeitwerk will unload, including queries deleted by an edit.
           app.reloader.before_class_unload do
             Qsql::LOCK.synchronize { Qsql.queries.delete_if { |query| managed.key?(query) } }

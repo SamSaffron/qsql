@@ -43,7 +43,27 @@ module RailsAllocations
       "Default Qsql.with and read pipeline" => -> { Qsql.with { |db| db.pipeline { |p| p.call(Row, id: 1) }.value } },
       "Checked one-row hydration" => -> { Qsql::Rails.instantiate(Item, typed) }
     }
+    # Select the same source as config.qsql.pools = :direct without booting an app.
+    direct = Qsql::Rails::DirectSource.new(prepare: true, max_prepared: Qsql::DB::MAX_PREPARED,
+                                          pooler: :auto, allowed_writes: [Write.label])
+    direct_cases = {
+      "Direct Qsql.with only" => -> { Qsql.with { :ok } },
+      "Direct Qsql.with and typed read" => cases.fetch("Default Qsql.with and typed read"),
+      "Direct Qsql.with and allowed write" => cases.fetch("Default Qsql.with and write"),
+      "Direct Qsql.with and read pipeline" => cases.fetch("Default Qsql.with and read pipeline")
+    }
+
     puts "#{RUBY_DESCRIPTION}; Active Record #{ActiveRecord.version}; PostgreSQL #{pg.server_version}"
+    measure(cases)
+    Qsql.source = direct
+    measure(direct_cases)
+  ensure
+    ActiveRecord::Base.remove_connection
+    pg&.exec("SET client_min_messages TO warning; DROP SCHEMA IF EXISTS #{schema} CASCADE")&.clear
+    pg&.close
+  end
+
+  def self.measure(cases)
     iterations = 1_000
     cases.each_value { |work| 250.times { work.call } }
     cases.each do |name, work|
@@ -55,10 +75,6 @@ module RailsAllocations
       end
       puts "#{name}: #{counts.map { |count| format('%.3f', count) }.join(', ')} objects/call"
     end
-  ensure
-    ActiveRecord::Base.remove_connection
-    pg&.exec("SET client_min_messages TO warning; DROP SCHEMA IF EXISTS #{schema} CASCADE")&.clear
-    pg&.close
   end
 end
 

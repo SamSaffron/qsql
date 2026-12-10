@@ -161,17 +161,31 @@ class QsqlRailsTest < Minitest::Test
       base = ApplicationRecord
       Qsql.with do |writer|
         assert_equal 1, ItemQueries::Insert.call(writer, label: "allowed")
-        assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Rename.call(writer, label: "not allowlisted") }
+        error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Rename.call(writer, label: "not allowlisted") }
+        assert_equal 'ItemQueries::Rename: write query (UPDATE) is not in config.qsql.allowed_writes; add "ItemQueries::Rename" to allow it on direct pools', error.message
         base.while_preventing_writes do
-          assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "guarded") }
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "guarded") }
+          assert_includes error.message, "connection owner's Rails write guard is active"
+          assert_includes error.message, "move the write outside while_preventing_writes"
+          # Exercise the pool descriptor's check independently of the model's check.
+          base.define_singleton_method(:current_preventing_writes) { false }
+          begin
+            error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "pool guarded") }
+            assert_includes error.message, "selected pool's Rails write guard is active"
+          ensure
+            base.singleton_class.remove_method(:current_preventing_writes)
+          end
         end
         base.connected_to(role: :reading) do
-          assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "held writer") }
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "held writer") }
+          assert_includes error.message, "connection owner's current role is :reading, but the lease is for :writing"
           Qsql.with do |reader|
-            assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(reader, label: "reader") }
-            assert_raises(ActiveRecord::ReadOnlyError) do
+            error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(reader, label: "reader") }
+            assert_includes error.message, "selected pool's role is :reading; acquire a lease in ActiveRecord.writing_role (:writing)"
+            error = assert_raises(ActiveRecord::ReadOnlyError) do
               reader.pipeline { |p| p.call(ItemQueries::Insert, label: "reader pipeline") }
             end
+            assert_includes error.message, "selected pool's role is :reading"
             assert_equal "alternate", ItemQueries::First.call(reader)
             assert_empty base.connection_pool.connections
           end
@@ -192,6 +206,160 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_direct_write_rejections_explain_shard_replica_and_lease_mismatches
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to shards: { default: { writing: :primary }, alternate: { writing: :alternate } }
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_ALLOW_WRITE" => "1"
+      held = Qsql.with do |writer|
+        ApplicationRecord.connected_to(shard: :alternate) do
+          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(writer, label: "wrong shard") }
+          assert_includes error.message, "current shard is :alternate, but the lease is for :default; acquire a new lease inside the shard switch"
+          Qsql.with do |replica|
+            error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(replica, label: "replica") }
+            assert_includes error.message, "is configured with replica: true; use the primary database's writing pool"
+          end
+        end
+        writer
+      end
+      error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(held, label: "no lease") }
+      assert_includes error.message, "has no active direct lease; call it inside Qsql.with"
+    RUBY
+  end
+
+  def test_direct_uses_the_reloaded_application_record
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to database: { writing: :primary }
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      old = ApplicationRecord
+      assert_same old, ActiveRecord.application_record_class
+      assert_equal "primary", Qsql.with { |db| ItemQueries::First.call(db) }
+      File.write("app/models/application_record.rb", <<~MODEL)
+        class ApplicationRecord < ActiveRecord::Base
+          primary_abstract_class
+          connects_to database: { writing: :alternate }
+        end
+      MODEL
+      Rails.application.reloader.reload!
+      assert_equal "alternate", Qsql.with { |db| ItemQueries::First.call(db) }
+      refute_same old, ApplicationRecord
+      assert_same ApplicationRecord, ActiveRecord.application_record_class
+    RUBY
+  end
+
+  def test_direct_resolves_a_reloaded_custom_primary_before_falling_back
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        self.abstract_class = true
+      end
+    RUBY
+    File.write(File.join(@root, "app/models/primary_record.rb"), <<~RUBY)
+      class PrimaryRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to database: { writing: :primary }
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_SKIP_BOOT" => "1"
+      old = PrimaryRecord
+      assert_equal "primary", Qsql.with { |db| ItemQueries::First.call(db) }
+      File.write("app/models/primary_record.rb", <<~MODEL)
+        class PrimaryRecord < ActiveRecord::Base
+          primary_abstract_class
+          connects_to database: { writing: :alternate }
+        end
+      MODEL
+      Rails.application.reloader.reload!
+      assert_same old, ActiveRecord.application_record_class, "qsql must not change Rails' registration"
+      assert_equal "alternate", Qsql.with { |db| ItemQueries::First.call(db) }
+      refute_same old, PrimaryRecord
+      assert_same PrimaryRecord, ActiveRecord.application_record_class
+    RUBY
+  end
+
+  def test_direct_validates_all_allowlist_entries_at_boot
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.puts 'ItemQueries.value("SELECT 1")' # Unnamed queries are not possible allowlist entries.
+      file.puts 'ItemQueries::ReadBind = ItemQueries.value("SELECT :update::int AS n")'
+    end
+    env = { "QSQL_RAILS_TEST_DIRECT" => "1",
+            "QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::Insertt;ItemQueries::First;ItemQueries::ReadBind;ItemQueries::Insert[bogus];ItemQueries::Insert[]" }
+    _, stderr, status = child("-e", 'require_relative "config/environment"', env:)
+    refute status.success?
+    assert_includes stderr, "Invalid config.qsql.allowed_writes"
+    assert_includes stderr, '"ItemQueries::Insertt": unknown query label; did you mean "ItemQueries::Insert"?'
+    assert_includes stderr, '"ItemQueries::First": not a write query'
+    assert_includes stderr, '"ItemQueries::ReadBind": not a write query'
+    assert_includes stderr, '"ItemQueries::Insert[bogus]": bad variant; ItemQueries::Insert: unknown optional part :bogus'
+    assert_includes stderr, '"ItemQueries::Insert[]": bad variant syntax'
+  end
+
+  def test_direct_allowlists_exact_multi_part_write_variant
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Lock = value("SELECT id FROM widgets WHERE id > 0 /*filter*/ /*lock*/")
+            .optional(:filter, "AND label = :label").optional(:lock, "FOR UPDATE")
+        end
+      RUBY
+    end
+    env = { "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::Lock[filter,lock]" }
+    boot <<~RUBY, env
+      lock = ItemQueries::Lock.variant(:filter, :lock)
+      assert lock.compiled?
+      assert lock.write?
+      Qsql.with do |db|
+        assert_equal 1, lock.call(db, label: "primary")
+        error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Lock.variant(:lock).call(db) }
+        assert_includes error.message, 'add "ItemQueries::Lock[lock]"'
+      end
+    RUBY
+    env["QSQL_RAILS_TEST_ALLOWED_WRITES"] = "ItemQueries::Lock[lock,filter]"
+    _, stderr, status = child("-e", 'require_relative "config/environment"', env:)
+    refute status.success?
+    assert_includes stderr, '"ItemQueries::Lock[lock,filter]": use the exact variant label "ItemQueries::Lock[filter,lock]"'
+  end
+
+  def test_direct_validates_allowlist_without_a_connection_when_boot_compilation_is_skipped
+    env = { "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_SKIP_BOOT" => "1" }
+    _, stderr, status = child("-e", <<~RUBY, env: env.merge("QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::First"))
+      require "pg"
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      require_relative "config/environment"
+    RUBY
+    refute status.success?
+    refute_includes stderr, "unexpected PostgreSQL connection"
+    assert_includes stderr, '"ItemQueries::First": not a write query'
+
+    boot <<~RUBY, env.merge("QSQL_RAILS_TEST_ALLOW_WRITE" => "1")
+      refute ItemQueries::First.compiled?
+      refute ItemQueries::Insert.compiled?
+      Qsql.with { |db| assert_equal 1, ItemQueries::Insert.call(db, label: "compiled on use") }
+      assert ItemQueries::Insert.compiled?
+      refute ItemQueries::First.compiled?
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      Qsql.source.define_singleton_method(:with) { raise "unexpected direct lease" }
+      File.write("app/queries/item_queries.rb", <<~QUERY)
+        module ItemQueries
+          extend Qsql::Queries
+          Insert = value("SELECT 1 AS n")
+        end
+      QUERY
+      error = assert_raises(Qsql::DefinitionError) { Rails.application.reloader.reload! }
+      assert_includes error.message, '"ItemQueries::Insert": not a write query'
+      refute ItemQueries::Insert.compiled?
+    RUBY
+  end
+
   def test_direct_writes_are_denied_without_allowlist
     boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
       Qsql.with do |db|
@@ -205,7 +373,7 @@ class QsqlRailsTest < Minitest::Test
   end
 
   def test_rails_translates_postgres_errors_in_both_sources
-    @pg.exec("ALTER TABLE #{@schema}.widgets ADD CONSTRAINT unique_label UNIQUE (label) DEFERRABLE INITIALLY IMMEDIATE; " \
+    @pg.exec("CREATE UNIQUE INDEX unique_label_index ON #{@schema}.widgets (label); " \
              "ALTER TABLE #{@schema}.widgets ADD CONSTRAINT widgets_label_check CHECK (label <> 'invalid')").clear
     ["1", "0"].each do |direct|
       boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => direct, "QSQL_RAILS_TEST_ALLOW_WRITE" => "1"
@@ -213,13 +381,41 @@ class QsqlRailsTest < Minitest::Test
           extend Qsql::Queries
           Missing = many("SELECT * FROM qsql_missing_relation")
         end
+        pool = ActiveRecord::Base.connection_pool
+        translators = []
+        if #{direct} == 1
+          pool.define_singleton_method(:new_connection) do
+            super().tap { |adapter| translators << adapter }
+          end
+        end
         Qsql.with do |db|
           error = assert_raises(ActiveRecord::StatementInvalid) { ColdErrors::Missing.call(db) }
+          assert_match(/\\AColdErrors::Missing: PG::UndefinedTable:/, error.message)
           assert_instance_of PG::UndefinedTable, error.cause
           assert_equal ColdErrors::Missing.sql, error.sql
-          error = assert_raises(ActiveRecord::RecordNotUnique) { ItemQueries::Insert.call(db, label: "primary") }
-          assert_instance_of PG::UniqueViolation, error.cause
-          assert_equal ItemQueries::Insert.sql, error.sql
+          assert_nil error.binds
+          assert_same pool, error.connection_pool
+          [nil, ""].each do |label|
+            unnamed = Struct.new(:label, :sql).new(label, ColdErrors::Missing.sql)
+            translated = db.translate_pg_error(error.cause, unnamed)
+            assert_instance_of ActiveRecord::StatementInvalid, translated
+            assert_match(/\\APG::UndefinedTable:/, translated.message)
+            assert_equal unnamed.sql, translated.sql
+          end
+          [false, true].each do |pipeline|
+            error = assert_raises(ActiveRecord::RecordNotUnique) do
+              if pipeline
+                db.pipeline { |p| p.call(ItemQueries::Insert, label: "primary") }
+              else
+                ItemQueries::Insert.call(db, label: "primary")
+              end
+            end
+            assert_match(/\\AItemQueries::Insert: PG::UniqueViolation: ERROR:/, error.message)
+            assert_instance_of PG::UniqueViolation, error.cause
+            assert_equal ItemQueries::Insert.sql, error.sql
+            assert_equal ["primary"], error.binds
+            assert_same pool, error.connection_pool
+          end
           error = assert_raises(ActiveRecord::NotNullViolation) { ItemQueries::Insert.call(db, label: nil) }
           assert_instance_of PG::NotNullViolation, error.cause
           error = assert_raises(ActiveRecord::CheckViolation) do
@@ -227,20 +423,160 @@ class QsqlRailsTest < Minitest::Test
           end
           assert_instance_of PG::CheckViolation, error.cause
           assert_equal ItemQueries::Insert.sql, error.sql
-          if #{direct} == 1
-            error = assert_raises(ActiveRecord::RecordNotUnique) do
-              db.transaction do
-                db.catalog("SET CONSTRAINTS ALL DEFERRED")
-                assert_equal 1, ItemQueries::Insert.call(db, label: "primary")
-              end
-            end
-            assert_instance_of PG::UniqueViolation, error.cause
-          end
           assert_equal "primary", ItemQueries::First.call(db)
         end
-        assert_empty ActiveRecord::Base.connection_pool.connections if #{direct} == 1
+        if #{direct} == 1
+          Qsql.with do |db|
+            assert_raises(ActiveRecord::RecordNotUnique) { ItemQueries::Insert.call(db, label: "primary") }
+          end
+          assert_empty pool.connections
+          assert_equal 1, translators.size
+          translator = translators.fetch(0)
+          refute translator.connected?, "translation must not open a Rails socket"
+          assert_nil translator.pool, "the cached translator must not keep its pool alive"
+          refute pool.instance_variable_defined?(:@qsql_error_translator)
+        end
       RUBY
     end
+  end
+
+  def test_a_stale_direct_lease_does_not_mask_postgres_errors
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      module ErrorQueries
+        extend Qsql::Queries
+        Quotient = value("SELECT 1 / :divisor::int AS n")
+      end
+      stale = Qsql.with do |db|
+        assert_equal 1, ErrorQueries::Quotient.call(db, divisor: 1)
+        db
+      end
+      assert_raises(PG::DivisionByZero) { ErrorQueries::Quotient.call(stale, divisor: 0) }
+    RUBY
+  end
+
+  def test_fatal_execution_retires_the_connection_even_if_translation_fails
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      retired = Qsql.with do |db|
+        assert_equal "primary", ItemQueries::First.call(db)
+        method = db.prepare? ? :exec_prepared : :exec_params
+        db.pg.define_singleton_method(method) { |*| raise PG::ConnectionBad, "broken frontend" }
+        db.policy.define_singleton_method(:translate_pg_error) { |*| raise "translation failed" }
+        error = assert_raises(RuntimeError) { ItemQueries::First.call(db) }
+        assert_equal "translation failed", error.message
+        assert_instance_of PG::ConnectionBad, error.cause
+        assert db.pg.finished?
+        db
+      end
+      Qsql.with do |db|
+        refute_same retired, db
+        assert_equal "primary", ItemQueries::First.call(db)
+      end
+    RUBY
+  end
+
+  def test_rails_prepare_errors_name_the_statement_in_both_sources
+    ["1", "0"].each do |direct|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => direct
+        module ColdErrors
+          extend Qsql::Queries
+          Missing = value("SELECT id FROM qsql_prepare_probe WHERE id = :id")
+        end
+        Qsql.with do |db|
+          db.catalog("CREATE TEMP TABLE qsql_prepare_probe (id integer)")
+          query = ColdErrors::Missing.compile!(db)
+          refute_includes db.prepared, query.pg_name
+          db.catalog("DROP TABLE qsql_prepare_probe")
+          [false, true].each do |pipeline|
+            error = assert_raises(ActiveRecord::StatementInvalid) do
+              if pipeline
+                db.pipeline { |p| p.call(query, id: 1) }
+              else
+                query.call(db, id: 1)
+              end
+            end
+            assert_match(/\\AColdErrors::Missing: PG::UndefinedTable:/, error.message)
+            assert_instance_of PG::UndefinedTable, error.cause
+            assert_equal query.sql, error.sql
+            assert_equal [1], error.binds
+            assert_same ActiveRecord::Base.connection_pool, error.connection_pool
+          end
+        end
+      RUBY
+    end
+  end
+
+  def test_rails_server_read_only_errors_name_the_query_in_both_sources
+    ["1", "0"].each do |direct|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => direct, "QSQL_RAILS_TEST_ALLOW_WRITE" => "1"
+        [false, true].each do |pipeline|
+          error = assert_raises(ActiveRecord::ReadOnlyError) do
+            transaction = ->(db) do
+              db.catalog("SET TRANSACTION READ ONLY")
+              if pipeline
+                db.pipeline { |p| p.call(ItemQueries::Insert, label: "blocked by postgres") }
+              else
+                ItemQueries::Insert.call(db, label: "blocked by postgres")
+              end
+            end
+            if #{direct} == 1
+              Qsql.with { |db| db.transaction(&transaction) }
+            else
+              Qsql.source.transaction { |db| transaction.call(db) }
+            end
+          end
+          assert_match(/\\AItemQueries::Insert: ERROR:.*read-only transaction/, error.message)
+          assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+        end
+      RUBY
+    end
+  end
+
+  def test_rails_pipeline_exit_errors_are_translated_without_a_statement_label
+    ["1", "0"].each do |direct|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => direct
+        Qsql.with do |db|
+          pg_error = PG::Error.new("pipeline exit failed")
+          db.pg.define_singleton_method(:exit_pipeline_mode) { super(); raise pg_error }
+          error = assert_raises(ActiveRecord::StatementInvalid) do
+            db.pipeline { |p| p.call(ItemQueries::First) }
+          end
+          assert_equal "PG::Error: pipeline exit failed", error.message
+          assert_same pg_error, error.cause
+          assert_nil error.sql
+          assert db.pg.finished?
+        end
+      RUBY
+    end
+  end
+
+  def test_direct_commit_error_is_translated_without_a_statement_label
+    @pg.exec("ALTER TABLE #{@schema}.widgets ADD CONSTRAINT unique_label UNIQUE (label) DEFERRABLE INITIALLY DEFERRED").clear
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_ALLOW_WRITE" => "1"
+      Qsql.with do |db|
+        error = assert_raises(ActiveRecord::RecordNotUnique) do
+          db.transaction { assert_equal 1, ItemQueries::Insert.call(db, label: "primary") }
+        end
+        assert_match(/\\APG::UniqueViolation:/, error.message)
+        assert_instance_of PG::UniqueViolation, error.cause
+        assert_nil error.sql
+      end
+    RUBY
+  end
+
+  def test_rails_source_setup_checks_private_error_translation_signature
+    _, stderr, status = child("-e", <<~RUBY, env: { "QSQL_SKIP_BOOT" => "1" })
+      require "active_record"
+      adapter = ActiveRecord::ConnectionAdapters.resolve("postgresql")
+      adapter.class_eval do
+        private def translate_exception_class(error, sql, binds, required:)
+          raise "unexpected call"
+        end
+      end
+      require_relative "config/environment"
+    RUBY
+    refute status.success?
+    assert_match(/qsql \S+ is incompatible with Active Record \S+:/, stderr)
+    assert_includes stderr, "PostgreSQLAdapter#translate_exception_class must accept three positional arguments"
   end
 
   def test_rails_warms_declared_hydration_at_boot_and_with_reloading_enabled
@@ -1156,6 +1492,21 @@ class QsqlRailsTest < Minitest::Test
     assert results.all? { |entry| entry.fetch("status") == "ok" }
     assert_equal({ "ItemQueries::Insert" => "INSERT", "ItemQueries::Rename" => "UPDATE" },
                  results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
+  end
+
+  def test_rake_check_accepts_hydration_declarations_without_loading_models
+    File.write(File.join(@root, "extra_queries/hydration_queries.rb"), <<~RUBY)
+      require "qsql"
+      module HydrationQueries
+        extend Qsql::Queries
+        Row = one("SELECT id, label FROM widgets LIMIT 1")
+        WidgetRecord = Qsql::Rails.hydrate(Row, "ModelThatMustNotBeLoaded")
+      end
+    RUBY
+    stdout, stderr, status = rake("qsql:check:json")
+    assert status.success?, "#{stdout}\n#{stderr}"
+    result = JSON.parse(stdout).find { |entry| entry["name"] == "HydrationQueries::Row" }
+    assert_equal "ok", result.fetch("status")
   end
 
   def test_rake_strict_mode_uses_the_configured_variant_limit_without_boot

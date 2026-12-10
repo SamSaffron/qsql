@@ -146,7 +146,7 @@ A pipelined write is checked against the Rails role when queued. The batch check
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
-For an allocation comparison on the default Rails source, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. The script shows how to select a baseline checkout using the same dependency lock.
+For an allocation comparison on the default and direct Rails sources, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. The script shows how to select a baseline checkout using the same dependency lock.
 
 ### Direct Rails pools (opt in)
 
@@ -156,13 +156,15 @@ Direct `Qsql.with` follows the application's primary abstract class (`primary_ab
 
 The extra pools open libpq connections on demand, without checking out an Active Record adapter. Budget each pool separately: its size (`max_connections` or `pool`) must be finite and positive, and waiting is bounded by Rails' `checkout_timeout`. Forked children open their own connections. Direct pools are read-only by default and do not share Rails transactions, query caches or transactional fixtures. Use `db.transaction` for a standalone SQL transaction; `Qsql.source.transaction` is only available in the default Rails-leased mode.
 
-Direct pools reject writes unless the exact declaration is listed, the selected pool is in `ActiveRecord.writing_role`, and Rails isn't preventing writes. For example:
+Direct writes need an active lease on a non-replica pool for the owner's current shard. Both owner and pool must be in `ActiveRecord.writing_role` with Rails' write guards off. Allowlist the exact query label:
 
 ```ruby
 config.qsql.allowed_writes = ["TokenQueries::TouchLastUsed"]
 ```
 
-List a variant by its full label (e.g. `TokenQueries::TouchLastUsed[expired]`). The list only applies to direct pools. This is a guard on named statements, not a security boundary: it cannot detect side effects hidden in functions or restrict access to the raw connection. Use PostgreSQL credentials with the minimum grants you need. Both Rails sources translate PostgreSQL execution errors from named queries into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`), with the original PG exception as the cause. Standalone qsql keeps its existing errors.
+List a variant by its full label (e.g. `TokenQueries::TouchLastUsed[expired]`). The list applies only to direct pools and is validated from the SQL at boot and reload, without a database connection, even with `skip_boot`. Write rejections name the failed check and how to fix it. This is a guard on named statements, not a security boundary: it cannot detect side effects hidden in functions or restrict access to the raw connection. Use PostgreSQL credentials with the minimum grants you need.
+
+Both Rails sources translate PostgreSQL errors from named queries, including prepare and pipeline errors, into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with `Label: ` and the original PG exception is the `cause`. Errors without a named statement (e.g. `COMMIT`) have no label. Standalone qsql keeps its existing errors.
 
 ### Boot and query discovery
 
@@ -341,6 +343,7 @@ fail Forum::Typo
 - The database comes from `--database`, `DATABASE_URL` or the `PG*` variables.
 - `qsql check --json app/queries` prints the same facts as JSON: SQL, binds, columns, types, nullability, source location, SQLSTATE.
 - `qsql show 'Forum::LatestTopics[in_category]' app/queries` shows that exact variant, independent of the check cap. `qsql show Forum::TopicList app/queries` shows the parent and each child, including their SQL, result shapes, association keys, array bind, forwarded binds and any plucked column.
+- `qsql show TopicQueries::WithPosts app/queries` prints the hydration's declared model, explicit column aliases and association mappings, followed by the wrapped SQL. Use a string model name so `qsql show` and `qsql check` can load the declaration without `require "qsql/rails"`, app boot, or model loading.
 
 A `?` after a type means the value can be `nil`. A column is only shown as not null when it is a `NOT NULL` table column that no outer join can null. Override it with an alias: `AS "name?"` or `AS "name!"`.
 
@@ -542,7 +545,7 @@ raw samples without changing the published report.
 - PostgreSQL only.
 - Every database a process talks to must have the same schema for the queries it runs. Qsql checks the result columns on each connection’s first call. PostgreSQL enums and their arrays compare by schema, type name and ordered labels, not a shard’s numeric OID. Other database-local result types are scoped to a database **and its connection endpoint**. This includes a physical replica or a second pooler address for the same database: cast these results to a common SQL type (for example, `citext_column::text`) rather than relying on equal OIDs. A mismatch raises `Qsql::SchemaMismatch`.
 - Deploy schema changes with a restart.
-- `has_many` is the only association. Use a join for the rest.
+- qsql load plans only use `has_many` declarations; `Qsql::Rails.hydrate` can attach those rows to a direct, non-polymorphic Rails `has_one`, `belongs_to`, or `has_many`.
 - A `timestamp` without time zone is read and written as UTC.
 - A `Qsql::DB`, like its `PG::Connection`, belongs to one thread at a time.
 

@@ -197,6 +197,12 @@ module Qsql
         @statement.register_hydration(self)
       end
 
+      # CLI audit metadata only: do not resolve the model name or prepare a projection.
+      def qsql_hydration_details
+        model_name = Class === @model_reference ? @model_reference.name : @model_reference
+        { source: @source, model_name:, columns: @columns, associations: @mapping }
+      end
+
       # An explicit preparation hook also supports applications that skip Rails
       # boot compilation. Metadata I/O must finish before callers use the plan.
       def prepare!(db = nil)

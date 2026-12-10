@@ -6,6 +6,8 @@ require "open3"
 require "tmpdir"
 
 class AuditCliTest < QsqlTest
+  HYDRATION_QUERIES = "test/fixtures/audit_hydration_queries.rb"
+
   # A fresh CLI process only sees definitions in its input files.
   def cli(*args, **env)
     defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil }
@@ -51,10 +53,10 @@ class AuditCliTest < QsqlTest
         require File.expand_path("aliases.rb")
         code, out = in_process("show", "AuditA::Outside", "family.rb")
         assert_equal 1, code
-        assert_includes out, "no query or plan named AuditA::Outside"
+        assert_includes out, "no query, plan or hydration named AuditA::Outside"
         code, out = in_process("show", "AuditA::A", "family.rb")
         assert_equal 1, code
-        assert_includes out, "no query or plan named AuditA::A"
+        assert_includes out, "no query, plan or hydration named AuditA::A"
         code, out = in_process("show", "::AuditB::List", "family.rb")
         assert_equal 0, code, out
         assert_includes out, "association children: AuditA::A"
@@ -182,6 +184,79 @@ class AuditCliTest < QsqlTest
     end
   end
 
+  def test_show_hydration_of_a_plan_displays_sql_and_mappings_without_loading_the_model
+    code, out = cli("show", "AuditHydrationQueries::WithPosts", HYDRATION_QUERIES)
+    assert_equal 0, code, out
+    assert_equal [
+      "hydration AuditHydrationQueries::WithPosts model=AuditHydrationQueries::Topic",
+      "columns (model -> row): #{{ id: :topic_key }.inspect}",
+      "association mapping selected_posts -> posts columns=#{{ id: :post_id, topic_id: :fk }.inspect}",
+      "association mapping featured_posts -> featured",
+      "",
+      "plan AuditHydrationQueries::WithPosts"
+    ], out.lines.first(6).map(&:chomp)
+    assert_includes out, "parent: AuditHydrationQueries::Topics[limited]"
+    assert_includes out, "LIMIT 1"
+    assert_includes out, "association selected_posts: AuditHydrationQueries::Posts"
+    assert_includes out, 'WHERE 1 = ANY($1)'
+    assert_includes out, "selected_posts: key=:topic_key foreign_key=:fk bind=:topic_ids"
+  end
+
+  def test_show_hydration_of_a_plain_statement
+    code, out = cli("show", "AuditHydrationQueries::OneTopic", HYDRATION_QUERIES)
+    assert_equal 0, code, out
+    assert_equal "hydration AuditHydrationQueries::OneTopic model=::AuditHydrationQueries::Topic", out.lines.first.chomp
+    assert_includes out, 'SELECT $1::int AS id'
+    assert_includes out, "mode=one plan=prepared"
+    refute_includes out, "association "
+  end
+
+  def test_check_hydration_queries_without_loading_models
+    code, out = cli("check", "--json", "--strict", HYDRATION_QUERIES)
+    assert_equal 0, code, out
+    rows = JSON.parse(out)
+    assert_equal %w[ById Posts Topics Topics[limited]], rows.map { |row| row.fetch("name").delete_prefix("AuditHydrationQueries::") }.sort
+    assert_equal ["ok"], rows.map { |row| row.fetch("status") }.uniq
+  end
+
+  def test_show_rejects_variant_syntax_on_hydration
+    code, out = cli("show", "AuditHydrationQueries::WithPosts[limited]", HYDRATION_QUERIES)
+    assert_equal 1, code
+    assert_includes out, "AuditHydrationQueries::WithPosts is a qsql hydration and does not support [part,...]; show AuditHydrationQueries::WithPosts without brackets"
+  end
+
+  def test_show_distinguishes_non_query_constants_from_missing_names
+    { Foo: "Integer", Disabled: "FalseClass", Bare: "BasicObject" }.each do |constant, klass|
+      code, out = cli("show", "AuditHydrationQueries::#{constant}", HYDRATION_QUERIES)
+      assert_equal 1, code
+      assert_includes out, "AuditHydrationQueries::#{constant} is a #{klass}, not a qsql query, plan or hydration"
+    end
+  end
+
+  def test_show_hydration_checks_constant_scope_and_source_registration
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "hydration_aliases.rb")
+      File.write(file, <<~RUBY)
+        require #{File.expand_path(HYDRATION_QUERIES).inspect}
+        module HydrationReport
+          WithPosts = AuditHydrationQueries::WithPosts
+          plan = Qsql::Plan.new(AuditHydrationQueries::Topics, [])
+          Detached = Qsql::Rails.hydrate(plan, "AuditHydrationQueries::Topic")
+        end
+      RUBY
+      code, out = cli("show", "AuditHydrationQueries::WithPosts", file)
+      assert_equal 1, code
+      assert_includes out, "no query, plan or hydration named AuditHydrationQueries::WithPosts"
+      code, out = cli("show", "HydrationReport::WithPosts", file)
+      assert_equal 0, code, out
+      assert_includes out, "hydration HydrationReport::WithPosts model=AuditHydrationQueries::Topic"
+      assert_includes out, "parent: AuditHydrationQueries::Topics[limited]"
+      code, out = cli("show", "HydrationReport::Detached", file)
+      assert_equal 1, code
+      assert_includes out, "HydrationReport::Detached wraps an unregistered qsql query or plan"
+    end
+  end
+
   def test_named_variant_and_plan_aliases_in_another_namespace
     Dir.mktmpdir do |dir|
       file = File.join(dir, "aliases.rb")
@@ -207,7 +282,7 @@ class AuditCliTest < QsqlTest
     Forum.autoload(:AuditDeferred, "not_loaded_for_audit_cli_test")
     out = StringIO.new
     assert_equal 1, Qsql::CLI.show(db, "Forum::AuditDeferred", out)
-    assert_includes out.string, "no query or plan named Forum::AuditDeferred"
+    assert_includes out.string, "no query, plan or hydration named Forum::AuditDeferred"
     assert Forum.autoload?(:AuditDeferred)
   ensure
     Forum.send(:remove_const, :AuditDeferred)

@@ -52,15 +52,10 @@ module Qsql
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
       params = statement.pipeline_params(**binds)
-      if params && statement.write?
-        policy = @db.policy
-        if policy.respond_to?(:check_write_allowed!)
-          # Honor the caller's role now; invalidate its query cache only if the batch actually runs.
-          policy.check_write_allowed!(statement)
-          @first_write ||= statement
-        else
-          policy&.check_write!(statement)
-        end
+      if params && statement.write? && (policy = @db.policy)
+        # Honor the caller's role now; invalidate its query cache only if the batch actually runs.
+        policy.check_write_allowed!(statement)
+        @first_write ||= statement
       end
       enqueue(statement, params)
     end
@@ -100,8 +95,13 @@ module Qsql
         @db.retire!
         unless @entries.any? { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) } || @sync_error
           unresolved = @entries.find { |item| item.params && !item.result && !item.future.settled? }
-          raise unless unresolved
-          reject(unresolved, send_error || error)
+          if unresolved
+            reject(unresolved, send_error || error)
+          else
+            translated = @db.translate_pg_error(error)
+            raise if translated.equal?(error)
+            raise translated, cause: error
+          end
         end
       rescue Exception
         @db.retire!
@@ -212,8 +212,10 @@ module Qsql
             elsif entry.prepared && error.is_a?(PG::InvalidSqlStatementName)
               @db.forget_missing(key, error)
             end
+            fatal = @db.fatal_connection_error?(error)
+            @db.retire! if fatal
             reject(entry, error)
-            raise error if @db.fatal_connection_error?(error)
+            raise error if fatal
             previous_error ||= entry.statement.label
           when PG::PGRES_COMMAND_OK, PG::PGRES_TUPLES_OK
             if kind == :parse
@@ -266,15 +268,11 @@ module Qsql
     end
 
     def reject(entry, error)
-      # Keep Rails' exception (and its SQL and pool metadata) intact. The
-      # legacy readonly-only policy keeps the existing labeled error below.
       failure = @db.translate_pg_error(error, entry.statement, entry.params) if error.is_a?(PG::Error)
       if !failure || failure.equal?(error)
-        translated = @db.translate_error(error)
-        type = translated.equal?(error) ? PipelineError : translated.class
-        message = translated.message.strip
+        message = error.message.strip
         label = entry.statement.label
-        failure = type.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
+        failure = PipelineError.new(message.start_with?("#{label}:", "#{label}.") ? message : "#{label}: #{message}")
       end
       entry.future.reject(failure, error)
       # A later Ruby shaping error rejects the handle, not the already completed SQL execution.
