@@ -66,13 +66,20 @@ module RailsAllocations
       )
       sidecar.validate_allowed_writes!
       grants = [Write.label].freeze
+      mutable_grants = [+Write.label]
       Qsql.source = Qsql::Rails::Source.new
       measure(
         "Sidecar with only" => -> { sidecar.with { :ok } },
         "Sidecar with and typed read" => -> { sidecar.with { |db| Row.call(db, id: 1) } },
-        "Sidecar with and scoped write" => -> { sidecar.with(allowed_writes: grants) { |db| Write.call(db, n: 2, id: 1) } }
+        "Sidecar with and scoped write (frozen grants)" => -> { sidecar.with(allowed_writes: grants) { |db| Write.call(db, n: 2, id: 1) } }
       )
-      sidecar.with { measure("Sidecar reentrant with only (warm pool lookup)" => -> { sidecar.with { :ok } }) }
+      sidecar.with do
+        measure(
+          "Sidecar reentrant with only (warm pool lookup)" => -> { sidecar.with { :ok } },
+          "Sidecar reentrant with frozen grants, no SQL" => -> { sidecar.with(allowed_writes: grants) { :ok } },
+          "Sidecar reentrant with mutable grants, no SQL" => -> { sidecar.with(allowed_writes: mutable_grants) { :ok } }
+        )
+      end
     end
   ensure
     ActiveRecord::Base.remove_connection

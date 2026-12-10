@@ -115,7 +115,7 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
-  def test_explicit_sidecar_is_independent_of_the_rails_lease_and_capacity
+  def test_explicit_sidecar_is_independent_of_the_rails_lease_but_clamps_to_its_size
     boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "2"
       sidecar = Qsql.direct_source
       base = ActiveRecord::Base
@@ -135,27 +135,47 @@ class QsqlRailsTest < Minitest::Test
             refute_same rails_db.pg, db.pg
             assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
             assert_same db, sidecar.with { |nested| nested }
-            ready, release = Queue.new, Queue.new
-            thread = Thread.new { sidecar.with { |other| ready << other; release.pop } }
-            begin
-              other = ready.pop(timeout: 5)
-              assert other, "sidecar capacity should be independent of the Rails pool's size of 1"
-              refute_same db, other
-              error = Thread.new do
-                assert_raises(Qsql::Pool::CheckoutTimeout) { sidecar.with { flunk "exceeded sidecar capacity" } }
-              end.value
-              assert_includes error.message, "0.05s"
-              assert_includes error.message, "size 2"
-            ensure
-              release << true
-              thread.value
-            end
+            error = Thread.new do
+              assert_raises(Qsql::Pool::CheckoutTimeout) { sidecar.with { flunk "exceeded Rails limit of 1" } }
+            end.value
+            assert_includes error.message, "0.05s"
+            assert_includes error.message, "size 1"
           end
           assert_equal "2", rails_db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
         end
         raise ActiveRecord::Rollback
       end
       sidecar.with { |db| assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0) }
+    RUBY
+  end
+
+  def test_sidecar_cap_applies_to_larger_and_unlimited_rails_pools
+    %w[5 null -1].each do |rails_max|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1", "QSQL_RAILS_TEST_MAX_CONNECTIONS" => rails_max
+        sidecar = Qsql.direct_source
+        rails_max = ActiveRecord::Base.connection_pool.db_config.max_connections
+        if ENV.fetch("QSQL_RAILS_TEST_MAX_CONNECTIONS") == "5"
+          assert_equal 5, rails_max
+        else
+          assert_nil rails_max
+        end
+        sidecar.with do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+          error = Thread.new do
+            assert_raises(Qsql::Pool::CheckoutTimeout) { sidecar.with { flunk "exceeded sidecar cap of 1" } }
+          end.value
+          assert_includes error.message, "size 1"
+        end
+      RUBY
+    end
+  end
+
+  def test_sidecar_refuses_a_disabled_rails_pool_without_connecting
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "2", "QSQL_RAILS_TEST_MAX_CONNECTIONS" => "0", "QSQL_SKIP_BOOT" => "1"
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      error = assert_raises(ArgumentError) { Qsql.direct_source.with { flunk "used a disabled Rails pool" } }
+      assert_includes error.message, "with max_connections: 0"
+      refute ActiveRecord::Base.connection_pool.connected?
     RUBY
   end
 
@@ -166,25 +186,36 @@ class QsqlRailsTest < Minitest::Test
       sidecar = Qsql.direct_source
       insert = ItemQueries::Insert
       rename = ItemQueries::Rename
-      grants = [+insert.label]
+      insert_grants = [insert.label].freeze
+      rename_grants = [rename.label].freeze
+      mutable_label_grants = [+insert.label].freeze
       held = sidecar.with do |reader|
         assert_equal "primary", ItemQueries::First.call(reader)
         error = assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "not granted") }
         assert_includes error.message, "is not permitted by this sidecar lease"
         assert_raises(ArgumentError) do
-          sidecar.with(allowed_writes: [ItemQueries::First.label]) { flunk "granted an unlisted label" }
+          sidecar.with(allowed_writes: [ItemQueries::First.label].freeze) { flunk "granted an unlisted label" }
         end
-        sidecar.with(allowed_writes: grants) do |writer|
+        sidecar.with(allowed_writes: insert_grants) do |writer|
           assert_same reader, writer
-          grants.first.replace(rename.label)
-          assert_raises(ActiveRecord::ReadOnlyError) { rename.call(writer, label: "not my label") }
+          sidecar.with(allowed_writes: mutable_label_grants) do |nested|
+            mutable_label_grants.first.replace(rename.label)
+            assert_raises(ActiveRecord::ReadOnlyError) { rename.call(nested, label: "not my label") }
+            assert_equal 1, insert.call(nested, label: "frozen array snapshot")
+          end
+          mutable_grants = [insert.label]
+          sidecar.with(allowed_writes: mutable_grants) do |nested|
+            mutable_grants.replace(rename_grants)
+            assert_raises(ActiveRecord::ReadOnlyError) { rename.call(nested, label: "not my label either") }
+            assert_equal 1, insert.call(nested, label: "mutable array snapshot")
+          end
           sidecar.with do |nested_reader|
             assert_same writer, nested_reader
             assert_raises(ActiveRecord::ReadOnlyError) { insert.call(nested_reader, label: "no inherited grant") }
           end
           halt = Class.new(StandardError)
           assert_raises(halt) do
-            sidecar.with(allowed_writes: [rename.label]) do |other_writer|
+            sidecar.with(allowed_writes: rename_grants) do |other_writer|
               assert_same writer, other_writer
               assert_raises(ActiveRecord::ReadOnlyError) { insert.call(other_writer, label: "no union") }
               other_writer.transaction do
@@ -199,7 +230,7 @@ class QsqlRailsTest < Minitest::Test
         end
         assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed into reader") }
         assert_equal :done, catch(:done) {
-          sidecar.with(allowed_writes: [insert.label]) { throw :done, :done }
+          sidecar.with(allowed_writes: insert_grants) { throw :done, :done }
         }
         assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed after throw") }
         reader
@@ -209,7 +240,7 @@ class QsqlRailsTest < Minitest::Test
       sidecar.with do |reader|
         assert_same held, reader
         assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed into next lease") }
-        assert_equal "2", reader.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+        assert_equal "4", reader.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
       end
     RUBY
   end

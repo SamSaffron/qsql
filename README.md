@@ -178,15 +178,18 @@ Qsql.direct_source.with(connection_owner: ApplicationRecord) do |db|
   UserQueries::ById.call(db, id: 7)
 end
 
+# app/queries/token_queries.rb or the writer's class/module
+TOUCH_LAST_USED_WRITES = ["TokenQueries::TouchLastUsed".freeze].freeze
+
 # Grant only this path's exact write labels, for this block.
-Qsql.direct_source.with(allowed_writes: ["TokenQueries::TouchLastUsed"]) do |db|
+Qsql.direct_source.with(allowed_writes: TOUCH_LAST_USED_WRITES) do |db|
   TokenQueries::TouchLastUsed.call(db, id: 7)
 end
 ```
 
-`Qsql.direct_source` is `nil` by default. Set `direct_pool_size` to a positive integer to enable it. The cap is per process and per resolved database config, role, and shard. The sidecar inherits the selected Rails pool's `checkout_timeout` but does not borrow its capacity or adapters. Connections open on first use; boot still compiles through `Qsql.source`. If you enable the sidecar alongside global `:direct` mode, the two direct sources have separate pools and caps; the global source still uses the Rails pool size and its existing allowlist behavior. Budget all the pools together.
+`Qsql.direct_source` is `nil` by default. Set `direct_pool_size` to a positive integer to enable it. The cap is per process and per resolved database config, role, and shard. The sidecar uses the smaller of that cap and the selected Rails pool's `max_connections` (`pool` on older Rails). If Rails has no limit, the sidecar uses its cap; a disabled Rails pool (`max_connections: 0`) is rejected. The sidecar inherits `checkout_timeout` but never consumes a Rails connection slot or borrows an adapter. Connections open on first use; boot still compiles through `Qsql.source`. If you enable the sidecar alongside global `:direct` mode, the two direct sources have separate pools and caps; the global source still uses the Rails pool size and its existing allowlist behavior. Budget all the pools together.
 
-Pass an array of exact labels from `config.qsql.allowed_writes`, validated at boot and reload even with `skip_boot`. The direct role, shard, replica and write guards still apply. A nested sidecar lease on the same pool reuses the connection and replaces (does not inherit or add to) the outer grants until it exits. Pipelined writes must be permitted both when queued and when the batch sends. Sidecar SQL never joins a Rails transaction; use `db.transaction` inside the sidecar block. This guards classified named writes, not functions or raw SQL; use database grants for enforcement.
+Pass an array of exact labels from `config.qsql.allowed_writes`, validated at boot and reload even with `skip_boot`. Reuse a frozen array of frozen label strings to avoid copying the grants on every lease; mutable inputs are snapshotted. The direct role, shard, replica and write guards still apply. A nested sidecar lease on the same pool reuses the connection and replaces (does not inherit or add to) the outer grants until it exits. Pipelined writes must be permitted both when queued and when the batch sends. Sidecar SQL never joins a Rails transaction; use `db.transaction` inside the sidecar block. This guards classified named writes, not functions or raw SQL; use database grants for enforcement.
 
 Rails-leased and direct sources translate PostgreSQL errors from named queries, including prepare and pipeline errors, into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with `Label: ` and the original PG exception is the `cause`. Errors without a named statement (e.g. `COMMIT`) have no label. Standalone qsql keeps its existing errors.
 

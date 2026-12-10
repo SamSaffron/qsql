@@ -93,14 +93,25 @@ module Qsql
         Array === labels or raise ArgumentError, "allowed_writes: must be an Array of exact query labels"
         @writes_validated or raise Error, "config.qsql.allowed_writes must pass boot or reload validation before granting sidecar writes"
 
+        if labels.instance_of?(Array) && labels.frozen?
+          reusable = labels.all? do |label|
+            label.instance_of?(String) && label.frozen? && validate_write_label!(label)
+          end
+          return labels if reusable
+        end
+
         # Snapshot the caller's labels: later mutation cannot widen a live lease.
         labels.map do |label|
           label = -label if String === label
-          unless String === label && @allowed_writes.include?(label)
-            raise ArgumentError, "allowed_writes: #{label.inspect} is not in config.qsql.allowed_writes; use an exact validated write label"
-          end
-          label
+          validate_write_label!(label)
         end.freeze
+      end
+
+      def validate_write_label!(label)
+        unless String === label && @allowed_writes.include?(label)
+          raise ArgumentError, "allowed_writes: #{label.inspect} is not in config.qsql.allowed_writes; use an exact validated write label"
+        end
+        label
       end
 
       def default_owner
@@ -163,7 +174,11 @@ module Qsql
         params[:dbname] = options[:database] if options[:database]
         params[:user] = options[:username] if options[:username]
         prepare = @options[:prepare] && ActiveModel::Type::Boolean.new.cast(options[:prepared_statements]) != false
-        size = @pool_size || (config.respond_to?(:max_connections) ? config.max_connections : config.pool)
+        size = config.respond_to?(:max_connections) ? config.max_connections : config.pool
+        if @pool_size
+          raise ArgumentError, "qsql direct sidecar cannot use Rails pool #{config.name.inspect} with max_connections: 0" if size == 0
+          size = size&.positive? ? [size, @pool_size].min : @pool_size
+        end
         Pool.new(size:, checkout_timeout: config.checkout_timeout, **@options, prepare:) { connect(config, params, options) }
       end
 
