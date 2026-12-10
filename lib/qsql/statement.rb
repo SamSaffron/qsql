@@ -13,8 +13,9 @@ module Qsql
     NO_BINDS = [].freeze
 
     # pg's integer encoder is lossy for strings, so integer binds are checked in Ruby first.
-    def self.coercions(params, locals = nil)
-      params.filter_map do |param|
+    # Attach the query only on failure; the warm path still runs just the coercions.
+    def self.coercions(params, locals = nil, statement: "self")
+      lines = params.filter_map do |param|
         local = locals ? locals.fetch(param.name) : param.name
         if INTEGERS.include?(param.type)
           "#{local} = Qsql.int(:#{param.name}, #{local}) unless Integer === #{local}"
@@ -22,9 +23,14 @@ module Qsql
           "#{local} = Qsql.ints(:#{param.name}, #{local})"
         end
       end
+      return lines if lines.empty?
+
+      ["begin", *lines.map { |line| "  #{line}" }, "rescue Qsql::InvalidBind => error",
+        "  #{statement}.raise_invalid_bind(error)", "end"]
     end
 
-    attr_reader :query, :parts, :sql, :pg_name, :key, :params, :columns, :signature, :result_signature, :param_map, :result_map, :format, :row_class
+    attr_reader :query, :parts, :sql, :pg_name, :key, :params, :columns, :signature, :result_signature, :param_signature,
+                :param_map, :result_map, :format, :row_class
 
     def initialize(query, parts)
       @query = query
@@ -81,7 +87,8 @@ module Qsql
       # already holds one. Cold callers may race on I/O; only one installs the compiled code.
       described = db.describe(sql)
       signature = described.nfields.times.map { |i| [described.fname(i), described.ftype(i)] }
-      param_map = PG::TypeMapByColumn.new(names.each_index.map { |i| db.types.encoder(described.paramtype(i)) })
+      param_oids = names.each_index.map { |i| described.paramtype(i) }
+      param_map = PG::TypeMapByColumn.new(param_oids.map { |oid| db.types.encoder(oid) })
       format, result_map = db.types.decoders(described)
       coders = nil
       result_signature = signature.each_with_index.map do |(name, oid), i|
@@ -94,7 +101,8 @@ module Qsql
         [name.freeze, type].freeze
       end.freeze
       columns = Schema.columns(db, self, described, sql)
-      params = names.each_index.map { |i| Param.new(names[i], db.types.name(described.paramtype(i))) }
+      params = names.each_with_index.map { |name, i| Param.new(name, db.types.name(param_oids[i])) }
+      param_signature = param_oids.map { |oid| db.result_types.identity(oid) }.freeze
       LOCK.synchronize do
         next if compiled?
         @write_reason, @pg_name, @key = write_reason, pg_name, pg_name.to_sym
@@ -105,8 +113,12 @@ module Qsql
         @row_class = @query.row_class_for(self)
         define_call(params)
         @compile_input = nil
+        @param_signature = param_signature
         @params = params
       end
+      # Borrow this caller's Describe result even if a different caller installed the metadata.
+      # It stays live during the block; compile! still owns clearing it.
+      yield described if block_given?
       self
     rescue PG::Error => error
       db.retire! if db.fatal_connection_error?(error)
@@ -122,6 +134,10 @@ module Qsql
 
     def fail!(message)
       raise DefinitionError, "#{label} (#{@query.location}): #{message}"
+    end
+
+    def raise_invalid_bind(error)
+      raise ArgumentError, "#{label} (#{@query.location}): #{error.message}", cause: error
     end
 
     # Argument decoding happens before Ruby enters the generated method. The forwarding
@@ -245,11 +261,18 @@ module Qsql
     def optional(name, sql)
       definable!
       location = caller_locations(1, 1).first
+      site = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
+      part = name.to_sym
+      locations = (@optional_locations ||= {})
+      if (previous = locations[part])
+        raise DefinitionError, "#{site}: optional part #{part.inspect} already declared at #{previous}; use a different name"
+      end
       patches = sql.is_a?(Hash) ? sql : {name => sql}
-      @optionals[name.to_sym] = patches.to_h do |marker, text|
+      @optionals[part] = patches.to_h do |marker, text|
         SQL.marker?(@template, marker) or raise DefinitionError, "#{@location}: no /*#{marker}*/ marker in the SQL"
         [marker.to_sym, @owner.send(:expand, text.strip, location)]
       end
+      locations[part] = site
       self
     end
 

@@ -1725,16 +1725,90 @@ class QsqlRailsTest < Minitest::Test
     end
   end
 
+  def test_notification_bridge_skips_timing_and_events_without_a_listener_for_the_current_name
+    boot <<~RUBY
+      notifications = ActiveSupport::Notifications
+      assert_equal 1, Qsql.subscribers.size # the default bridge is installed
+      refute notifications.notifier.listening?("sql.qsql")
+      direct = Qsql.subscribe { flunk "called an unsubscribed listener" }
+      Qsql.unsubscribe(direct)
+      batches = []
+      Qsql.subscribe(:pipeline) { |event| batches << [event.statement_count, event.sync_count] }
+
+      checks = []
+      notifier = notifications.notifier
+      listening = notifier.method(:listening?)
+      notifier.define_singleton_method(:listening?) do |name|
+        checks << name if name == "sql.qsql" || name == "sql.qsql.shadow"
+        listening.call(name)
+      end
+      Qsql::Instrumentation.define_singleton_method(:now) { raise Minitest::Assertion, "timed an unobserved statement" }
+      Qsql::Event.define_singleton_method(:new) { raise Minitest::Assertion, "built an unobserved statement event" }
+
+      query = ItemQueries::First
+      read = ->(db) do
+        assert_equal "primary", query.call(db)
+        futures = db.pipeline { |p| [p.call(query), p.call(query)] }
+        assert_equal %w[primary primary], futures.map(&:value)
+      end
+      Qsql.with do |db|
+        read.call(db)
+        notifications.subscribed(->(*) { flunk "published to the wrong name" }, "sql.qsql") do
+          Qsql::Rails.with_notification_name("sql.qsql.shadow") { read.call(db) }
+        end
+      end
+
+      assert_equal %w[sql.qsql sql.qsql sql.qsql.shadow sql.qsql.shadow], checks # once per call or batch
+      assert_equal [[2, 1], [2, 1]], batches
+    RUBY
+  end
+
+  def test_direct_and_rails_statement_subscribers_keep_registration_order_and_unsubscribe_independently
+    boot <<~RUBY
+      Qsql.unsubscribe(Qsql.subscribers.fetch(0))
+      calls = []
+      first = Qsql.subscribe { calls << :first }
+      bridge = Qsql::Rails.install_notifications
+      Qsql.subscribe { calls << :last }
+      rails = ->(_event) { calls << :rails }
+      query = ItemQueries::First
+      read = ->(db) do
+        assert_equal "primary", query.call(db)
+        assert_equal "primary", db.pipeline { |p| p.call(query) }.value
+      end
+
+      Qsql.with do |db|
+        read.call(db)
+        assert_equal %i[first last first last], calls
+        calls.clear
+        ActiveSupport::Notifications.subscribed(rails, "sql.qsql") do
+          read.call(db)
+          assert_equal %i[first rails last first rails last], calls
+          calls.clear
+          Qsql.unsubscribe(first)
+          Qsql.unsubscribe(bridge)
+          read.call(db)
+          assert_equal %i[last last], calls
+        end
+      end
+    RUBY
+  end
+
   def test_auxiliary_reads_can_publish_on_a_separate_notification_channel
     boot <<~RUBY
       events = []
-      ActiveSupport::Notifications.subscribed(->(event) { events << event.name }, /sql.qsql/) do
+      notifications = ActiveSupport::Notifications
+      refute notifications.notifier.listening?("sql.qsql")
+      notifications.subscribed(->(event) { events << event.name }, "sql.qsql.shadow") do
         Qsql.with do |db|
-          Qsql::Rails.with_notification_name("sql.qsql.shadow") { ItemQueries::First.call(db) }
+          Qsql::Rails.with_notification_name("sql.qsql.shadow") do
+            assert_equal "primary", ItemQueries::First.call(db)
+            assert_equal "primary", db.pipeline { |p| p.call(ItemQueries::First) }.value
+          end
           ItemQueries::First.call(db)
         end
       end
-      assert_equal ["sql.qsql.shadow", "sql.qsql"], events
+      assert_equal ["sql.qsql.shadow", "sql.qsql.shadow"], events
     RUBY
   end
 
@@ -1752,17 +1826,24 @@ class QsqlRailsTest < Minitest::Test
       marker = "sample-private-widget"
       ActiveSupport::Notifications.subscribed(->(event) { events << event }, "sql.qsql") do
         Qsql.with do |db|
-          error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: marker) }
-          assert_instance_of PG::ReadOnlySqlTransaction, error.cause
-          assert_equal marker, error.cause.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
-          assert_includes error.message, marker
+          direct = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: marker) }
+          pipelined = assert_raises(ActiveRecord::ReadOnlyError) do
+            db.pipeline { |p| p.call(ItemQueries::Insert, label: marker) }
+          end
+          [direct, pipelined].each do |error|
+            assert_instance_of PG::ReadOnlySqlTransaction, error.cause
+            assert_equal marker, error.cause.result.error_field(PG::Result::PG_DIAG_MESSAGE_DETAIL)
+            assert_includes error.message, marker
+          end
         end
       end
-      assert_equal 1, events.size
-      payload = events.first.payload
-      assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), payload.fetch(:error)
-      refute_includes payload.inspect, marker
-      refute_includes payload.inspect, "sample server message"
+      assert_equal 2, events.size
+      events.each do |event|
+        payload = event.payload
+        assert_equal Qsql::ErrorSummary.new("ActiveRecord::ReadOnlyError", "25006"), payload.fetch(:error)
+        refute_includes payload.inspect, marker
+        refute_includes payload.inspect, "sample server message"
+      end
     RUBY
   end
 
@@ -1777,22 +1858,24 @@ class QsqlRailsTest < Minitest::Test
       notifications.subscribed(->(event) { events << event }, "sql.qsql") do
         Qsql.with do |db|
           assert_equal 42, ExtraQueries::Slow.call(db)
-          event, = events
-          assert_equal "sql.qsql", event.name
-          assert_equal "ExtraQueries::Slow", event.payload.fetch(:label)
-          assert_equal "ExtraQueries::Slow", event.payload.fetch(:name)
-          assert_equal ExtraQueries::Slow.sql, event.payload.fetch(:sql)
-          assert_equal true, event.payload.fetch(:prepared)
-          assert_equal 1, event.payload.fetch(:rows)
-          assert_same db.pg, event.payload.fetch(:connection)
-          assert_operator event.duration, :>=, 15
-          assert_in_delta event.payload.fetch(:duration) * 1000, event.duration, 0.01
-          assert_in_delta event.duration, (monotonic.first[2] - monotonic.first[1]) * 1000, 0.01
+          assert_equal 42, db.pipeline { |p| p.call(ExtraQueries::Slow) }.value
+          assert_equal 2, events.size
+          assert_equal 2, monotonic.size
+          events.zip(monotonic).each do |event, (_, start, finish)|
+            assert_equal "sql.qsql", event.name
+            assert_equal "ExtraQueries::Slow", event.payload.fetch(:label)
+            assert_equal "ExtraQueries::Slow", event.payload.fetch(:name)
+            assert_equal ExtraQueries::Slow.sql, event.payload.fetch(:sql)
+            assert_equal true, event.payload.fetch(:prepared)
+            assert_equal 1, event.payload.fetch(:rows)
+            assert_same db.pg, event.payload.fetch(:connection)
+            assert_operator event.duration, :>=, 15
+            assert_in_delta event.payload.fetch(:duration) * 1000, event.duration, 0.01
+            assert_in_delta event.duration, (finish - start) * 1000, 0.01
+          end
         end
       end
       notifications.unsubscribe(timed)
-      assert_equal 1, events.size
-      assert_equal 1, monotonic.size
     RUBY
   end
 

@@ -311,8 +311,10 @@ module Qsql
 
     def self.install_notifications
       notifications = ActiveSupport::Notifications
-      Qsql.subscribe do |event|
-        name = Thread.current[:qsql_notification_name] || "sql.qsql"
+      listening = -> { notifications.notifier.listening?(notification_name) }
+      bridge = Instrumentation::StatementBridge.new(listening) do |event|
+        name = notification_name
+        # A direct subscriber earlier in the list may have changed Rails subscriptions.
         next unless notifications.notifier.listening?(name)
 
         payload = { label: event.label, name: event.label, sql: event.sql, prepared: event.prepared,
@@ -323,7 +325,11 @@ module Qsql
                                                 notifications.instrumenter.id, payload)
         notifications.publish_event(notification)
       end
+      Qsql.subscribe(&bridge)
     end
+
+    def self.notification_name = Thread.current[:qsql_notification_name] || "sql.qsql"
+    private_class_method :notification_name
 
     class Railtie < ::Rails::Railtie
       config.qsql = ActiveSupport::OrderedOptions.new

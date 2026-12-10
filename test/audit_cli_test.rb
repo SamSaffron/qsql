@@ -10,7 +10,7 @@ class AuditCliTest < QsqlTest
 
   # A fresh CLI process only sees definitions in its input files.
   def cli(*args, **env)
-    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil }
+    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil, "QSQL_CHECK_LINT" => nil }
     stdout, stderr, status = Open3.capture3(defaults.merge(env), RbConfig.ruby, "-Ilib", "exe/qsql", *args)
     assert_empty stderr
     [status.exitstatus, stdout]
@@ -132,8 +132,121 @@ class AuditCliTest < QsqlTest
     end
   end
 
+  def test_show_sql_only_expands_the_exact_variant_before_any_connection
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "offline.rb")
+      File.write(file, <<~'RUBY')
+        def PG.connect(*) = raise("PG.connect was called for --sql-only")
+        module OfflineReport
+          extend Qsql::Queries
+          fragment :fields, "id, :value::int AS value"
+          List = many <<~'SQL'
+            SELECT {fields}, ':quoted' AS literal, $$:tagged$$ AS tagged
+            FROM a_table_that_does_not_exist
+            WHERE id = :id OR id = :id
+            /*filtered*/
+          SQL
+          List.optional :filtered, "AND id = :filter"
+          Broken = value("SELECT $1")
+        end
+      RUBY
+      code, out = cli("show", "OfflineReport::List[filtered]", "--sql-only", file)
+      assert_equal 0, code, out
+      assert_equal <<~TEXT, out
+        OfflineReport::List[filtered]
+        -- #{file}:5
+        /* OfflineReport::List[filtered] */ SELECT id, $1::int AS value, ':quoted' AS literal, $$:tagged$$ AS tagged
+        FROM a_table_that_does_not_exist
+        WHERE id = $2 OR id = $2
+        AND id = $3
+        binds: :value -> $1, :id -> $2, :filter -> $3
+
+      TEXT
+
+      code, out = cli("show", "--sql-only", "OfflineReport::List", file)
+      assert_equal 0, code, out
+      assert_includes out, "binds: :value -> $1, :id -> $2\n"
+      refute_includes out, "filtered"
+      refute_includes out, "$3"
+
+      code, out = cli("show", "OfflineReport::List[unknown]", "--sql-only", file)
+      assert_equal 1, code
+      assert_includes out, "unknown optional part :unknown"
+      code, out = cli("show", "OfflineReport::Broken", "--sql-only", file)
+      assert_equal 1, code
+      assert_includes out, "OfflineReport::Broken (#{file}:12): found $1; use :named binds only"
+    end
+  end
+
+  def test_sql_only_is_only_for_show
+    code, out = cli("check", "--sql-only", "examples/forum.rb")
+    assert_equal 2, code
+    assert_includes out, "--sql-only is only for show"
+  end
+
+  def test_source_lint_is_opt_in_and_reports_structured_errors_before_loading_or_connecting
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "lint_queries.rb")
+      File.write(path, <<~'RUBY')
+        raise "loaded the opt-in linter" if defined?(Prism) || defined?(Qsql::SourceLint)
+        module LintQueries
+          extend Qsql::Queries
+          Count = value("SELECT #{1} AS n")
+        end
+      RUBY
+      code, out = cli("check", "--json", path)
+      assert_equal 0, code, out
+      assert_equal [["LintQueries::Count", "ok"]], JSON.parse(out).map { |row| row.values_at("name", "status") }
+
+      unavailable = { "DATABASE_URL" => "host=#{dir}/missing-socket" }
+      code, out = cli("check", "--json", "--lint", dir, **unavailable)
+      assert_equal 1, code
+      results = JSON.parse(out)
+      assert_equal 1, results.size
+      result = results.first
+      assert_equal ["source lint", "fail", "#{path}:4"], result.values_at("name", "status", "location")
+      assert_includes result.fetch("message"), "Ruby interpolation in qsql value SQL"
+      assert_includes result.fetch("message"), "named binds"
+      assert_includes result.fetch("message"), ".variant(...)"
+      refute_includes result, "sql"
+
+      code, out = cli("check", path.delete_suffix(".rb"), **unavailable, "QSQL_CHECK_LINT" => "1")
+      assert_equal 1, code
+      assert_includes out, "#{path}:4: Ruby interpolation"
+
+      code, out = cli("show", "LintQueries::Count", "--sql-only", path, **unavailable, "QSQL_CHECK_LINT" => "1")
+      assert_equal 0, code, out
+      assert_includes out, "/* LintQueries::Count */ SELECT 1 AS n"
+    end
+  end
+
+  def test_rails_check_task_lints_discovered_query_files_before_connecting
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "lint_queries.rb")
+      File.write(file, <<~'RUBY')
+        raise "qsql:check evaluated the file before linting"
+        module RailsLintQueries
+          extend Qsql::Queries
+          Count = value("SELECT #{1}")
+        end
+      RUBY
+      script = <<~RUBY
+        require_relative "test/fixtures/rails_app/config/application"
+        Rails.application.config.qsql.query_globs = [ARGV.fetch(0)]
+        Rails.application.load_tasks
+        Rake::Task["qsql:check:json"].invoke
+      RUBY
+      env = { "QSQL_CHECK_LINT" => "1", "RAILS_ENV" => "development", "QSQL_RAILS_TEST_FORBID_BOOT" => "1",
+        "QSQL_RAILS_TEST_SCHEMA" => "qsql_test", "QSQL_RAILS_TEST_INVALID_SSLMODE" => "invalid" }
+      out, err, status = Open3.capture3(env, RbConfig.ruby, "-Ilib", "-e", script, file)
+      assert_empty err
+      assert_equal 1, status.exitstatus
+      assert_equal [["source lint", "fail", "#{file}:4"]], JSON.parse(out).map { |row| row.values_at("name", "status", "location") }
+    end
+  end
+
   def test_strict_mode_preserves_seq_scan_warnings
-    code, out = cli("check", "--json", "--strict", "--seq-scan-rows", "1", "examples/forum.rb")
+    code, out = cli("check", "--json", "--strict", "--lint", "--seq-scan-rows", "1", "examples/forum.rb")
     assert_equal 0, code, out
     assert JSON.parse(out).any? { |row| row["status"] == "warn" && !row.key?("coverage") }
   end
@@ -168,7 +281,7 @@ class AuditCliTest < QsqlTest
           Children.optional(:ordered, "OFFSET 0")
           Omitted = many("SELECT missing_column")
           Parents.has_many :children, Children, foreign_key: :parent_id
-          Parents.has_many :ordered, Children.variant(:ordered), foreign_key: :parent_id
+          Parents.has_many :ordered, Children.variant(:ordered), foreign_key: :parent_id, bind: :ids
           Parents.has_many :unloaded, Omitted, foreign_key: :parent_id
           Listed = Parents.with(:children, :ordered)
         end
@@ -180,6 +293,19 @@ class AuditCliTest < QsqlTest
       assert_includes out, "OFFSET 0"
       assert_includes out, "bind=:ids pluck=nil forwarded=[:limit]"
       assert_includes out, "skip_if_empty=:ids"
+      refute_includes out, "Family::Omitted"
+
+      code, out = cli("show", "--sql-only", "Family::Listed", file, "DATABASE_URL" => "host=#{dir}/missing-socket")
+      assert_equal 0, code, out
+      assert_includes out, "parent: Family::Parents"
+      assert_includes out, "association children: Family::Children"
+      assert_includes out, "association ordered: Family::Children[ordered]"
+      assert_includes out, "/* Family::Children[ordered] */ SELECT unnest($1::int[]) AS parent_id LIMIT $2 OFFSET 0"
+      assert_includes out, "binds: :ids -> $1, :limit -> $2"
+      assert_includes out, "children: key=:id foreign_key=:parent_id bind=(inferred at typecheck)"
+      assert_includes out, "ordered: key=:id foreign_key=:parent_id bind=:ids"
+      assert_includes out, "forwarded=(determined at typecheck)"
+      refute_includes out, "forwarded=[:limit]"
       refute_includes out, "Family::Omitted"
     end
   end
@@ -200,6 +326,15 @@ class AuditCliTest < QsqlTest
     assert_includes out, "association selected_posts: AuditHydrationQueries::Posts"
     assert_includes out, 'WHERE 1 = ANY($1)'
     assert_includes out, "selected_posts: key=:topic_key foreign_key=:fk bind=:topic_ids"
+
+    code, sql_only = cli("show", "AuditHydrationQueries::WithPosts", "--sql-only", HYDRATION_QUERIES,
+      "DATABASE_URL" => "host=/no-qsql-audit-socket")
+    assert_equal 0, code, sql_only
+    assert_equal out.lines.first(6), sql_only.lines.first(6)
+    assert_includes sql_only, "/* AuditHydrationQueries::Topics[limited] */ SELECT 1 AS topic_key WHERE 1 = ANY($1) LIMIT 1"
+    assert_includes sql_only, "/* AuditHydrationQueries::Posts */ SELECT 1 AS post_id, 1 AS fk WHERE 1 = ANY($1)"
+    assert_includes sql_only, "binds: :topic_ids -> $1"
+    refute_includes sql_only, "Class.new(Qsql::Row)"
   end
 
   def test_show_hydration_of_a_plain_statement

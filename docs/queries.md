@@ -1,0 +1,119 @@
+# Query patterns
+
+[Quick start and result shapes](../README.md#quick-start) · [Rails](rails.md) · [Checking and operations](operations.md)
+
+## Connections and bind errors
+
+```ruby
+Qsql.source = Qsql::Pool.new(size: 8, checkout_timeout: 2) do
+  PG.connect(dbname: "forum")
+end
+Qsql.boot! # optional: compile through the configured source
+Qsql.with { |db| Forum::UserById.call(db, id: 7) }
+```
+
+Keep the handle inside the lease. Nested standalone leases on the same thread or fiber share a connection. Exhaustion raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, not replayed. `pool.disconnect!` closes idle connections immediately and checked-out connections on return. Fork outside connection setup; children open their own sessions.
+
+Pass only the keywords that the selected statement uses. Invalid integer binds name the bind, query, and definition without echoing the supplied value. Missing and unknown keywords get query-aware errors outside production by default. For that extra context in production, set `Qsql.diagnostics = true`, `QSQL_DIAGNOSTICS=1`, or Rails `config.qsql.diagnostics` **before compiling**. With diagnostics off, Ruby reports its normal keyword errors.
+
+## Batch by key
+
+```ruby
+PostsByTopic = many(<<~SQL).group_by(:topic_id).skip_if_empty(:ids)
+  SELECT topic_id, id FROM posts WHERE topic_id = ANY(:ids) ORDER BY id
+SQL
+```
+
+Call once per page, not once per topic. `index_by` is for unique keys; `group_by` keeps all rows for each key in result order. Missing keys are absent: use `grouped.fetch(topic_id, [])`. Skip an empty array only when it returns no rows and has no required side effects. `<> ALL(:ids)` with an empty array means “exclude nothing”; do not skip it. `nil` still reaches PostgreSQL.
+
+For named association plans, keep the parent unkeyed. Here is the association declaration from the [forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb):
+
+```ruby
+TagNames = many <<~SQL
+  SELECT tt.topic_id, tags.name
+  FROM topic_tags tt JOIN tags ON tags.id = tt.tag_id
+  WHERE tt.topic_id = ANY(:topic_ids)
+  ORDER BY tt.topic_id, tt.tag_id
+SQL
+LatestTopics.has_many :tags, TagNames, foreign_key: :topic_id, pluck: :name
+TopicList = LatestTopics.with(:tags)
+```
+
+`TopicList.call(db, viewer: 1, limit: 30)` runs the parent then one read for all tags. Calling `.tags` without the load plan raises `Qsql::NotLoaded`, not a lazy query. The parent key defaults to `:id`; without `pluck:` the children are typed rows. The child must be a read-only `many` (locking reads are rejected), and extra binds come from matching parent keywords. Declare `bind:` if more than one array bind could carry the parent keys. Multiple independent children run in one pipeline after the parent keys are known.
+
+### Paired nullable keys
+
+Separate `ANY` predicates would match combinations you never requested. Use equally sized typed arrays zipped by `unnest`:
+
+```ruby
+ByKeys = many <<~SQL
+  SELECT e.shortcode, e.domain FROM custom_emojis e
+  WHERE EXISTS (
+    SELECT 1 FROM unnest(:shortcodes::text[], :domains::text[]) AS wanted(shortcode, domain)
+    WHERE wanted.shortcode = e.shortcode AND wanted.domain IS NOT DISTINCT FROM e.domain
+  )
+SQL
+pairs = [["party", nil], ["wave", "example.org"]]
+shortcodes, domains = pairs.empty? ? [[], []] : pairs.transpose
+ByKeys.call(db, shortcodes:, domains:)
+```
+
+`IS NOT DISTINCT FROM` matches two null domains; `EXISTS` doesn't duplicate a row when an input pair repeats. PostgreSQL pads a shorter array with `NULL`, so derive both arrays from the same list.
+
+## Optional parts and shared SQL
+
+```ruby
+fragment :live, "t.visible AND t.deleted_at IS NULL"
+Topics = many <<~SQL
+  SELECT t.id, t.title FROM topics t
+  /*author_join*/
+  WHERE {live} /*author_filter*/
+  ORDER BY t.id DESC LIMIT :limit
+SQL
+Topics.optional :by_author,
+  author_join: "JOIN users u ON u.id = t.user_id",
+  author_filter: "AND u.username = :author"
+ByAuthor = Topics.variant(:by_author)
+```
+
+Declare every replacement up front, including multi-marker changes. Two parts that target the same marker are alternatives; selecting both raises. Reusing a fragment or part name also raises, with both declaration sites. Variants share the same selected columns and types. `ByAuthor.call(db, limit: 30, author: "sam")` uses only the binds in its SQL; the base query takes just `limit:`. `Qsql.boot!` compiles the base, individual parts, and variants already selected by declarations. Other combinations compile on first use. [Inspect an exact variant or check all combinations](operations.md#check-and-show).
+
+## Writes and transactions
+
+Use `exec` for affected-row counts and `one`, `value`, or `many` with `RETURNING` for typed results. For bulk writes, return a correlation key; don't match returned rows to inputs by position. Use `ON CONFLICT` for unique-key upserts. `MERGE` is an option for more general conditional DML on PostgreSQL 15+ (`RETURNING` needs 17+); it has different concurrency semantics.
+
+When a write needs another write's output, pass it through `RETURNING`, not by rereading the target of a sibling CTE. For example, this query claims jobs without waiting on rows already locked by another worker:
+
+```ruby
+LogAttempts = many <<~SQL
+  WITH input AS (
+    SELECT * FROM unnest(:ids::bigint[], :deltas::integer[]) AS batch(id, delta)
+  ), locked AS (
+    SELECT j.id, input.delta FROM jobs j JOIN input USING (id)
+    ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+  ), changed AS (
+    UPDATE jobs j SET attempts = j.attempts + locked.delta
+    FROM locked WHERE j.id = locked.id RETURNING j.id, j.attempts
+  )
+  INSERT INTO job_audit (job_id, attempts)
+  SELECT id, attempts FROM changed RETURNING job_id, attempts
+SQL
+```
+
+Feed `unnest` equally sized arrays and unique input keys. With duplicate matches, `UPDATE ... FROM` may use an arbitrary one. Batch only independent writes; do not change the order of dependencies or errors just to save a round trip.
+
+Use `db.transaction { ... }` on standalone and direct leases. It doesn't nest and returns the block value only after an acknowledged commit. An exception, `throw`, `break`, or `return` rolls back. Rescue database errors **outside** the failed scope; a swallowed error can leave PostgreSQL aborted and qsql will raise `Qsql::TransactionRolledBack` instead of reporting a commit. For a Rails-managed lease, [use the Rails source transaction](rails.md#rails-managed-transactions).
+
+## Pipelines
+
+[Working example](../README.md#pipelines). Queue statements sharing one dependency stage, then read the handles. Don't read `.value` inside the block or start a pipeline per helper. A helper can accept the caller's pipeline and return handles. Pipelines can run inside a transaction but cannot nest. Load plans run separately from `p.call` because their children need the parent result first.
+
+A standalone statement failure raises `Qsql::PipelineError` with the query label and PG cause. Skipped handles raise `Qsql::PipelineSkipped`. Earlier results can be readable **even if the writes roll back**. An error first detected at commit names the batch. Rails translates named PostgreSQL errors into Active Record exceptions. A failed batch is never replayed.
+
+## Plans and schemas
+
+Prepared statements are the default. Use `Query.custom_plan` or `db.unprepared` when actual bind values should determine the plan on every call. `db.unprepared` shares the connection, transaction, and caches; the unnamed path neither uses nor evicts named plans. Set `prepare: false` on the connection or pool to default to unnamed execution.
+
+With libpq 17+ protocol Close support, `max_prepared` (default 1,000) caps the connection's prepared statements by closing the least recently used names. A pipeline can briefly exceed the cap until Sync. [PgBouncer setup and session resets](operations.md#behind-pgbouncer) have additional requirements.
+
+Queries expect consistent schemas. On a connection's first use, qsql checks result-column names and types. Enums and enum arrays compare by schema, type name, and ordered labels, not by numeric OID. Other database-local result types need an explicit cast to a common type across endpoints (including replicas). Restart after signature-changing DDL. A timestamp without time zone is treated as UTC; a `Qsql::DB` is for one thread at a time.

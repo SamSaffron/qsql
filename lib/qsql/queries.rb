@@ -27,7 +27,15 @@ module Qsql
 
     # Static SQL shared between queries. Reference it as {name}; it is inlined when the query is defined.
     def fragment(name, sql)
-      (@q_fragments ||= {})[name.to_s] = expand(sql.strip, caller_locations(1, 1).first)
+      location = caller_locations(1, 1).first
+      key = name.to_s
+      locations = (@q_fragment_locations ||= {})
+      if (previous = locations[key])
+        raise DefinitionError, "#{qsql_source_location(location)}: fragment {#{key}} already declared at #{previous}; use a different name"
+      end
+      expanded = expand(sql.strip, location)
+      locations[key] = qsql_source_location(location)
+      @q_fragments[key] = expanded
     end
 
     private
@@ -42,7 +50,11 @@ module Qsql
     def expand(sql, location)
       SQL.expand(sql, @q_fragments ||= {})
     rescue DefinitionError => e
-      raise DefinitionError, "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}: #{e.message}"
+      raise DefinitionError, "#{qsql_source_location(location)}: #{e.message}"
+    end
+
+    def qsql_source_location(location)
+      "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
     end
   end
 end

@@ -81,15 +81,35 @@ module Qsql
       result
     end
 
-    # Compilation is process-wide (and another thread may win even a cold compile).
-    # Verify its installed result signature on the actual audit connection.
+    # Verify the process-wide compiled signatures on the audit connection. A cold compile
+    # can lend us its Describe result even if another thread installed the signatures.
     def self.verify_signature!(db, statement)
-      statement.compile!(db)
+      statement.compile!(db) do |fresh|
+        return verify_described_signature!(db, statement, fresh)
+      end
       described = db.describe(statement.sql)
-      db.check_signature!(statement, described)
+      verify_described_signature!(db, statement, described)
     ensure
       described&.clear
     end
+
+    def self.verify_described_signature!(db, statement, described)
+      db.check_signature!(statement, described)
+      found = described.nparams.times.map { |i| db.result_types.identity(described.paramtype(i)) }
+      return if found == statement.param_signature
+
+      expected = statement.param_signature.each_with_index.map do |type, i|
+        param = statement.params[i]
+        ":#{param.name} #{Integer === type ? param.type : type}"
+      end
+      actual = found.each_with_index.map do |type, i|
+        param = statement.params[i]
+        name = param ? ":#{param.name}" : "$#{i + 1}"
+        "#{name} #{Integer === type ? db.types.name(type) : type}"
+      end
+      raise SchemaMismatch, "#{statement.label} bind signature mismatch: expected (#{expected.join(', ')}), got (#{actual.join(', ')})"
+    end
+    private_class_method :verify_described_signature!
 
     # Only prefix optimizable statements with EXPLAIN. Utility commands can be
     # described but must never be executed to discover their effect.

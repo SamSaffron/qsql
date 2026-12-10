@@ -14,8 +14,12 @@ module Qsql
 
       def self.run(app, json: false, out: $stdout, err: $stderr)
         options = CLI.check_options(json:)
+        if options[:lint]
+          files = Qsql::Rails.query_files(app)
+          return 1 if CLI.lint_failed?(files, json:, out:)
+        end
         db = connect(app, err) or return 1
-        inputs = CLI.load_files(Qsql::Rails.query_files(app))
+        inputs = CLI.load_files(files || Qsql::Rails.query_files(app))
         CLI.check(db, inputs, options, out)
       rescue OptionParser::ParseError => e
         err.puts "qsql: #{e.message}"

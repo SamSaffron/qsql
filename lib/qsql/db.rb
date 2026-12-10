@@ -115,7 +115,9 @@ module Qsql
 
     # Run a compiled statement. The caller owns the result and must clear it.
     def exec(statement, params, subscribers = Qsql.subscribers)
-      return instrumented_exec(statement, params, subscribers) if subscribers
+      if subscribers && Instrumentation.listening?(subscribers)
+        return instrumented_exec(statement, params, subscribers)
+      end
       key = statement.key
       result =
         if @prepare && !statement.custom_plan?

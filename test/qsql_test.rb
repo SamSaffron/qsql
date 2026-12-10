@@ -14,9 +14,14 @@ class ReadingTest < QsqlTest
   end
 
   def test_many_returns_rows_in_order
-    posts = Forum::TopicPosts.call(db, topic_id: 2, limit: 3)
+    posts = Forum::TopicPosts.call(db, topic_id: 2, viewer: 2, limit: 3)
     assert_equal [1, 2, 3], posts.map(&:post_number)
     assert_kind_of Qsql::Row, posts.first
+  end
+
+  def test_topic_posts_checks_the_viewers_access_to_the_same_topic_id
+    assert_equal [1, 2, 3], Forum::TopicPosts.call(db, topic_id: 5, viewer: 1, limit: 3).map(&:post_number)
+    assert_empty Forum::TopicPosts.call(db, topic_id: 5, viewer: 2, limit: 3)
   end
 
   def test_column_and_value
@@ -112,15 +117,34 @@ class ReadingTest < QsqlTest
 
   def test_binds_are_never_interpolated
     error = assert_raises(ArgumentError) { Forum::UserById.call(db, id: "sample-private-id") }
-    assert_equal "bind :id expects an integer, got String", error.message
+    assert_equal "Forum::UserById (#{Forum::UserById.location}): bind :id expects an integer, got String", error.message
+    refute_includes error.cause.message, "sample-private-id"
     assert_raises(ArgumentError) { Forum::UserById.call(db, id: 1.5) }
     assert_raises(ArgumentError) { Forum::UserById.call(db, id: :"1") }
     member = assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: [1, "sample-private-id"]) }
-    assert_equal "bind :topic_ids expects an integer, got String", member.message
-    assert_equal "bind :topic_ids expects an array of integers, got Integer", assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: 5) }.message
+    prefix = "Forum::TagNames (#{Forum::TagNames.location}): "
+    assert_equal "#{prefix}bind :topic_ids expects an integer, got String", member.message
+    assert_equal "#{prefix}bind :topic_ids expects an array of integers, got Integer", assert_raises(ArgumentError) { Forum::TagNames.call(db, topic_ids: 5) }.message
     assert_equal "user7", Forum::UserById.call(db, id: "7").username
     assert_equal 2, Forum::TagNames.call(db, topic_ids: %w[2]).size
     assert_nil Forum::UserById.call(db, id: nil)
+  end
+
+  def test_typed_bind_errors_include_the_variant_location_without_diagnostics
+    previous = Qsql.diagnostics
+    Qsql.diagnostics = false
+    q = queries do
+      const_set(:Lookup, value("SELECT :id::int /*upper*/ /*lower*/ AS n"))
+      self::Lookup.optional(:upper, "+ :high::int").optional(:lower, "- :low::int")
+    end
+    statement = q::Lookup.variant(:upper, :lower)
+    binds = { id: 1, high: 2, low: "private" }
+    message = "#{q}::Lookup[lower,upper] (#{q::Lookup.location}): bind :low expects an integer, got String"
+    assert_equal message, assert_raises(ArgumentError) { statement.call(db, **binds) }.message
+    assert_equal message, assert_raises(ArgumentError) { db.pipeline { |p| p.call(statement, **binds) } }.message
+    assert_equal 2, statement.call(db, **binds.merge(low: 1))
+  ensure
+    Qsql.diagnostics = previous
   end
 
   def test_bind_parser_leaves_strings_casts_and_comments_alone
@@ -241,6 +265,35 @@ class ShapeTest < QsqlTest
     assert_nil q::A.variant(:on).call(db, one: 2)
     error = assert_raises(Qsql::DefinitionError) { queries { const_set(:B, value("SELECT 1 AS a WHERE {nope}")) } }
     assert_match(%r{\Atest/qsql_test.rb:\d+: unknown fragment \{nope\}; declared: \[\]\z}, error.message)
+  end
+
+  def test_duplicate_fragment_names_report_both_declarations
+    path = __FILE__.delete_prefix("#{Dir.pwd}/")
+    first = second = nil
+    error = assert_raises(Qsql::DefinitionError) do
+      queries do
+        first = __LINE__ + 1
+        fragment :live, "true"
+        second = __LINE__ + 1
+        fragment "live", "false"
+      end
+    end
+    assert_equal "#{path}:#{second}: fragment {live} already declared at #{path}:#{first}; use a different name", error.message
+  end
+
+  def test_duplicate_optional_parts_report_both_declarations
+    path = __FILE__.delete_prefix("#{Dir.pwd}/")
+    first = second = nil
+    error = assert_raises(Qsql::DefinitionError) do
+      queries do
+        const_set(:A, value("SELECT 1 WHERE true /*filter*/"))
+        first = __LINE__ + 1
+        self::A.optional(:filter, "AND 1 = 1")
+        second = __LINE__ + 1
+        self::A.optional("filter", "AND 1 = 2")
+      end
+    end
+    assert_equal "#{path}:#{second}: optional part :filter already declared at #{path}:#{first}; use a different name", error.message
   end
 
   def test_variants_switch_optional_parts_on
@@ -492,7 +545,7 @@ class ConnectionTest < QsqlTest
 
   def test_custom_plan_queries_are_not_prepared
     db.reset_session!(:deallocate_all)
-    assert_equal 5, Forum::TopicPosts.call(db, topic_id: 2, limit: 10).size
+    assert_equal 5, Forum::TopicPosts.call(db, topic_id: 2, viewer: 2, limit: 10).size
     assert_empty prepared
   end
 

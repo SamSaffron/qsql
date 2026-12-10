@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `qsql show --sql-only` for exact SQL and bind names without a database, and opt-in `qsql check --lint` (`QSQL_CHECK_LINT=1` in Rails) for directly interpolated SQL declarations.
+- Audits check bind types as well as result types on the target connection and reuse the initial Describe for cold queries. Association plans reject incompatible key and forwarded bind types at compile time.
+- Duplicate fragment and optional-part names report both definition sites. Integer bind errors name the query variant and definition without logging supplied values.
+- The Rails notification bridge skips statement timing and event allocation when there are no interested subscribers.
+- Publish benchmarks from committed inputs with reproducibility artifacts. The [README](README.md) now links to task-specific [guides](README.md#guides).
+
 - In Rails, `Qsql.source.transaction` shares Active Record's transaction and callbacks. `Qsql::Rails.instantiate(Model, row)` checks a complete qsql row against the model's columns before handing it to Active Record.
 - Rails-managed handles reject standalone `db.transaction`. Rails transactions that use qsql detect aborted commits before `after_commit` and preserve earlier writes when an inner savepoint rolls back. A qsql lease no longer forces subsequent Rails transactions to issue `BEGIN`/`COMMIT`.
 - `config.qsql.pools = :direct` opens separate PostgreSQL pools for Rails roles and shards. `config.qsql.allowed_writes` takes exact write labels, checked from the SQL at boot and reload without a database connection, even with `skip_boot`. Validation rejects reads, bad variants and unknown labels, with typo suggestions where available. Write rejections name the failed check and fix.

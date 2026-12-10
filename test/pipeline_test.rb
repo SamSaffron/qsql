@@ -55,7 +55,7 @@ class PipelineTest < QsqlTest
       assert_nil b.value
       assert_empty prepared_names
       assert_equal PG::PQTRANS_INTRANS, @pg.transaction_status
-      rows = @batch_db.pipeline { |p| p.call(Forum::TopicPosts, topic_id: 2, limit: 2) }.value
+      rows = @batch_db.pipeline { |p| p.call(Forum::TopicPosts, topic_id: 2, viewer: 2, limit: 2) }.value
       assert_equal [1, 2], rows.map(&:post_number)
       assert_empty prepared_names
     end
@@ -339,7 +339,7 @@ class PipelineTest < QsqlTest
       events << event
     end
     futures = @batch_db.pipeline do |p|
-      [p.call(Forum::UserById, id: 1), p.call(Forum::TopicPosts, topic_id: 2, limit: 2)]
+      [p.call(Forum::UserById, id: 1), p.call(Forum::TopicPosts, topic_id: 2, viewer: 2, limit: 2)]
     end
     assert_equal ["user1", 2], [futures[0].value.username, futures[1].value.size]
     assert_equal %w[Forum::UserById Forum::TopicPosts], events.map(&:label)

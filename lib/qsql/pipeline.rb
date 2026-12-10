@@ -75,7 +75,9 @@ module Qsql
           @db.check_write!(@first_write)
         end
       end
-      @subscribers = Qsql.subscribers
+      # Take one listener snapshot before sending, not a fanout lookup per entry.
+      subscribers = Qsql.subscribers
+      @subscribers = subscribers && Instrumentation.listening?(subscribers) ? subscribers : nil
       commands = []
       @tracked_prepares = @db.tracked_prepares?
       sending = nil

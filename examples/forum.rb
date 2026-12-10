@@ -52,12 +52,16 @@ module Forum
   TopicList           = LatestTopics.with(:tags)
   TopicListInCategory = LatestTopics.variant(:in_category).with(:tags)
 
-  # A topic has 2 posts or 20,000, and the best plan differs. Plan with the real values.
+  # Authorize the topic for :viewer here, even if its ID is already known.
+  # A topic has 2 posts or 20,000; plan with the real values.
   TopicPosts = many <<~SQL
     SELECT p.id, p.post_number, u.username, p.raw, p.like_count, p.created_at
     FROM posts p
     JOIN users u ON u.id = p.user_id
+    JOIN topics t ON t.id = p.topic_id
+    JOIN categories c ON c.id = t.category_id
     WHERE p.topic_id = :topic_id AND NOT p.hidden AND p.deleted_at IS NULL
+      AND {visible_to_viewer}
     ORDER BY p.post_number
     LIMIT :limit
   SQL

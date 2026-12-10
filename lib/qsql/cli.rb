@@ -38,8 +38,10 @@ module Qsql
       parser = OptionParser.new do |o|
         o.banner = USAGE
         o.on("--database URL") { |url| options[:database] = url }
+        o.on("--sql-only", "show SQL and bind positions without connecting or typechecking") { options[:sql_only] = true }
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--strict", "fail if no queries or not all variants checked (QSQL_CHECK_STRICT=1)") { options[:strict] = true }
+        o.on("--lint", "reject direct Ruby interpolation in declared SQL (QSQL_CHECK_LINT=1; no taint analysis)") { options[:lint] = true }
         o.on("--seq-scan-rows N", Integer, "warn on sequential scans of tables this big (default 10000)") { |n| options[:seq_scan_rows] = n }
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
@@ -48,8 +50,10 @@ module Qsql
       return out.puts(parser.help) || 2 if !%w[check show].include?(command) || paths.empty? || (command == "show" && !name)
 
       if command == "check"
+        raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)
-      elsif (invalid = options.keys - [:database]).any?
+        return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
+      elsif (invalid = options.keys - [:database, :sql_only]).any?
         raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is only for check"
       end
 
@@ -60,6 +64,8 @@ module Qsql
       end
       return check(nil, inputs, options, out) if command == "check" && inputs.queries.empty?
       target = resolve(name, inputs) if command == "show"
+      return show(nil, name, out, target) if options[:sql_only]
+
       url = options[:database] || ENV["DATABASE_URL"]
       pg = url ? PG.connect(url) : PG.connect
       db = Qsql.connect(pg)
@@ -82,16 +88,36 @@ module Qsql
       unless /\A[0-9]+\z/.match?(max.to_s) && max.to_i.positive?
         raise OptionParser::InvalidArgument, "--max-variants / QSQL_MAX_VARIANTS must be a positive integer"
       end
-      CHECK_DEFAULTS.merge(strict: ENV["QSQL_CHECK_STRICT"] == "1", **options, max_variants: max.to_i)
+      CHECK_DEFAULTS.merge(strict: ENV["QSQL_CHECK_STRICT"] == "1", lint: ENV["QSQL_CHECK_LINT"] == "1", **options, max_variants: max.to_i)
     end
+
+    # Reject source issues before evaluating the Ruby files or connecting.
+    def self.lint_failed?(paths, json:, out:)
+      require "qsql/source_lint"
+      files = input_files(paths).map { |file| ruby_path(file) }.uniq
+      results = files.flat_map { |path| path.end_with?(".rb") && File.file?(path) ? SourceLint.check(path) : [] }
+      return false if results.empty?
+
+      out.puts json ? Check.json(results) : Check.text(results)
+      true
+    end
+
+    def self.input_files(paths)
+      paths.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }.uniq
+    end
+    private_class_method :input_files
+
+    def self.ruby_path(file)
+      path = File.expand_path(file)
+      !File.file?(path) && File.file?("#{path}.rb") ? "#{path}.rb" : path
+    end
+    private_class_method :ruby_path
 
     # A file that does not load is reported like a query that does not compile.
     def self.load_files(paths)
-      files = paths.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }
       loaded = Set.new
-      broken = files.uniq.filter_map do |file|
-        path = File.expand_path(file)
-        path += ".rb" if !File.file?(path) && File.file?("#{path}.rb")
+      broken = input_files(paths).filter_map do |file|
+        path = ruby_path(file)
         require path
         loaded << File.realpath(path)
         nil
@@ -194,9 +220,11 @@ module Qsql
         status |= show_statement(db, association.child, out)
       end
       if status.zero?
-        target.compile!(db)
+        target.compile!(db) if db
         target.associations.each do |a|
-          out.puts "#{a.name}: key=#{a.key.inspect} foreign_key=#{a.foreign_key.inspect} bind=#{a.bind.inspect} pluck=#{a.pluck.inspect} forwarded=#{a.forwarded.inspect}"
+          bind = db || a.bind ? a.bind.inspect : "(inferred at typecheck)"
+          forwarded = db ? a.forwarded.inspect : "(determined at typecheck)"
+          out.puts "#{a.name}: key=#{a.key.inspect} foreign_key=#{a.foreign_key.inspect} bind=#{bind} pluck=#{a.pluck.inspect} forwarded=#{forwarded}"
         end
       end
       status
@@ -220,6 +248,8 @@ module Qsql
     private_class_method :show_hydration
 
     def self.show_statement(db, statement, out)
+      return show_sql_statement(statement, out) unless db
+
       result = Check.check(db, statement, Float::INFINITY, dependencies: false)
       out.puts Check.text([result]), "", "-- #{statement.query.location}", statement.sql, ""
       if result.params
@@ -231,5 +261,18 @@ module Qsql
       out.puts statement.query.row_source if result.status != :fail && statement.query.row_source
       result.status == :fail ? 1 : 0
     end
+
+    def self.show_sql_statement(statement, out)
+      label = statement.label
+      body, names = SQL.number_binds(statement.query.sql_for(statement.parts))
+      binds = names.each_with_index.map { |name, i| "#{name.inspect} -> $#{i + 1}" }
+      out.puts label, "-- #{statement.query.location}", "/* #{label} */ #{body}",
+        "binds: #{binds.empty? ? 'none' : binds.join(', ')}", ""
+      0
+    rescue DefinitionError => e
+      out.puts "qsql: #{label ? "#{label} (#{statement.query.location}): " : ""}#{e.message}"
+      1
+    end
+    private_class_method :show_sql_statement
   end
 end

@@ -9,9 +9,6 @@ case "$mode" in
   *) echo "Usage: bench/run.sh [run|publish|smoke]" >&2; exit 2 ;;
 esac
 
-for cmd in initdb pg_ctl createdb; do
-  command -v "$cmd" >/dev/null || { echo "Put PostgreSQL's $cmd on PATH to run the benchmarks" >&2; exit 1; }
-done
 root=$(mktemp -d /tmp/qsql-bench.XXXXXX)
 cleanup() {
   if [ -f "$root/data/postmaster.pid" ]; then
@@ -20,6 +17,17 @@ cleanup() {
   rm -rf -- "$root"
 }
 trap cleanup EXIT
+
+if [ "$mode" = publish ]; then
+  # Pin Bundler to the checked lockfile for all benchmark subprocesses.
+  export BUNDLE_FROZEN=true
+  ruby bench/report.rb snapshot "$root"
+  bundle check >&2
+fi
+
+for cmd in initdb pg_ctl createdb; do
+  command -v "$cmd" >/dev/null || { echo "Put PostgreSQL's $cmd on PATH to run the benchmarks" >&2; exit 1; }
+done
 
 unset DATABASE_URL PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS
 export PGHOST="$root" PGPORT="${QSQL_BENCH_PORT:-$(ruby -rsocket -e 'TCPServer.open("127.0.0.1", 0) { |s| print s.local_address.ip_port }')}"
@@ -63,4 +71,7 @@ for script in lifecycle rails overhead pipeline writes; do
   parts+=("$root/$script.json")
 done
 mkdir -p tmp/bench
+if [ "$mode" = publish ]; then
+  parts=("$root" "${parts[@]}")
+fi
 bundle exec ruby bench/report.rb "$mode" "${parts[@]}"

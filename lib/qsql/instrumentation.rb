@@ -17,7 +17,10 @@ module Qsql
              when :pipeline then :@pipeline_subscribers
              else raise ArgumentError, "unknown qsql event #{event.inspect}"
              end
-      LOCK.synchronize { instance_variable_set(slot, [*instance_variable_get(slot), listener].freeze) }
+      LOCK.synchronize do
+        listeners = [*instance_variable_get(slot), listener]
+        instance_variable_set(slot, subscriber_snapshot(slot, listeners))
+      end
       listener
     end
 
@@ -25,14 +28,39 @@ module Qsql
       LOCK.synchronize do
         [:@subscribers, :@pipeline_subscribers].each do |slot|
           remaining = instance_variable_get(slot)&.reject { |callback| callback.equal?(listener) }
-          instance_variable_set(slot, remaining.empty? ? nil : remaining.freeze) if remaining
+          instance_variable_set(slot, subscriber_snapshot(slot, remaining)) if remaining
         end
       end
       nil
     end
+
+    private def subscriber_snapshot(slot, listeners)
+      return if listeners.empty?
+      if slot == :@subscribers && listeners.all?(Instrumentation::StatementBridge)
+        listeners = Instrumentation::BridgeSubscribers.new(listeners)
+      end
+      listeners.freeze
+    end
   end
 
   module Instrumentation
+    # A Rails bridge is still an ordinary subscription handle. Only a snapshot made up of
+    # bridges can be gated: any direct subscriber needs the event regardless of Rails.
+    class StatementBridge < Proc
+      def initialize(listening, &)
+        @listening = listening
+      end
+
+      def listening? = @listening.call
+    end
+
+    class BridgeSubscribers < Array; end
+
+    def self.listening?(subscribers)
+      # All installed bridges use the same notification name and notifier in this context.
+      !(BridgeSubscribers === subscribers) || subscribers.first.listening?
+    end
+
     def self.now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     def self.publish(subscribers, statement, prepared, pg, started, result, error = nil)

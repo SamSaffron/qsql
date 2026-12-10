@@ -77,6 +77,87 @@ class AssociationPlanTest < QsqlTest
     assert_match(/Locked.*read-only many/, result.message)
   end
 
+  def test_mismatched_foreign_key_type_fails_plan_compilation
+    q = queries do
+      const_set(:Parents, one('SELECT 1 AS "parent_key!"'))
+      const_set(:Items, many("SELECT unnest(:ids::int[])::text AS parent_id"))
+      self::Parents.has_many :items, self::Items, key: :parent_key, foreign_key: :parent_id
+    end
+    error = assert_raises(Qsql::DefinitionError) { q::Parents.with(:items).compile!(db) }
+    assert_match(/Parents\.parent_key \(int4\).*Items\.parent_id \(text\)/, error.message)
+  end
+
+  def test_mismatched_key_array_element_type_fails_plan_compilation
+    q = queries do
+      const_set(:Parents, one("SELECT 1 AS id"))
+      const_set(:Items, many("SELECT unnest(:ids::text[])::int AS parent_id"))
+      self::Parents.has_many :items, self::Items, foreign_key: :parent_id, pluck: :parent_id
+    end
+    message = /Parents\.id \(int4\).*Items key bind :ids \(text\[\]\)/
+    result = Qsql::Check.run(db, [q::Parents], strict: true).first
+    assert_equal :fail, result.status
+    assert_match message, result.message
+
+    error = assert_raises(Qsql::DefinitionError) { q::Parents.with(:items).compile!(db) }
+    assert_match message, error.message
+  end
+
+  def test_compatible_integer_widths_for_keys_and_forwarded_binds
+    q = queries do
+      const_set(:Parents, one("SELECT 1::smallint AS id WHERE :limit::int > 0"))
+      const_set(:Items, many("SELECT unnest(:ids::int[])::bigint AS parent_id LIMIT :limit"))
+      self::Parents.has_many :items, self::Items, foreign_key: :parent_id
+    end
+    assert_equal [1], q::Parents.with(:items).call(db, limit: '1').items.map(&:parent_id)
+  end
+
+  def test_compatible_string_types_for_keys_and_forwarded_arrays
+    q = queries do
+      const_set(:Parents, one("SELECT 'a'::varchar AS code WHERE :excluded::varchar[] IS NOT NULL"))
+      const_set(:Items, many("SELECT code FROM unnest(:codes::text[]) AS code WHERE code <> ALL(:excluded::text[])"))
+      self::Parents.has_many :items, self::Items, key: :code, foreign_key: :code, bind: :codes, pluck: :code
+    end
+    assert_equal ['a'], q::Parents.with(:items).call(db, excluded: ['b']).items
+  end
+
+  def test_forwarded_bind_type_is_checked_for_each_parent_variant
+    q = queries do
+      const_set(:Parents, one("SELECT 1 AS id WHERE :minimum IS DISTINCT FROM 0 /*as_text*/").optional(:as_text, "::text"))
+      const_set(:Items, many("SELECT parent_id FROM unnest(:ids::int[]) AS parent_id WHERE parent_id >= :minimum"))
+      self::Parents.has_many :items, self::Items, foreign_key: :parent_id
+    end
+    assert_equal [1], q::Parents.with(:items).call(db, minimum: 1).items.map(&:parent_id)
+
+    variant = q::Parents.variant(:as_text)
+    message = /forwarded bind :minimum is text in .*Parents\[as_text\] but int4 in .*Items/
+    results = Qsql::Check.run(db, [q::Parents], strict: true)
+    assert_equal [:ok, :fail], results.map(&:status), Qsql::Check.text(results)
+    assert_equal variant.label, results.last.name
+    assert_match message, results.last.message
+
+    error = assert_raises(Qsql::DefinitionError) { variant.with(:items).compile!(db) }
+    assert_match message, error.message
+  end
+
+  def test_same_named_custom_forwarded_types_from_different_schemas_are_incompatible
+    db.transaction do
+      db.pg.exec("CREATE SCHEMA association_types; CREATE TYPE association_types.mood AS ENUM ('bad')").clear
+      # Read both typenames from the catalog, not the process-wide cache from before CREATE TYPE.
+      types = Qsql::Types.new(db.pg)
+      compile_db = db.dup
+      compile_db.define_singleton_method(:types) { types }
+      q = queries do
+        const_set(:Parents, one("SELECT 1 AS id WHERE :scope::qsql_test.mood IS NOT NULL"))
+        const_set(:Items, many("SELECT unnest(:ids::int[]) AS parent_id WHERE :scope::association_types.mood IS NOT NULL"))
+        self::Parents.has_many :items, self::Items, foreign_key: :parent_id
+      end
+      error = assert_raises(Qsql::DefinitionError) { q::Parents.with(:items).compile!(compile_db) }
+      assert_equal %w[mood mood], [q::Parents.params.first.type, q::Items.params.last.type]
+      assert_match(/forwarded bind :scope.*qsql_test\.mood.*Parents.*association_types\.mood.*Items/, error.message)
+      break # Roll back the temporary schema.
+    end
+  end
+
   def test_forwarded_bind_checked_even_after_a_compatible_variant_compiles
     q = queries do
       const_set(:Parents, one("SELECT 1 AS id /*filter*/").optional(:filter, "WHERE :minimum::int < 2"))

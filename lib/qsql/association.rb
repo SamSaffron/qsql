@@ -3,6 +3,10 @@
 module Qsql
   # has_many: one extra fixed-shape statement, stitched to its parents by generated code.
   class Association
+    # Integer widths and text/varchar work without changing the values stitched in Ruby.
+    TYPE_FAMILIES = [Statement::INTEGERS, %w[text varchar].freeze].freeze
+    private_constant :TYPE_FAMILIES
+
     # Child binds, other than the array of keys, that are passed on from the parent's binds.
     attr_reader :forwarded, :child, :name, :key, :foreign_key, :bind, :pluck
 
@@ -18,23 +22,24 @@ module Qsql
       fail!("association load plans need an unkeyed query; remove index_by or group_by") if @parent.keyed
       fail!("#{@child.label} is classified as a write (#{@child.write_reason}); use a read-only many query as the child") if @child.write?
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
-      parent.columns.any? { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
-      arrays = @child.params.select { |param| param.type.end_with?("[]") }.map(&:name)
-      @bind ||= arrays.first if arrays.size == 1
+      key_index = parent.columns.index { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
+      arrays = @child.params.select { |param| param.type.end_with?("[]") }
+      @bind ||= arrays.first.name if arrays.size == 1
       if @child.query.empty_bind && @child.query.empty_bind != @bind
         fail!("#{@child.label} skips a bind other than the parent keys; use skip_if_empty(:#{@bind}) or remove it")
       end
-      arrays.include?(@bind) or fail!("#{@child.label} needs one array bind for the parent keys, as in = ANY(:ids); name it with bind: if there are several")
-      forwarded = @child.params.reject { |param| param.name == @bind }
-      missing = forwarded.map(&:name) - parent.params.map(&:name)
-      missing.empty? or fail!("#{@child.label} takes :#{missing.first}, which #{@parent.name} does not; a child can only share its parent's binds")
+      key_bind = arrays.find { |param| param.name == @bind } or fail!("#{@child.label} needs one array bind for the parent keys, as in = ANY(:ids); name it with bind: if there are several")
+      foreign_key_index = column(@foreign_key)
+      validate_key_types!(parent, key_index, foreign_key_index, key_bind)
+
+      forwarded = forwarded_params(parent)
       # Validation above is per parent variant. Only the loader is shared across variants.
       return self if @forwarded
       locals = forwarded.each_with_index.to_h { |param, i| [param.name, "bind#{i}"] }
       values = @child.params.map { |param| param.name == @bind ? "buckets.keys" : locals.fetch(param.name) }
       singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
         def load(db, rows, pipeline#{locals.values.map { |local| ", #{local}" }.join})
-          #{Statement.coercions(forwarded, locals).join("\n          ")}
+          #{Statement.coercions(forwarded, locals, statement: "@child").join("\n          ")}
           buckets = {}
           rows.each do |row|
             key = row.#{@key}
@@ -53,7 +58,7 @@ module Qsql
         end
 
         private def stitch_result(result, buckets)
-          #{stitch}
+          #{stitch(foreign_key_index)}
           buckets
         end
       RUBY
@@ -63,15 +68,68 @@ module Qsql
 
     private
 
+    def validate_key_types!(parent, key_index, foreign_key_index, key_bind)
+      key_type = parent.columns[key_index].type
+      foreign_key_type = @child.columns[foreign_key_index].type
+      key_identity = parent.result_signature[key_index].last
+      foreign_key_identity = @child.result_signature[foreign_key_index].last
+      unless compatible_types?(key_type, key_identity, foreign_key_type, foreign_key_identity)
+        fail!("parent key #{parent.label}.#{@key} (#{type_label(key_type, key_identity)}) is incompatible with " \
+              "child foreign key #{@child.label}.#{@foreign_key} (#{type_label(foreign_key_type, foreign_key_identity)})")
+      end
+
+      array_identity = @child.param_signature[@child.params.index(key_bind)]
+      element_type = key_bind.type.delete_suffix("[]")
+      if Integer === key_identity
+        return if Integer === array_identity && compatible_type_names?(key_type, element_type)
+      elsif !(Integer === array_identity)
+        # Describe gives the array's identity, not its element's. Check the element name and schema.
+        return if key_type == element_type && key_identity.schema == array_identity.schema
+      end
+      fail!("parent key #{parent.label}.#{@key} (#{type_label(key_type, key_identity)}) is incompatible with " \
+            "#{@child.label} key bind :#{key_bind.name} (#{type_label(key_bind.type, array_identity)})")
+    end
+
+    def forwarded_params(parent)
+      parent_indices = parent.params.each_with_index.to_h { |param, i| [param.name, i] }
+      @child.params.each_with_index.filter_map do |param, i|
+        next if param.name == @bind
+        parent_index = parent_indices[param.name] or fail!("#{@child.label} takes :#{param.name}, which #{@parent.name} does not; a child can only share its parent's binds")
+        parent_type, parent_identity = parent.params[parent_index].type, parent.param_signature[parent_index]
+        child_identity = @child.param_signature[i]
+        unless compatible_types?(parent_type, parent_identity, param.type, child_identity)
+          fail!("forwarded bind :#{param.name} is #{type_label(parent_type, parent_identity)} in #{parent.label} " \
+                "but #{type_label(param.type, child_identity)} in #{@child.label}; use compatible SQL types")
+        end
+        param
+      end
+    end
+
+    # Names alone don't identify user-defined types, including types shadowing built-ins.
+    def compatible_types?(left, left_identity, right, right_identity)
+      left_identity == right_identity ||
+        (Integer === left_identity && Integer === right_identity && compatible_type_names?(left, right))
+    end
+
+    def type_label(name, identity) = Integer === identity ? name : identity
+
+    def compatible_type_names?(left, right)
+      return true if left == right
+      if left.end_with?("[]") && right.end_with?("[]")
+        left, right = left.delete_suffix("[]"), right.delete_suffix("[]")
+      end
+      TYPE_FAMILIES.any? { |family| family.include?(left) && family.include?(right) }
+    end
+
     def column(name)
       @child.columns.index { |c| c.name == name.to_s } or fail!("#{@child.label} does not select #{name}")
     end
 
     # Plucked values never become row objects: two column arrays and one loop.
-    def stitch
+    def stitch(foreign_key_index)
       if @pluck
         <<~RUBY
-          keys = result.column_values(#{column(@foreign_key)})
+          keys = result.column_values(#{foreign_key_index})
           values = result.column_values(#{column(@pluck)})
           i = 0
           count = keys.size
@@ -81,7 +139,6 @@ module Qsql
           end
         RUBY
       else
-        column(@foreign_key)
         "@child.row_class.load(result).each { |child| (buckets[child.#{@foreign_key}] || stray(child.#{@foreign_key})) << child }"
       end
     end
