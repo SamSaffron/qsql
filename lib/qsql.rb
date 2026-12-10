@@ -18,7 +18,7 @@ module Qsql
   @queries = []
 
   class << self
-    attr_accessor :source
+    attr_accessor :source, :direct_source
 
     # Friendlier errors for callers (named missing/unknown binds) at a small per-call cost.
     # On by default except in production; set before queries compile (Rails: config.qsql.diagnostics).

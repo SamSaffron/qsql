@@ -12,8 +12,8 @@ development:
     sslmode: <%= ENV["QSQL_RAILS_TEST_INVALID_SSLMODE"].to_json %>
     <% end %>
     schema_search_path: <%= ENV.fetch("QSQL_RAILS_TEST_SCHEMA") %>
-    <% if ENV["QSQL_RAILS_TEST_DIRECT"] == "1" %>
-    max_connections: 1
+    <% if ENV["QSQL_RAILS_TEST_DIRECT"] == "1" || ENV["QSQL_RAILS_TEST_DIRECT_POOL_SIZE"] %>
+    max_connections: <%= ENV.fetch("QSQL_RAILS_TEST_MAX_CONNECTIONS", "1") %>
     checkout_timeout: 0.05
     <% end %>
   alternate:

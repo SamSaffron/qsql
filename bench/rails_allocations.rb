@@ -37,6 +37,7 @@ module RailsAllocations
 
     cases = {
       "Rails transaction, no open qsql block" => -> { adapter.transaction(&BLOCK) },
+      "Default Qsql.with only" => -> { Qsql.with { :ok } },
       "Default Qsql.with and Rails transaction" => -> { Qsql.with { adapter.transaction(&BLOCK) } },
       "Default Qsql.with and typed read" => -> { Qsql.with { |db| Row.call(db, id: 1) } },
       "Default Qsql.with and write" => -> { Qsql.with { |db| Write.call(db, n: 2, id: 1) } },
@@ -57,6 +58,29 @@ module RailsAllocations
     measure(cases)
     Qsql.source = direct
     measure(direct_cases)
+    direct.with { measure("Direct reentrant Qsql.with only (warm pool lookup)" => -> { Qsql.with { :ok } }) }
+    # Guard the feature cases so this script also runs against the pre-sidecar baseline.
+    if Qsql.respond_to?(:direct_source)
+      sidecar = Qsql.direct_source = Qsql::Rails::DirectSource.new(
+        prepare: true, max_prepared: Qsql::DB::MAX_PREPARED, pooler: :auto, allowed_writes: [Write.label], pool_size: 2
+      )
+      sidecar.validate_allowed_writes!
+      grants = [Write.label].freeze
+      mutable_grants = [+Write.label]
+      Qsql.source = Qsql::Rails::Source.new
+      measure(
+        "Sidecar with only" => -> { sidecar.with { :ok } },
+        "Sidecar with and typed read" => -> { sidecar.with { |db| Row.call(db, id: 1) } },
+        "Sidecar with and scoped write (frozen grants)" => -> { sidecar.with(allowed_writes: grants) { |db| Write.call(db, n: 2, id: 1) } }
+      )
+      sidecar.with do
+        measure(
+          "Sidecar reentrant with only (warm pool lookup)" => -> { sidecar.with { :ok } },
+          "Sidecar reentrant with frozen grants, no SQL" => -> { sidecar.with(allowed_writes: grants) { :ok } },
+          "Sidecar reentrant with mutable grants, no SQL" => -> { sidecar.with(allowed_writes: mutable_grants) { :ok } }
+        )
+      end
+    end
   ensure
     ActiveRecord::Base.remove_connection
     pg&.exec("SET client_min_messages TO warning; DROP SCHEMA IF EXISTS #{schema} CASCADE")&.clear

@@ -56,6 +56,7 @@ class QsqlRailsTest < Minitest::Test
   def test_boot_wraps_the_current_lease_and_shares_rails_transactions_and_sessions
     boot <<~RUBY
       base = ActiveRecord::Base
+      assert_nil Qsql.direct_source
       assert ItemQueries::First.compiled?
       assert ExtraQueries::Slow.compiled?
       refute base.connection_pool.active_connection?, "compiling at boot must not leave a permanent checkout"
@@ -111,6 +112,261 @@ class QsqlRailsTest < Minitest::Test
       assert_empty sql
       assert_empty ApplicationRecord.connection_pool.connections
       assert_raises(Qsql::Error) { Qsql.source.transaction { flunk "opened a Rails transaction" } }
+    RUBY
+  end
+
+  def test_explicit_sidecar_is_independent_of_the_rails_lease_but_clamps_to_its_size
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "2"
+      sidecar = Qsql.direct_source
+      base = ActiveRecord::Base
+      assert_instance_of Qsql::Rails::Source, Qsql.source
+      assert_equal 1, base.connection_pool.db_config.max_connections
+      error = assert_raises(Qsql::Error) { sidecar.transaction { flunk "joined a Rails transaction" } }
+      assert_includes error.message, "db.transaction inside Qsql.direct_source.with"
+      assert_raises(ArgumentError) do
+        sidecar.with(allowed_writes: [ItemQueries::Insert.label]) { flunk "used an empty allowlist" }
+      end
+
+      base.transaction do
+        Qsql.with do |rails_db|
+          assert_same base.lease_connection.raw_connection, rails_db.pg
+          assert_equal 1, ItemQueries::Insert.call(rails_db, label: "rails uncommitted")
+          sidecar.with do |db|
+            refute_same rails_db.pg, db.pg
+            assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+            assert_same db, sidecar.with { |nested| nested }
+            error = Thread.new do
+              assert_raises(Qsql::Pool::CheckoutTimeout) { sidecar.with { flunk "exceeded Rails limit of 1" } }
+            end.value
+            assert_includes error.message, "0.05s"
+            assert_includes error.message, "size 1"
+          end
+          assert_equal "2", rails_db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+        end
+        raise ActiveRecord::Rollback
+      end
+      sidecar.with { |db| assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0) }
+    RUBY
+  end
+
+  def test_sidecar_cap_applies_to_larger_and_unlimited_rails_pools
+    %w[5 null -1].each do |rails_max|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1", "QSQL_RAILS_TEST_MAX_CONNECTIONS" => rails_max
+        sidecar = Qsql.direct_source
+        rails_max = ActiveRecord::Base.connection_pool.db_config.max_connections
+        if ENV.fetch("QSQL_RAILS_TEST_MAX_CONNECTIONS") == "5"
+          assert_equal 5, rails_max
+        else
+          assert_nil rails_max
+        end
+        sidecar.with do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+          error = Thread.new do
+            assert_raises(Qsql::Pool::CheckoutTimeout) { sidecar.with { flunk "exceeded sidecar cap of 1" } }
+          end.value
+          assert_includes error.message, "size 1"
+        end
+      RUBY
+    end
+  end
+
+  def test_sidecar_refuses_a_disabled_rails_pool_without_connecting
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "2", "QSQL_RAILS_TEST_MAX_CONNECTIONS" => "0", "QSQL_SKIP_BOOT" => "1"
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      error = assert_raises(ArgumentError) { Qsql.direct_source.with { flunk "used a disabled Rails pool" } }
+      assert_includes error.message, "with max_connections: 0"
+      refute ActiveRecord::Base.connection_pool.connected?
+    RUBY
+  end
+
+  def test_sidecar_scope_is_lexical_even_on_a_reentrant_lease
+    env = { "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1",
+            "QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::Insert;ItemQueries::Rename" }
+    boot <<~RUBY, env
+      sidecar = Qsql.direct_source
+      insert = ItemQueries::Insert
+      rename = ItemQueries::Rename
+      insert_grants = [insert.label].freeze
+      rename_grants = [rename.label].freeze
+      mutable_label_grants = [+insert.label].freeze
+      held = sidecar.with do |reader|
+        assert_equal "primary", ItemQueries::First.call(reader)
+        error = assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "not granted") }
+        assert_includes error.message, "is not permitted by this sidecar lease"
+        assert_raises(ArgumentError) do
+          sidecar.with(allowed_writes: [ItemQueries::First.label].freeze) { flunk "granted an unlisted label" }
+        end
+        malicious = Class.new(String) { def ==(_other) = true }.new(insert.label)
+        assert_raises(ArgumentError) do
+          sidecar.with(allowed_writes: [malicious]) { flunk "granted a string subclass" }
+        end
+        sidecar.with(allowed_writes: insert_grants) do |writer|
+          assert_same reader, writer
+          sidecar.with(allowed_writes: mutable_label_grants) do |nested|
+            mutable_label_grants.first.replace(rename.label)
+            assert_raises(ActiveRecord::ReadOnlyError) { rename.call(nested, label: "not my label") }
+            assert_equal 1, insert.call(nested, label: "frozen array snapshot")
+          end
+          mutable_grants = [insert.label]
+          sidecar.with(allowed_writes: mutable_grants) do |nested|
+            mutable_grants.replace(rename_grants)
+            assert_raises(ActiveRecord::ReadOnlyError) { rename.call(nested, label: "not my label either") }
+            assert_equal 1, insert.call(nested, label: "mutable array snapshot")
+          end
+          sidecar.with do |nested_reader|
+            assert_same writer, nested_reader
+            assert_raises(ActiveRecord::ReadOnlyError) { insert.call(nested_reader, label: "no inherited grant") }
+          end
+          halt = Class.new(StandardError)
+          assert_raises(halt) do
+            sidecar.with(allowed_writes: rename_grants) do |other_writer|
+              assert_same writer, other_writer
+              assert_raises(ActiveRecord::ReadOnlyError) { insert.call(other_writer, label: "no union") }
+              other_writer.transaction do
+                assert_equal 1, rename.call(other_writer, label: "rolled back")
+                raise halt
+              end
+            end
+          end
+          assert_equal "primary", ItemQueries::First.call(writer)
+          assert_raises(ActiveRecord::ReadOnlyError) { rename.call(writer, label: "scope restored after error") }
+          assert_equal 1, insert.call(writer, label: "scope restored")
+        end
+        assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed into reader") }
+        assert_equal :done, catch(:done) {
+          sidecar.with(allowed_writes: insert_grants) { throw :done, :done }
+        }
+        assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed after throw") }
+        reader
+      end
+      error = assert_raises(ActiveRecord::ReadOnlyError) { insert.call(held, label: "no lease") }
+      assert_includes error.message, "has no active direct lease; call it inside Qsql.direct_source.with"
+      sidecar.with do |reader|
+        assert_same held, reader
+        assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "no bleed into next lease") }
+        assert_equal "4", reader.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+      end
+    RUBY
+  end
+
+  def test_sidecar_rechecks_every_pipelined_write_before_any_are_sent
+    env = { "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1",
+            "QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::Insert;ItemQueries::Rename" }
+    boot <<~RUBY, env
+      sidecar = Qsql.direct_source
+      insert = ItemQueries::Insert
+      rename = ItemQueries::Rename
+      sidecar.with do |reader|
+        assert_raises(ActiveRecord::ReadOnlyError) do
+          reader.pipeline { |p| p.call(insert, label: "rejected at enqueue") }
+        end
+      end
+      sidecar.with(allowed_writes: [insert.label]) do |db|
+        first = last = nil
+        error = assert_raises(ActiveRecord::ReadOnlyError) do
+          db.unprepared.pipeline do |p|
+            first = p.call(insert, label: "also not sent")
+            sidecar.with(allowed_writes: [rename.label]) do
+              last = p.call(rename, label: "rejected before send")
+            end
+          end
+        end
+        assert_includes error.message, "ItemQueries::Rename:"
+        assert_raises(Qsql::PipelineSkipped) { first.value }
+        assert_raises(Qsql::PipelineSkipped) { last.value }
+        assert_equal "primary", ItemQueries::First.call(db)
+        assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+      end
+      sidecar.with(allowed_writes: [insert.label, rename.label]) do |db|
+        result = db.pipeline { |p| [p.call(insert, label: "sent"), p.call(rename, label: "renamed")] }
+        assert_equal [1, 1], result.map(&:value)
+        assert_equal "renamed", ItemQueries::First.call(db)
+      end
+    RUBY
+  end
+
+  def test_sidecar_follows_the_current_owner_and_rails_write_guards
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        primary_abstract_class
+        connects_to database: { writing: :primary, reading: :alternate }
+      end
+    RUBY
+    env = { "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1", "QSQL_RAILS_TEST_ALLOW_WRITE" => "1" }
+    boot <<~RUBY, env
+      sidecar = Qsql.direct_source
+      owner = ApplicationRecord
+      insert = ItemQueries::Insert
+      owner.connected_to(role: :reading) do
+        sidecar.with(connection_owner: owner, allowed_writes: [insert.label]) do |reader|
+          assert_equal "alternate", ItemQueries::First.call(reader)
+          error = assert_raises(ActiveRecord::ReadOnlyError) { insert.call(reader, label: "wrong role") }
+          assert_includes error.message, "selected pool's role is :reading"
+          assert_empty owner.connection_pool.connections
+        end
+      end
+      sidecar.with(allowed_writes: [insert.label]) do |writer|
+        owner.while_preventing_writes do
+          error = assert_raises(ActiveRecord::ReadOnlyError) { insert.call(writer, label: "guarded") }
+          assert_includes error.message, "connection owner's Rails write guard is active"
+        end
+      end
+    RUBY
+  end
+
+  def test_global_direct_and_explicit_sidecar_keep_separate_pools_and_policies
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1", "QSQL_RAILS_TEST_ALLOW_WRITE" => "1"
+      sidecar = Qsql.direct_source
+      refute_same Qsql.source, sidecar
+      assert_empty ActiveRecord::Base.connection_pool.connections
+      Qsql.with do |global|
+        assert_equal 1, ItemQueries::Insert.call(global, label: "global")
+        sidecar.with do |reader|
+          refute_same global, reader
+          assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(reader, label: "read-only") }
+        end
+      end
+      assert_empty ActiveRecord::Base.connection_pool.connections
+    RUBY
+  end
+
+  def test_sidecar_validates_capacity_and_allowlist_even_with_skip_boot
+    env = { "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "0", "QSQL_SKIP_BOOT" => "1" }
+    _, stderr, status = child("-e", 'require_relative "config/environment"', env:)
+    refute status.success?
+    assert_includes stderr, "config.qsql.direct_pool_size must be a positive Integer or nil"
+
+    env["QSQL_RAILS_TEST_DIRECT_POOL_SIZE"] = "1"
+    _, stderr, status = child("-e", <<~RUBY, env: env.merge("QSQL_RAILS_TEST_ALLOWED_WRITES" => "ItemQueries::First"))
+      require "pg"
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      require_relative "config/environment"
+    RUBY
+    refute status.success?
+    refute_includes stderr, "unexpected PostgreSQL connection"
+    assert_includes stderr, '"ItemQueries::First": not a write query'
+
+    boot <<~RUBY, env.merge("QSQL_RAILS_TEST_ALLOW_WRITE" => "1")
+      refute ActiveRecord::Base.connection_pool.connected?
+      refute ItemQueries::Insert.compiled?
+      sidecar = Qsql.direct_source
+      sidecar.with(allowed_writes: [ItemQueries::Insert.label]) do |db|
+        assert_equal 1, ItemQueries::Insert.call(db, label: "compiled on use")
+      end
+      PG.define_singleton_method(:connect) { raise "unexpected PostgreSQL connection" }
+      File.write("app/queries/item_queries.rb", <<~QUERY)
+        module ItemQueries
+          extend Qsql::Queries
+          Insert = value("SELECT 1 AS n")
+        end
+      QUERY
+      error = assert_raises(Qsql::DefinitionError) { Rails.application.reloader.reload! }
+      assert_includes error.message, '"ItemQueries::Insert": not a write query'
+      refute ItemQueries::Insert.compiled?
+      assert_raises(Qsql::Error) do
+        sidecar.with(allowed_writes: [ItemQueries::Insert.label]) { flunk "granted an invalidated label" }
+      end
     RUBY
   end
 
@@ -612,6 +868,68 @@ class QsqlRailsTest < Minitest::Test
       refute_same first, ItemQueries::Models
       check.call
     RUBY
+  end
+
+  def test_preloads_model_metadata_without_queries_and_again_after_reload
+    @pg.exec(<<~SQL).clear
+      CREATE TABLE #{@schema}.documents (document_key integer PRIMARY KEY, payload jsonb, omitted text);
+      CREATE TABLE #{@schema}_alt.documents (remote_key integer PRIMARY KEY, payload jsonb, omitted text);
+    SQL
+    File.delete(File.join(@root, "app/queries/item_queries.rb"), File.join(@root, "extra_queries/extra_queries.rb"))
+    FileUtils.mkdir_p(File.join(@root, "app/models/external"))
+    File.write(File.join(@root, "app/models/document.rb"), <<~RUBY)
+      class Document < ActiveRecord::Base; end
+    RUBY
+    File.write(File.join(@root, "app/models/external_record.rb"), <<~RUBY)
+      class ExternalRecord < ActiveRecord::Base
+        self.abstract_class = true
+        connects_to database: { writing: :alternate, reading: :primary }
+      end
+    RUBY
+    File.write(File.join(@root, "app/models/external/document.rb"), <<~RUBY)
+      class External::Document < ExternalRecord
+        self.table_name = "documents"
+
+        def self.load_schema!
+          raise "no scoped checkout for external metadata" unless connection_pool.active_connection?
+          super
+        end
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "Document;External::Document"
+      assert_empty Qsql.queries
+      check = ->(model, key) do
+        pool = model.connection_pool
+        pool.define_singleton_method(:checkout) { |*| raise "serializer checked out a Rails connection" }
+        refute pool.active_connection?, "metadata boot must not keep a lease"
+        assert_equal key, model.primary_key
+        assert_equal :jsonb, model.attribute_types.fetch("payload").type
+        record = model.instantiate(key => 7, "payload" => '{"nested":[1]}')
+        assert_equal 7, record.id
+        assert_equal({ "nested" => [1] }, record.payload)
+        refute record.has_attribute?("omitted")
+      ensure
+        pool.singleton_class.remove_method(:checkout)
+      end
+      check.call(Document, "document_key")
+      check.call(External::Document, "remote_key")
+      ExternalRecord.connected_to(role: :reading) do
+        assert_empty ExternalRecord.connection_pool.connections, "boot must not warm inactive pools"
+      end
+
+      old = External::Document
+      Rails.application.reloader.reload!
+      refute_same old, External::Document
+      check.call(Document, "document_key")
+      check.call(External::Document, "remote_key")
+    RUBY
+  end
+
+  def test_preload_model_metadata_requires_concrete_active_record_model_names
+    _stdout, stderr, status = child("-e", 'require_relative "config/environment"',
+      env: { "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "String" })
+    refute status.success?
+    assert_includes stderr, "config.qsql.preload_model_metadata: String must name a concrete Active Record model"
   end
 
   def test_qsql_holds_the_rails_lock_for_the_pinned_connection_block
@@ -1391,11 +1709,18 @@ class QsqlRailsTest < Minitest::Test
   end
 
   def test_skip_boot_by_config_or_environment_does_not_checkout
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/never_load.rb"), 'raise "skip_boot loaded a declared model"')
     [%w[QSQL_RAILS_TEST_SKIP_BOOT 1], %w[QSQL_SKIP_BOOT 1]].each do |key, value|
-      boot <<~RUBY, key => value
-        refute ItemQueries::First.compiled?
-        refute ExtraQueries::Slow.compiled?
-        refute ActiveRecord::Base.connection_pool.connected?
+      boot <<~RUBY, key => value, "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "NeverLoad"
+        check = -> do
+          refute ItemQueries::First.compiled?
+          refute ExtraQueries::Slow.compiled?
+          refute ActiveRecord::Base.connection_pool.connected?
+        end
+        check.call
+        Rails.application.reloader.reload!
+        check.call
       RUBY
     end
   end
@@ -1494,7 +1819,7 @@ class QsqlRailsTest < Minitest::Test
                  results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
   end
 
-  def test_rake_check_accepts_hydration_declarations_without_loading_models
+  def test_rake_check_accepts_model_metadata_and_hydration_declarations_without_loading_models
     File.write(File.join(@root, "extra_queries/hydration_queries.rb"), <<~RUBY)
       require "qsql"
       module HydrationQueries
@@ -1503,7 +1828,8 @@ class QsqlRailsTest < Minitest::Test
         WidgetRecord = Qsql::Rails.hydrate(Row, "ModelThatMustNotBeLoaded")
       end
     RUBY
-    stdout, stderr, status = rake("qsql:check:json")
+    stdout, stderr, status = rake("qsql:check:json", env: FORBID_BOOT.merge(
+      "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "MetadataModelThatMustNotBeLoaded"))
     assert status.success?, "#{stdout}\n#{stderr}"
     result = JSON.parse(stdout).find { |entry| entry["name"] == "HydrationQueries::Row" }
     assert_equal "ok", result.fetch("status")

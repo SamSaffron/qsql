@@ -105,6 +105,11 @@ module Qsql
       Hydration.new(source, model, columns, associations)
     end
 
+    # Project already-read rows without changing the keyed query's read path.
+    def self.project(statement, model, columns: nil)
+      RowProjection.new(statement, model, columns)
+    end
+
     # Call after Qsql.boot!, on boot and after Rails reloads. This is separate
     # from SQL compilation: checkers and standalone row callers need no models.
     def self.prepare_hydrations!
@@ -117,6 +122,15 @@ module Qsql
 
     class Projection
       attr_reader :model, :sources
+
+      def self.prepare(statement, model_reference, columns)
+        model = model_reference.is_a?(String) ? Object.const_get(model_reference) : model_reference
+        unless model.is_a?(Class) && model < ActiveRecord::Base && !model.abstract_class?
+          statement.fail!("hydration requires a concrete Active Record model")
+        end
+        pool = model.connection_pool
+        [new(model, statement.row_class.column_types, columns), pool]
+      end
 
       def initialize(model, shape, aliases)
         @model = model
@@ -162,6 +176,55 @@ module Qsql
       end
     end
     private_constant :Projection
+
+    class RowProjection
+      def initialize(statement, model, columns)
+        unless Statement === statement && statement.query.keyed&.first == :index
+          raise ArgumentError, "row projection requires a qsql .index_by query"
+        end
+        @statement, @model_reference = statement, model
+        @columns = columns&.dup&.freeze
+        @statement.register_hydration(self)
+      end
+
+      def prepare!(db = nil)
+        @statement.compile!(db) if db
+        @statement.fail!("compile the query or pass a qsql database to prepare!(db)") unless @statement.compiled?
+        projection, pool = Projection.prepare(@statement, @model_reference, @columns)
+        model = projection.model
+        LOCK.synchronize do
+          previous_model, by_pool = @prepared
+          by_pool = {} unless previous_model.equal?(model)
+          @prepared = [model, by_pool.merge(pool => projection).freeze].freeze
+        end
+        self
+      rescue ArgumentError => error
+        @statement.fail!(error.message)
+      end
+
+      def prepared?
+        model, by_pool = @prepared
+        by_pool ? by_pool.key?(model.connection_pool) : false
+      rescue ActiveRecord::ConnectionNotEstablished
+        false
+      end
+
+      def transform_values!(rows)
+        raise ArgumentError, "expected a keyed qsql result" unless Hash === rows
+        return rows if rows.empty?
+
+        model, by_pool = @prepared || @statement.fail!("row projection metadata is not prepared; call prepare!(db) at boot")
+        projection = by_pool[model.connection_pool] || @statement.fail!("row projection metadata is not prepared for the current Active Record pool; prepare it under this role and shard at boot")
+        row_class = @statement.row_class
+        rows.transform_values! do |row|
+          unless row_class === row
+            raise ArgumentError, "expected a qsql row from #{@statement.query.name}"
+          end
+          projection.instantiate(row)
+        end
+      end
+    end
+    private_constant :RowProjection
 
     class Hydration
       Edge = Struct.new(:source, :reflection, :projection) do
@@ -214,12 +277,8 @@ module Qsql
         unless @statement.compiled? && @associations.all? { |edge| edge.child.compiled? }
           @statement.fail!("compile the query or pass a qsql database to hydration.prepare!(db)")
         end
-        model = @model_reference.is_a?(String) ? Object.const_get(@model_reference) : @model_reference
-        unless model.is_a?(Class) && model < ActiveRecord::Base && !model.abstract_class?
-          @statement.fail!("hydration requires a concrete Active Record model")
-        end
-        pool = model.connection_pool
-        parent = Projection.new(model, @statement.row_class.column_types, @columns)
+        parent, pool = Projection.prepare(@statement, @model_reference, @columns)
+        model = parent.model
         edges = @associations.map { |association| prepare_edge(parent, association, pool) }
         unless edges.map(&:target).uniq.size == edges.size
           @statement.fail!("hydration needs a distinct Active Record association for each loaded edge")

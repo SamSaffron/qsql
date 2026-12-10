@@ -7,10 +7,15 @@ module Qsql
     # and URL settings, including the configuration of a hidden replica.
     class DirectSource
       LIBPQ_OPTIONS = (PG::Connection.conndefaults_hash.keys + [:requiressl]).freeze
-      private_constant :LIBPQ_OPTIONS
+      NO_WRITES = [].freeze
+      private_constant :LIBPQ_OPTIONS, :NO_WRITES
 
-      def initialize(prepare:, max_prepared:, pooler:, allowed_writes:)
+      def initialize(prepare:, max_prepared:, pooler:, allowed_writes:, pool_size: nil)
+        if !pool_size.nil? && !(Integer === pool_size && pool_size.positive?)
+          raise ArgumentError, "config.qsql.direct_pool_size must be a positive Integer or nil"
+        end
         Rails.check_pg_error_translation!
+        @pool_size = pool_size
         @options = { prepare:, max_prepared:, pooler: }.freeze
         @allowed_writes = allowed_writes.map { |label| -String(label) }.to_set.freeze
         @pools = {}.freeze
@@ -18,14 +23,19 @@ module Qsql
         @lock = Mutex.new
       end
 
-      def with(connection_owner: nil)
+      def with(connection_owner: nil, allowed_writes: nil)
+        if @pool_size
+          scope = write_scope(allowed_writes)
+        elsif !allowed_writes.nil?
+          raise ArgumentError, "allowed_writes: is only supported by Qsql.direct_source"
+        end
         owner = connection_owner || default_owner
         rails_pool = owner.connection_pool
         config, role, shard = rails_pool.db_config, rails_pool.role, rails_pool.shard
         pool = @pools.dig(config, role, shard) || pool_for(config, role, shard)
         pool.with do |db|
-          policy = (db.policy ||= DirectPolicy.new(self, @allowed_writes))
-          policy.with_owner(owner, rails_pool) { yield db }
+          policy = (db.policy ||= DirectPolicy.new(self, @allowed_writes, scoped: !@pool_size.nil?))
+          policy.with_owner(owner, rails_pool, scope) { yield db }
         end
       end
 
@@ -35,7 +45,10 @@ module Qsql
       end
 
       def validate_allowed_writes!
-        return if @allowed_writes.empty?
+        if @allowed_writes.empty?
+          @writes_validated = true
+          return
+        end
 
         queries = Qsql::LOCK.synchronize do
           Qsql.queries.each_with_object({}) do |query, named|
@@ -49,9 +62,11 @@ module Qsql
           problem = allowed_write_problem(label, queries)
           "  #{label.inspect}: #{problem}" if problem
         end
-        if bad.any?
+        @writes_validated = bad.empty?
+        unless @writes_validated
           raise DefinitionError, "Invalid config.qsql.allowed_writes; list exact labels of write queries or variants:\n#{bad.join("\n")}"
         end
+        nil
       end
 
       def translate_pg_error(pool, error, statement, params)
@@ -69,10 +84,36 @@ module Qsql
       end
 
       def transaction(**)
-        raise Error, "direct qsql pools cannot join Rails transactions; use db.transaction inside Qsql.with"
+        lease = @pool_size ? "Qsql.direct_source.with" : "Qsql.with"
+        raise Error, "direct qsql pools cannot join Rails transactions; use db.transaction inside #{lease}"
       end
 
       private
+
+      def write_scope(labels)
+        return NO_WRITES if labels.nil? || (Array === labels && labels.empty?)
+        Array === labels or raise ArgumentError, "allowed_writes: must be an Array of exact query labels"
+        @writes_validated or raise Error, "config.qsql.allowed_writes must pass boot or reload validation before granting sidecar writes"
+
+        if labels.instance_of?(Array) && labels.frozen?
+          reusable = labels.all? do |label|
+            label.instance_of?(String) && label.frozen? && validate_write_label!(label)
+          end
+          return labels if reusable
+        end
+
+        # Snapshot the caller's labels: later mutation cannot widen a live lease.
+        labels.map do |label|
+          -validate_write_label!(label)
+        end.freeze
+      end
+
+      def validate_write_label!(label)
+        unless label.instance_of?(String) && @allowed_writes.include?(label)
+          raise ArgumentError, "allowed_writes: #{label.inspect} is not in config.qsql.allowed_writes; use an exact validated write label"
+        end
+        label
+      end
 
       def default_owner
         unloaded = @unloaded_owner
@@ -135,6 +176,10 @@ module Qsql
         params[:user] = options[:username] if options[:username]
         prepare = @options[:prepare] && ActiveModel::Type::Boolean.new.cast(options[:prepared_statements]) != false
         size = config.respond_to?(:max_connections) ? config.max_connections : config.pool
+        if @pool_size
+          raise ArgumentError, "qsql direct sidecar cannot use Rails pool #{config.name.inspect} with max_connections: 0" if size == 0
+          size = size&.positive? ? [size, @pool_size].min : @pool_size
+        end
         Pool.new(size:, checkout_timeout: config.checkout_timeout, **@options, prepare:) { connect(config, params, options) }
       end
 
@@ -165,18 +210,19 @@ module Qsql
     end
 
     class DirectPolicy
-      def initialize(source, allowed_writes)
-        @source, @allowed_writes = source, allowed_writes
+      def initialize(source, allowed_writes, scoped:)
+        @source, @allowed_writes, @scoped = source, allowed_writes, scoped
       end
 
       def check_transaction! = nil # Direct leases own their transactions.
+      def scoped_writes? = @scoped
 
-      def with_owner(owner, rails_pool)
-        previous_owner, previous_pool = @owner, @rails_pool
-        @owner, @rails_pool = owner, rails_pool
+      def with_owner(owner, rails_pool, scope)
+        previous_owner, previous_pool, previous_scope = @owner, @rails_pool, @scope
+        @owner, @rails_pool, @scope = owner, rails_pool, scope
         yield
       ensure
-        @owner, @rails_pool = previous_owner, previous_pool
+        @owner, @rails_pool, @scope = previous_owner, previous_pool, previous_scope
       end
 
       def check_write_allowed!(statement)
@@ -185,7 +231,10 @@ module Qsql
         if !@allowed_writes.include?(label)
           problem = "is not in config.qsql.allowed_writes; add #{label.inspect} to allow it on direct pools"
         elsif !@owner
-          problem = "has no active direct lease; call it inside Qsql.with"
+          lease = @scoped ? "Qsql.direct_source.with" : "Qsql.with"
+          problem = "has no active direct lease; call it inside #{lease}"
+        elsif @scoped && !@scope.include?(label)
+          problem = "is not permitted by this sidecar lease; pass allowed_writes: [#{label.inspect}] to Qsql.direct_source.with"
         elsif (role = @rails_pool.role) != writing
           problem = "selected pool's role is #{role.inspect}; acquire a lease in ActiveRecord.writing_role (#{writing.inspect})"
         elsif @rails_pool.db_config.replica?

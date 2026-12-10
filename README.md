@@ -146,7 +146,16 @@ A pipelined write is checked against the Rails role when queued. The batch check
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
-For an allocation comparison on the default and direct Rails sources, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. The script shows how to select a baseline checkout using the same dependency lock.
+To avoid a first-use metadata checkout when your application calls Active Record's own `instantiate` (for example, on JSON or partial attributes in a serializer), declare the concrete model names in the environment that uses that path:
+
+```ruby
+# config/environments/production.rb, inside Rails.application.configure
+config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]
+```
+
+The default is an empty list. On boot and reload, the Railtie loads each model's Rails schema and primary key using a temporary lease from its current Rails pool. This works even without any qsql queries and with direct qsql pools; it does not switch roles or shards. Both skip-boot settings suppress the preload, and the standalone SQL checker does not resolve the models. The declaration loads metadata only: it does not fetch rows, assemble associations, change qsql's hydration type checks, or add a request-time fallback.
+
+For an allocation comparison on the default, global direct, and explicit sidecar Rails sources, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. This includes a reentrant direct lease to measure warm pool lookup without another checkout. The script shows how to select a baseline checkout using the same dependency lock.
 
 ### Direct Rails pools (opt in)
 
@@ -164,7 +173,34 @@ config.qsql.allowed_writes = ["TokenQueries::TouchLastUsed"]
 
 List a variant by its full label (e.g. `TokenQueries::TouchLastUsed[expired]`). The list applies only to direct pools and is validated from the SQL at boot and reload, without a database connection, even with `skip_boot`. Write rejections name the failed check and how to fix it. This is a guard on named statements, not a security boundary: it cannot detect side effects hidden in functions or restrict access to the raw connection. Use PostgreSQL credentials with the minimum grants you need.
 
-Both Rails sources translate PostgreSQL errors from named queries, including prepare and pipeline errors, into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with `Label: ` and the original PG exception is the `cause`. Errors without a named statement (e.g. `COMMIT`) have no label. Standalone qsql keeps its existing errors.
+### Explicit direct sidecar
+
+Keep `config.qsql.pools = :rails` (the default) to preserve Rails transactions and fixtures for `Qsql.with`, and set a separate connection cap for call sites that opt out of the Rails lease:
+
+```ruby
+# config/application.rb or the environment config
+config.qsql.direct_pool_size = 2
+config.qsql.allowed_writes = ["TokenQueries::TouchLastUsed"]
+
+# This lease permits no named writes, even on the primary.
+Qsql.direct_source.with(connection_owner: ApplicationRecord) do |db|
+  UserQueries::ById.call(db, id: 7)
+end
+
+# app/queries/token_queries.rb or the writer's class/module
+TOUCH_LAST_USED_WRITES = ["TokenQueries::TouchLastUsed".freeze].freeze
+
+# Grant only this path's exact write labels, for this block.
+Qsql.direct_source.with(allowed_writes: TOUCH_LAST_USED_WRITES) do |db|
+  TokenQueries::TouchLastUsed.call(db, id: 7)
+end
+```
+
+`Qsql.direct_source` is `nil` by default. Set `direct_pool_size` to a positive integer to enable it. The cap is per process and per resolved database config, role, and shard. The sidecar uses the smaller of that cap and the selected Rails pool's `max_connections` (`pool` on older Rails). If Rails has no limit, the sidecar uses its cap. The sidecar inherits `checkout_timeout` but never consumes a Rails connection slot or borrows an adapter. Connections open on first use; a disabled Rails pool (`max_connections: 0`) is rejected on its first sidecar lease. Boot still compiles through `Qsql.source`. Avoid borrowing a Rails adapter inside a sidecar lease if other threads can hold Rails adapters while waiting for the sidecar. If you enable the sidecar alongside global `:direct` mode, the two direct sources have separate pools and caps; the global source still uses the Rails pool size and its existing allowlist behavior. Budget all the pools together.
+
+Pass an array of exact labels from `config.qsql.allowed_writes`, validated at boot and reload even with `skip_boot`. Reuse a frozen array of frozen label strings to avoid copying the grants on every lease; mutable inputs are snapshotted. The direct role, shard, replica and write guards still apply. A nested sidecar lease on the same pool reuses the connection and replaces (does not inherit or add to) the outer grants until it exits. Pipelined writes must be permitted both when queued and when the batch sends. Sidecar SQL never joins a Rails transaction; use `db.transaction` inside the sidecar block. This guards classified named writes, not functions or raw SQL; use database grants for enforcement.
+
+Rails-leased and direct sources translate PostgreSQL errors from named queries, including prepare and pipeline errors, into Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with `Label: ` and the original PG exception is the `cause`. Errors without a named statement (e.g. `COMMIT`) have no label. Standalone qsql keeps its existing errors.
 
 ### Boot and query discovery
 
@@ -447,6 +483,30 @@ topics.first.posts # Already loaded; no lazy read.
 Targets must be direct, non-polymorphic associations on the same Rails pool; the child query must select the complete model and join on the association's keys. SQL controls which records are loaded and in what order; Rails does not reapply scopes, populate inverse associations, or infer additional loads. An absent child is loaded as `nil` or `[]`; multiple rows for a singular association raise. Model callbacks still run and may issue their own SQL.
 
 The Railtie warms metadata for declared models and already-loaded STI subclasses at boot and reload on the current Rails role and shard. Pass model names as strings so `qsql:check` can inspect the SQL without loading model classes. For other roles or shards, call `TopicQueries::WithPosts.prepare!` at startup inside the matching `connected_to` block. With `skip_boot`, use `prepare!(db)` after the schema is available. Calls on an unwarmed pool raise instead of opening a Rails connection for metadata. Run `bundle exec ruby --yjit bench/hydration.rb` to compare the declarative and hand-wired forms.
+
+### Project already-read typed rows into Rails records
+
+Use `Qsql::Rails.project` when you want to instantiate records from a query without changing where the read happens or how its results are keyed:
+
+```ruby
+module StatusQueries
+  extend Qsql::Queries
+
+  Related = many("SELECT statuses.* FROM statuses WHERE id = ANY(:ids)").index_by(:id)
+  RelatedRecord = Qsql::Rails.project(Related, "Status")
+end
+
+Qsql.with do |db|
+  related = StatusQueries::Related.call(db, ids: [1, 2])
+  StatusQueries::RelatedRecord.transform_values!(related)
+end
+```
+
+`project` accepts an `.index_by` query. `transform_values!` replaces the typed rows in its result in place, preserving the hash and its keys. It rejects non-row values and rows from other queries; variants of the declared query share its row class. Empty results are returned unchanged. The projector uses `hydrate`'s complete-column, PostgreSQL type, and required-value checks, including `columns: { id: :status_id }` for a SELECT alias. It ignores extra selected columns and does not load associations. It resolves the Rails pool once for the batch, without a connection checkout, SQL, or column metadata lookup. Normal Active Record instantiation callbacks can still issue their own SQL.
+
+The Railtie prepares projections at boot and reload, like `hydrate`. `RelatedRecord.prepared?` checks readiness for the model's current Rails pool without checking out a connection. For another role or shard, call `RelatedRecord.prepare!` at startup while that role and shard are active; with `skip_boot`, use `prepare!(db)` after the schema is available. On an unprepared pool the projector does not prepare itself on demand. Pool readiness does not check which database a row was read from. Use a string model name so the SQL checker can load the declaration without loading the model.
+
+Like Ruby's `Hash#transform_values!`, it may leave earlier values converted if a later row or callback raises; discard the result on failure. Records reflect the snapshot of the read connection, not the pool used for projection. Run `bundle exec ruby --yjit bench/row_projection.rb` to compare repeatedly projecting an already-read keyed hash with `row.to_h.stringify_keys`.
 
 ## Plans
 
