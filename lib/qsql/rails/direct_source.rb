@@ -45,8 +45,7 @@ module Qsql
       end
 
       def validate_allowed_writes!
-        @writes_validated = @allowed_writes.empty?
-        return if @writes_validated
+        return if @allowed_writes.empty?
 
         queries = Qsql::LOCK.synchronize do
           Qsql.queries.each_with_object({}) do |query, named|
@@ -60,10 +59,10 @@ module Qsql
           problem = allowed_write_problem(label, queries)
           "  #{label.inspect}: #{problem}" if problem
         end
-        if bad.any?
+        @writes_validated = bad.empty?
+        unless @writes_validated
           raise DefinitionError, "Invalid config.qsql.allowed_writes; list exact labels of write queries or variants:\n#{bad.join("\n")}"
         end
-        @writes_validated = true
         nil
       end
 
@@ -102,13 +101,12 @@ module Qsql
 
         # Snapshot the caller's labels: later mutation cannot widen a live lease.
         labels.map do |label|
-          label = -label if String === label
-          validate_write_label!(label)
+          -validate_write_label!(label)
         end.freeze
       end
 
       def validate_write_label!(label)
-        unless String === label && @allowed_writes.include?(label)
+        unless label.instance_of?(String) && @allowed_writes.include?(label)
           raise ArgumentError, "allowed_writes: #{label.inspect} is not in config.qsql.allowed_writes; use an exact validated write label"
         end
         label

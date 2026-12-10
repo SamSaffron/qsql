@@ -196,6 +196,10 @@ class QsqlRailsTest < Minitest::Test
         assert_raises(ArgumentError) do
           sidecar.with(allowed_writes: [ItemQueries::First.label].freeze) { flunk "granted an unlisted label" }
         end
+        malicious = Class.new(String) { def ==(_other) = true }.new(insert.label)
+        assert_raises(ArgumentError) do
+          sidecar.with(allowed_writes: [malicious]) { flunk "granted a string subclass" }
+        end
         sidecar.with(allowed_writes: insert_grants) do |writer|
           assert_same reader, writer
           sidecar.with(allowed_writes: mutable_label_grants) do |nested|
