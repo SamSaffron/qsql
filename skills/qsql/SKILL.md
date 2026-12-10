@@ -39,6 +39,10 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 
 `has_many` children must be read queries. `.with(:tags, :posts)` reads the parents first, then batches the two children. Use `Qsql.subscribe(:pipeline)` for execution batch counts.
 
+## Project rows without moving a read
+
+For an `.index_by` query, declare `RelatedRecord = Qsql::Rails.project(Related, "Status")`. Keep the read in place: `RelatedRecord.transform_values!(Related.call(db, ids:))`. It replaces typed values in place, keeps the keys, and rejects untyped values or rows from another query. It does not load associations. Select the complete model at its original types; use `columns: { id: :status_id }` for aliases. The Railtie prepares metadata at boot/reload. For other roles/shards, prepare at startup in the corresponding `connected_to` block (`prepare!(db)` with `skip_boot`). `prepared?` is a pool readiness check without a checkout; `transform_values!` never prepares or queries on demand. Active Record instantiation callbacks still run.
+
 ## Verify
 
 - Run `qsql check --strict --json PATH`, or `QSQL_CHECK_STRICT=1 bin/rake qsql:check:json` in Rails. Strict mode fails on empty or incomplete coverage, not on a sequential-scan warning. If the variant cap is too small, set `QSQL_MAX_VARIANTS` explicitly.

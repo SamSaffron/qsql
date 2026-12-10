@@ -475,6 +475,30 @@ Targets must be direct, non-polymorphic associations on the same Rails pool; the
 
 The Railtie warms metadata for declared models and already-loaded STI subclasses at boot and reload on the current Rails role and shard. Pass model names as strings so `qsql:check` can inspect the SQL without loading model classes. For other roles or shards, call `TopicQueries::WithPosts.prepare!` at startup inside the matching `connected_to` block. With `skip_boot`, use `prepare!(db)` after the schema is available. Calls on an unwarmed pool raise instead of opening a Rails connection for metadata. Run `bundle exec ruby --yjit bench/hydration.rb` to compare the declarative and hand-wired forms.
 
+### Project already-read typed rows into Rails records
+
+Use `Qsql::Rails.project` when you want to instantiate records from a query without changing where the read happens or how its results are keyed:
+
+```ruby
+module StatusQueries
+  extend Qsql::Queries
+
+  Related = many("SELECT statuses.* FROM statuses WHERE id = ANY(:ids)").index_by(:id)
+  RelatedRecord = Qsql::Rails.project(Related, "Status")
+end
+
+Qsql.with do |db|
+  related = StatusQueries::Related.call(db, ids: [1, 2])
+  StatusQueries::RelatedRecord.transform_values!(related)
+end
+```
+
+`project` accepts an `.index_by` query. `transform_values!` replaces the typed rows in its result in place, preserving the hash and its keys. It rejects non-row values and rows from other queries; variants of the declared query share its row class. Empty results are returned unchanged. The projector uses `hydrate`'s complete-column, PostgreSQL type, and required-value checks, including `columns: { id: :status_id }` for a SELECT alias. It ignores extra selected columns and does not load associations. It resolves the Rails pool once for the batch, without a connection checkout, SQL, or column metadata lookup. Normal Active Record instantiation callbacks can still issue their own SQL.
+
+The Railtie prepares projections at boot and reload, like `hydrate`. `RelatedRecord.prepared?` checks readiness for the model's current Rails pool without checking out a connection. For another role or shard, call `RelatedRecord.prepare!` at startup while that role and shard are active; with `skip_boot`, use `prepare!(db)` after the schema is available. On an unprepared pool the projector does not prepare itself on demand. Pool readiness does not check which database a row was read from. Use a string model name so the SQL checker can load the declaration without loading the model.
+
+Run `bundle exec ruby --yjit bench/row_projection.rb` to compare repeatedly projecting an already-read keyed hash with `row.to_h.stringify_keys`.
+
 ## Plans
 
 By default a statement is prepared once per connection, and PostgreSQL may reuse one plan for every call. When the best plan depends on the values, say so, and that query is parsed and planned on every call instead:
