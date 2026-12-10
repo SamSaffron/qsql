@@ -45,7 +45,10 @@ module Qsql
       end
 
       def validate_allowed_writes!
-        return if @allowed_writes.empty?
+        if @allowed_writes.empty?
+          @writes_validated = true
+          return
+        end
 
         queries = Qsql::LOCK.synchronize do
           Qsql.queries.each_with_object({}) do |query, named|
