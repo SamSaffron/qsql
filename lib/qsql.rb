@@ -42,10 +42,19 @@ module Qsql
       LOCK.synchronize do
         named = @queries.select { |query| query.name rescue false }
         @queries = @queries - named + named.reverse.uniq(&:name).reverse
+        @queries.dup.freeze
       end
     end
 
     def register(query) = LOCK.synchronize { @queries << query }
+
+    def unregister(&block)
+      LOCK.synchronize { @queries.delete_if(&block) }
+    end
+
+    def replace_queries(list)
+      LOCK.synchronize { @queries = list.dup }
+    end
 
     # Wrap a PG::Connection. Returns the same Qsql::DB for the same connection.
     def connect(pg, prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)

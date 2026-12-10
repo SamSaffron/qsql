@@ -22,7 +22,7 @@ class AuditCliTest < QsqlTest
   end
 
   def test_checks_use_declaration_paths_not_the_registry_or_current_directory
-    before = Qsql.queries.dup
+    before = Qsql.queries
     Dir.mktmpdir do |root|
       Dir.mkdir(File.join(root, "a"))
       Dir.mkdir(File.join(root, "b"))
@@ -63,7 +63,7 @@ class AuditCliTest < QsqlTest
       end
     end
   ensure
-    Qsql.queries.replace(before)
+    Qsql.replace_queries(before)
     %i[AuditA AuditB].each { |name| Object.send(:remove_const, name) if Object.const_defined?(name, false) }
   end
 
@@ -506,5 +506,105 @@ class AuditCliTest < QsqlTest
     result = JSON.parse(Qsql::Check.json(Qsql::Check.run(db, [q::Broken]))).first
     assert_equal "fail", result.fetch("status")
     assert_includes result.fetch("sql"), "WHERE $1::int > 0"
+  end
+
+  def test_show_inspects_row_projection_with_and_without_database
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "projection_queries.rb")
+      File.write(file, <<~RUBY)
+        require "qsql"
+        module ProjectionAudit
+          extend Qsql::Queries
+          autoload :Item, #{File.expand_path("test/fixtures/model_must_not_load").inspect}
+          Related = many("SELECT :id::int AS item_key").index_by(:item_key)
+          Records = Qsql::Rails.project(Related, "ProjectionAudit::Item", columns: { id: :item_key })
+        end
+      RUBY
+
+      code, out = cli("show", "ProjectionAudit::Records", file)
+      assert_equal 0, code, out
+      assert_equal [
+        "projection ProjectionAudit::Records model=ProjectionAudit::Item",
+        "columns (model -> row): #{{ id: :item_key }.inspect}",
+        ""
+      ], out.lines.first(3).map(&:chomp)
+      assert_includes out, "SELECT $1::int AS item_key"
+      assert_includes out, "Class.new(Qsql::Row)"
+
+      code, sql_only = cli("show", "ProjectionAudit::Records", "--sql-only", file,
+        "DATABASE_URL" => "host=/no-qsql-audit-socket")
+      assert_equal 0, code, sql_only
+      assert_equal out.lines.first(3), sql_only.lines.first(3)
+      assert_includes sql_only, "/* ProjectionAudit::Related */ SELECT $1::int AS item_key"
+      assert_includes sql_only, "binds: :id -> $1"
+      refute_includes sql_only, "Class.new(Qsql::Row)"
+
+      code, bad = cli("show", "ProjectionAudit::Records[x]", "--sql-only", file,
+        "DATABASE_URL" => "host=/no-qsql-audit-socket")
+      assert_equal 1, code
+      assert_includes bad, "ProjectionAudit::Records is a qsql projection and does not support [part,...]"
+    end
+  end
+
+  def test_check_explain_handles_explain_offset_nil_primary_and_eof_position
+    fake_res = Struct.new(:fields) { def error_field(k) = fields[k] }
+    fake_err = Struct.new(:result, :message)
+    sql = "/* Q */ SELECT 1\nFROM users\nWHERE id = 1\n"
+
+    # EXPLAIN prefix offset points to line 0 (SELECT 1), not a shifted line
+    pos = Qsql::Schema::EXPLAIN_PREFIX.length + "/* Q */ SELECT ".length + 1
+    err = fake_err.new(
+      fake_res.new({ PG::Result::PG_DIAG_MESSAGE_PRIMARY => "bad expr", PG::Result::PG_DIAG_STATEMENT_POSITION => pos.to_s }),
+      "bad expr"
+    )
+    explained = Qsql::Check.explain(sql, err, offset: Qsql::Schema::EXPLAIN_PREFIX.length)
+    assert_equal "bad expr\n       SELECT 1", explained
+
+    # Position past trailing newline (EOF) must not raise NoMethodError
+    eof_err = fake_err.new(
+      fake_res.new({ PG::Result::PG_DIAG_MESSAGE_PRIMARY => "syntax error at end", PG::Result::PG_DIAG_STATEMENT_POSITION => (sql.length + 1).to_s }),
+      "syntax error at end"
+    )
+    assert_equal "syntax error at end", Qsql::Check.explain(sql, eof_err)
+
+    # Nil PG_DIAG_MESSAGE_PRIMARY falls back to error.message
+    nil_primary = fake_err.new(fake_res.new({}), "fallback primary\ndetail line")
+    assert_equal "fallback primary", Qsql::Check.explain(sql, nil_primary)
+
+    # Exercise both Check's EXPLAIN offset and Schema.outer_joined_tables's @qsql_sql_offset end-to-end
+    q = queries do
+      const_set(:PlainPlan, value("SELECT id\nFROM users\nWHERE id = 1\n"))
+      const_set(:OuterPlan, many("SELECT u.id,\n  t.title\nFROM users u\nLEFT JOIN topics t ON t.user_id = u.id\n"))
+    end
+    orig_catalog = db.method(:catalog)
+    raise_explain_error = lambda do |target_fragment|
+      db.define_singleton_method(:catalog) do |query_sql, *args|
+        if query_sql.start_with?(Qsql::Schema::EXPLAIN_PREFIX)
+          pos = query_sql.index(target_fragment) + 1
+          res = fake_res.new({
+            PG::Result::PG_DIAG_MESSAGE_PRIMARY => "planner error",
+            PG::Result::PG_DIAG_STATEMENT_POSITION => pos.to_s,
+            PG::Result::PG_DIAG_SQLSTATE => "42000"
+          })
+          err = PG::Error.new("planner error")
+          err.define_singleton_method(:result) { res }
+          raise err
+        end
+        orig_catalog.call(query_sql, *args)
+      end
+    end
+    begin
+      raise_explain_error.call("SELECT id")
+      plain = Qsql::Check.run(db, [q::PlainPlan]).first
+      assert_equal :fail, plain.status
+      assert_equal "planner error\n       SELECT id", plain.message
+
+      raise_explain_error.call("t.title")
+      outer = Qsql::Check.run(db, [q::OuterPlan]).first
+      assert_equal :fail, outer.status
+      assert_equal "planner error\n       t.title", outer.message
+    ensure
+      db.singleton_class.send(:remove_method, :catalog) if db.singleton_class.method_defined?(:catalog, false)
+    end
   end
 end

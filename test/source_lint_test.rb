@@ -67,7 +67,66 @@ class SourceLintTest < Minitest::Test
         module Nested
           value("#{part}")
         end
+        StaticConcat = many("SELECT 1 " + "AS id")
+        ConstConcat = many(SQL + SQL)
+        StaticSquish = many(<<~SQL.squish)
+          SELECT :id::int AS id
+        SQL
+        StaticFormat = many(format("SELECT 1"))
       end
     RUBY
+  end
+
+  def test_reports_dynamic_string_construction_explicit_receivers_and_reopened_modules
+    results = lint(<<~'RUBY')
+      module DynamicQueries
+        extend Qsql::Queries
+        A = many("SELECT * FROM users WHERE id = " + uid)
+        B = many("SELECT * FROM users WHERE id = %s" % uid)
+        C = many(format("SELECT * FROM %s", tbl))
+        D = many(Kernel.sprintf("SELECT * FROM %s", tbl))
+        E = many("SELECT * FROM " << tbl)
+        F = many("SELECT * FROM ".concat(tbl))
+        G = DynamicQueries.many("SELECT * FROM #{tbl}")
+        H = many("SELECT #{x} " + "AS id")
+        Base = many("SELECT 1 /*f*/")
+        (1..2).each do |n|
+          DynamicQueries.const_set("N#{n}", DynamicQueries.one("SELECT #{n}"))
+        end
+        Squished = many(<<~SQL.squish)
+          SELECT * FROM users WHERE id = #{uid}
+        SQL
+        Frozen = one("SELECT #{uid}".freeze)
+        Chained = many(("SELECT * FROM " + tbl).strip)
+      end
+      DynamicQueries::Base.optional(:f, "WHERE id = #{uid}")
+      module DynamicQueries
+        Reopened = many("SELECT * FROM #{tbl}")
+      end
+      module ExternalExtend; end
+      ExternalExtend.extend(Qsql::Queries)
+      ExternalExtend.value("SELECT #{x}")
+    RUBY
+    sites = results.map do |result|
+      [result.location.split(":").last.to_i, result.message[/\A([^;]+) in qsql (\w+) SQL/, 1], result.message[/qsql (\w+) SQL/, 1]]
+    end
+    assert_equal [
+      [3, "Dynamic string construction", "many"],
+      [4, "Dynamic string construction", "many"],
+      [5, "Dynamic string construction", "many"],
+      [6, "Dynamic string construction", "many"],
+      [7, "Dynamic string construction", "many"],
+      [8, "Dynamic string construction", "many"],
+      [9, "Ruby interpolation", "many"],
+      [10, "Ruby interpolation", "many"],
+      [13, "Ruby interpolation", "one"],
+      [16, "Ruby interpolation", "many"],
+      [18, "Ruby interpolation", "one"],
+      [19, "Dynamic string construction", "many"],
+      [21, "Ruby interpolation", "optional"],
+      [23, "Ruby interpolation", "many"],
+      [27, "Ruby interpolation", "value"]
+    ], sites
+    assert results.all? { |result| result.status == :fail }
   end
 end

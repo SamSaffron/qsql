@@ -7,7 +7,7 @@ require "qsql/rails/hydration"
 
 class QsqlRailsRowProjectionTest < Minitest::Test
   def setup
-    @original_queries = Qsql.queries.dup
+    @original_queries = Qsql.queries
     @schema = "qsql_row_projection_#{Process.pid}_#{object_id}"
     @pg = PG.connect(*[ENV["DATABASE_URL"]].compact)
     @pg.exec(<<~SQL).clear
@@ -30,7 +30,7 @@ class QsqlRailsRowProjectionTest < Minitest::Test
   end
 
   def teardown
-    Qsql.queries.replace(@original_queries)
+    Qsql.replace_queries(@original_queries)
     if @reading_pool
       @owner.connection_handler.remove_connection_pool(@owner.connection_specification_name, role: :reading, shard: :default)
     end
@@ -191,11 +191,11 @@ class QsqlRailsRowProjectionTest < Minitest::Test
   end
 
   def boot_queries
-    existing = Qsql.queries.dup
-    Qsql.queries.replace(existing - @original_queries)
+    existing = Qsql.queries
+    Qsql.replace_queries(existing - @original_queries)
     Qsql.boot!(@db)
     Qsql::Rails.prepare_hydrations!
   ensure
-    Qsql.queries.replace(existing)
+    Qsql.replace_queries(existing)
   end
 end

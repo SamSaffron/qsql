@@ -18,4 +18,47 @@ class TransactionTest < QsqlTest
     assert_equal before, Forum::UserById.call(db, id: 1).name
     assert_equal :committed, db.transaction { :committed }
   end
+
+  def test_transaction_cannot_start_inside_pipeline
+    before = Forum::UserById.call(db, id: 1).name
+    error = assert_raises(Qsql::Error) do
+      db.pipeline do |p|
+        db.transaction do
+          p.call(Forum::RenameUser, id: 1, name: "outside tx")
+        end
+      end
+    end
+    assert_includes error.message, "inside db.pipeline"
+    assert_equal PG::PQTRANS_IDLE, db.pg.transaction_status
+    assert_equal before, Forum::UserById.call(db, id: 1).name
+  end
+
+  def test_transaction_preserves_block_error_and_retires_when_rollback_fails
+    conn = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
+    orig_exec = conn.pg.method(:exec)
+    conn.pg.define_singleton_method(:exec) do |sql, *args, &blk|
+      raise PG::ConnectionBad, "rollback failed" if sql == "ROLLBACK"
+      orig_exec.call(sql, *args, &blk)
+    end
+    error = assert_raises(RuntimeError) do
+      conn.transaction { raise "original block error" }
+    end
+    assert_equal "original block error", error.message
+    assert conn.pg.finished?
+  ensure
+    conn&.pg&.finish unless conn&.pg&.finished?
+  end
+
+  def test_transaction_retires_on_fatal_commit_error
+    conn = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
+    orig_exec = conn.pg.method(:exec)
+    conn.pg.define_singleton_method(:exec) do |sql, *args, &blk|
+      raise PG::ConnectionBad, "commit lost connection" if sql == "COMMIT"
+      orig_exec.call(sql, *args, &blk)
+    end
+    assert_raises(PG::ConnectionBad) { conn.transaction { :ok } }
+    assert conn.pg.finished?
+  ensure
+    conn&.pg&.finish unless conn&.pg&.finished?
+  end
 end

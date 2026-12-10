@@ -160,7 +160,8 @@ module Qsql
             raise DefinitionError, "#{base} is a #{klass}, not a qsql query, plan or hydration"
           end
           if parts
-            raise DefinitionError, "#{base} is a qsql hydration and does not support [part,...]; show #{base} without brackets"
+            kind = target.qsql_hydration_details[:kind] == :projection ? "projection" : "hydration"
+            raise DefinitionError, "#{base} is a qsql #{kind} and does not support [part,...]; show #{base} without brackets"
           end
           unless registered_source?(target.qsql_hydration_details.fetch(:source))
             raise DefinitionError, "#{base} wraps an unregistered qsql query or plan; use a declared query or a plan built with .with(...)"
@@ -234,7 +235,8 @@ module Qsql
     end
 
     def self.show_hydration(db, name, out, details)
-      out.puts "hydration #{name} model=#{details.fetch(:model_name)}"
+      kind = details[:kind] == :projection ? "projection" : "hydration"
+      out.puts "#{kind} #{name} model=#{details.fetch(:model_name)}"
       columns = details.fetch(:columns)
       out.puts "columns (model -> row): #{columns.inspect}" if columns && !columns.empty?
       details.fetch(:associations).each do |qsql_name, (rails_name, aliases)|

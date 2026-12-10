@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Tighten SQL write classification (`SQL.write_reason`) to treat `PREPARE`, `SET`, `RESET`, `DISCARD`, `LISTEN`, `UNLISTEN`, `EXPLAIN ANALYZE`, holdable `DECLARE ... WITH HOLD`, and transaction-control commands as writes while eliminating false positives on unreserved identifiers (`update`, `delete`, `insert`, `merge`), `:bind` names, and `substring(... FOR ...)` / `overlay(... FOR ...)`.
+- Guard `db.transaction` and `Qsql.source.transaction` against starting inside `db.pipeline`; harden `db.transaction` rollback/fatal cleanup and `db.describe` exception cleanup.
+- Enforce `config.qsql.allowed_writes` boot/reload validation on global `:direct` sources as well as sidecars, add `DirectSource#disconnect!`, batch direct-pool session setup into one round trip, and reject non-PostgreSQL Active Record adapters in `Qsql::Rails::Source`.
+- Return a frozen snapshot from `Qsql.queries` (with `Qsql.unregister` and `Qsql.replace_queries` for registry management), synchronize `Qsql::Pool` connection tracking, refresh `Qsql::Types` for newly added database types, and publish frozen lock-free lookup caches.
+- Support `Qsql::Rails.project` constants in `qsql show` / `qsql show --sql-only`, read decoded ivars directly in `Qsql::Rails.instantiate`, and add `prepared?` to hydration plans.
+- Preserve `Qsql::NotLoaded` and missing-column diagnostics on rows with a `raise` column or unselected private `Kernel` method names (`format`, `select`, `open`); validate `fragment`, `optional`, `has_many`, and `skip_if_empty` definitions eagerly; exclude comments, strings, labels, and `left()`/`right()` from nullability scans; fix `EXPLAIN` position offsets in `Check.explain`; and expand `qsql check --lint` for `+`, `%`, `format`/`sprintf`, `<<`/`.concat`, chained string calls, explicit query-module receivers, and reopened modules.
 - Add `qsql show --sql-only` for exact SQL and bind names without a database, and opt-in `qsql check --lint` (`QSQL_CHECK_LINT=1` in Rails) for directly interpolated SQL declarations.
 - Audits check bind types as well as result types on the target connection and reuse the initial Describe for cold queries. Association plans reject incompatible key and forwarded bind types at compile time.
 - Duplicate fragment and optional-part names report both definition sites. Integer bind errors name the query variant and definition without logging supplied values.

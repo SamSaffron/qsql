@@ -40,6 +40,7 @@ module Qsql
       query = statement.query
       result = Result.new("(unnamed)", query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
       result.name = statement.label
+      explain_offset = 0
       verify_signature!(db, statement)
       result.keyed, result.skip_if_empty = query.keyed, query.empty_bind
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
@@ -57,7 +58,9 @@ module Qsql
         result.message = "described, not planned (utility statement)"
         return result
       end
-      plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{statement.sql}")[0][0])[0]["Plan"]
+      explain_offset = Schema::EXPLAIN_PREFIX.length
+      plan = JSON.parse(db.catalog("#{Schema::EXPLAIN_PREFIX}#{statement.sql}")[0][0])[0]["Plan"]
+      explain_offset = 0
       result.planned = true
       result.cost = plan["Total Cost"]
       # A custom_plan query is planned with real values on each call, so its generic plan says little.
@@ -69,7 +72,8 @@ module Qsql
       end
       result
     rescue PG::Error => e
-      result.status, result.message = :fail, explain(statement.sql, e)
+      offset = explain_offset.nonzero? || e.instance_variable_get(:@qsql_sql_offset).to_i
+      result.status, result.message = :fail, explain(statement.sql, e, offset:)
       result.sql = statement.sql
       result.sqlstate = e.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
       result
@@ -131,15 +135,22 @@ module Qsql
     end
 
     # PostgreSQL's message, its hint, and the SQL line it points at.
-    def self.explain(sql, error)
-      result = error.result or return error.message.lines.first.strip
-      message = result.error_field(PG::Result::PG_DIAG_MESSAGE_PRIMARY)
+    def self.explain(sql, error, offset: 0)
+      result = error.result
+      return error.message.lines.first.to_s.strip if !result || (result.respond_to?(:cleared?) && result.cleared?)
+      message = result.error_field(PG::Result::PG_DIAG_MESSAGE_PRIMARY) || error.message.lines.first.to_s.strip
       hint = result.error_field(PG::Result::PG_DIAG_MESSAGE_HINT)
       position = result.error_field(PG::Result::PG_DIAG_STATEMENT_POSITION)
-      line = sql[0, position.to_i - 1].count("\n") if sql && position
+      if sql && position
+        pos = position.to_i - offset
+        if pos.positive?
+          line = sql[0, pos - 1].count("\n")
+          source_line = sql.lines[line]
+        end
+      end
       text = +message
       text << ". #{hint}" if hint
-      text << "\n       #{sql.lines[line].sub(%r{\A/\* .*? \*/ }, '').strip}" if line
+      text << "\n       #{source_line.sub(%r{\A/\* .*? \*/ }, '').strip}" if source_line
       text
     end
 

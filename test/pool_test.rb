@@ -342,4 +342,19 @@ class PoolTest < Minitest::Test
       assert_equal [[backend.to_s]], p.with { |db| db.catalog("SELECT pg_backend_pid()") }
     end
   end
+
+  def test_concurrent_connects_and_disconnects_keep_connection_tracking_consistent
+    p = pool(size: 4, checkout_timeout: 2)
+    threads = 8.times.map do |i|
+      Thread.new do
+        5.times do |j|
+          p.with { |db| assert_equal [["1"]], db.catalog("SELECT 1") }
+          p.disconnect! if (i + j) % 4 == 0
+        end
+      end
+    end
+    threads.each(&:join)
+    p.disconnect!
+    assert_empty p.instance_variable_get(:@connections)
+  end
 end

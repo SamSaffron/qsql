@@ -28,13 +28,20 @@ module Qsql
     # Static SQL shared between queries. Reference it as {name}; it is inlined when the query is defined.
     def fragment(name, sql)
       location = caller_locations(1, 1).first
+      site = qsql_source_location(location)
+      unless (Symbol === name || String === name) && name.to_s.match?(/\A\w+\z/)
+        raise DefinitionError, "#{site}: fragment name #{name.inspect} must match /\\A\\w+\\z/"
+      end
       key = name.to_s
+      unless String === sql
+        raise DefinitionError, "#{site}: fragment {#{key}} SQL must be a String"
+      end
       locations = (@q_fragment_locations ||= {})
       if (previous = locations[key])
-        raise DefinitionError, "#{qsql_source_location(location)}: fragment {#{key}} already declared at #{previous}; use a different name"
+        raise DefinitionError, "#{site}: fragment {#{key}} already declared at #{previous}; use a different name"
       end
       expanded = expand(sql.strip, location)
-      locations[key] = qsql_source_location(location)
+      locations[key] = site
       @q_fragments[key] = expanded
     end
 
@@ -42,6 +49,9 @@ module Qsql
 
     def define(arity, sql)
       location = caller_locations(2, 1).first
+      unless String === sql
+        raise DefinitionError, "#{qsql_source_location(location)}: SQL must be a String"
+      end
       query = Query.new(self, arity, expand(sql, location), location)
       Qsql.register(query)
       query

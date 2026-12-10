@@ -387,16 +387,49 @@ class ShapeTest < QsqlTest
     assert_nil w.(%(SELECT "delete" FROM t))
     assert_nil w.("SELECT updated_at, inserted FROM t")
     assert_nil w.("SELECT key, share FROM positions")
+    assert_nil w.("SELECT id, update, delete, insert, merge FROM permissions")
+    assert_nil w.("SELECT id, substring(name FROM 1 FOR share) FROM items")
+    assert_nil w.("SELECT id, overlay(name PLACING 'x' FROM 1 FOR update) FROM items")
+    assert_nil w.("SELECT id FROM items WHERE x = :update")
+    assert_nil w.("EXPLAIN SELECT analyze FROM t")
+    assert_nil w.("WITH update AS (SELECT 1) SELECT * FROM update")
+    assert_nil w.("WITH données AS (SELECT 1) SELECT * FROM données")
+    assert_nil w.("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SEARCH DEPTH FIRST BY n SET seq CYCLE n SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * FROM t")
+    assert_nil w.("DECLARE c CURSOR FOR SELECT id FROM t")
+    assert_nil w.("DECLARE c SCROLL BINARY INSENSITIVE CURSOR WITHOUT HOLD FOR SELECT id FROM t")
+    assert_nil w.("DECLARE c INSENSITIVE NO SCROLL CURSOR WITHOUT HOLD FOR SELECT id FROM t")
     assert_equal "FOR SHARE", w.("SELECT id FROM topics FOR SHARE")
+    assert_equal "FOR SHARE", w.("SELECT id FROM topics FOR KEY SHARE")
+    assert_equal "FOR SHARE", w.("SELECT id, substring(name FROM 1 FOR (SELECT n FROM t FOR SHARE)) FROM items")
+    assert_equal "FOR SHARE", w.("(SELECT 1) UNION (SELECT 2) FOR SHARE")
     assert_equal "SELECT INTO", w.("SELECT id INTO TEMP topic_copy FROM topics")
+    assert_equal "SELECT INTO", w.("SELECT t.* INTO TEMP copy FROM t")
+    assert_equal "SELECT INTO", w.("SELECT (t).* INTO x FROM t")
     assert_equal "EXECUTE", w.("EXECUTE saved_statement")
     assert_equal "UPDATE", w.("UPDATE users SET name = $1 RETURNING id")
     assert_equal "INSERT", w.("  INSERT INTO t VALUES (1)")
     assert_equal "DELETE", w.("WITH gone AS (DELETE FROM t RETURNING id) SELECT count(*) FROM gone")
+    assert_equal "UPDATE", w.("WITH x AS (SELECT 1) UPDATE t SET a = 1 FROM x")
     assert_equal "UPDATE", w.("SELECT id FROM topics FOR UPDATE SKIP LOCKED")
-    assert_equal "FOR SHARE", w.("SELECT id FROM topics FOR KEY SHARE")
+    assert_equal "UPDATE", w.("SELECT id FROM topics FOR NO KEY UPDATE")
+    assert_equal "UPDATE", w.("SELECT * FROM t WHERE id = 1. FOR UPDATE")
+    assert_equal "UPDATE", w.("SELECT * FROM t WHERE id = .5 FOR UPDATE")
+    assert_equal "UPDATE", w.("DECLARE c CURSOR FOR SELECT * FROM t FOR UPDATE")
+    assert_equal "DECLARE", w.("DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t")
     assert_equal "TRUNCATE", w.("TRUNCATE t")
     assert_equal "UPDATE", w.("EXPLAIN ANALYZE UPDATE t SET a = 1")
+    assert_equal "EXPLAIN ANALYZE", w.("EXPLAIN (ANALYZE) SELECT volatile_fn()")
+    assert_equal "EXPLAIN ANALYZE", w.("EXPLAIN (ANALYSE) SELECT volatile_fn()")
+    assert_equal "EXPLAIN ANALYZE", w.("EXPLAIN ANALYZE SELECT 1")
+    assert_equal "EXPLAIN ANALYZE", w.("EXPLAIN ANALYSE SELECT 1")
+    assert_equal "PREPARE", w.("PREPARE p AS DROP TABLE users")
+    assert_equal "SET", w.("SET ROLE postgres")
+    assert_equal "SET", w.("SET default_transaction_read_only = off")
+    assert_equal "RESET", w.("RESET ROLE")
+    assert_equal "DISCARD", w.("DISCARD ALL")
+    assert_equal "LISTEN", w.("LISTEN events")
+    assert_equal "UNLISTEN", w.("UNLISTEN *")
+    assert_equal "DROP", w.("SELECT 1; DROP TABLE users")
     q = queries { const_set(:Rename, one("UPDATE users SET name = name WHERE id = :id RETURNING id")) }
     assert q::Rename.compile!(db).write?
     refute Forum::UserById.compile!(db).write?
@@ -488,6 +521,88 @@ class SchemaTest < QsqlTest
     db.pg.exec("DROP TABLE IF EXISTS events; CREATE TABLE events (id integer NOT NULL, user_id integer NOT NULL) PARTITION BY RANGE (id);
                 CREATE TABLE events_1 PARTITION OF events FOR VALUES FROM (0) TO (100)")
     assert_equal [false, true], columns("SELECT u.id, e.user_id FROM users u LEFT JOIN events e ON e.user_id = u.id").values.map(&:last)
+  end
+
+  def test_nullability_ignores_comments_literals_labels_and_left_function
+    before = Qsql.queries
+    mod = Object.const_set(:Cube, Module.new { extend Qsql::Queries })
+    mod.module_eval do
+      const_set(:ById, one("SELECT id, username, left(username, 4) AS preview, 'rollup' AS kind -- cube\nFROM users WHERE id = :id"))
+    end
+    explains = 0
+    catalog = db.method(:catalog)
+    db.define_singleton_method(:catalog) do |sql, *args|
+      explains += 1 if sql.start_with?("EXPLAIN")
+      catalog.call(sql, *args)
+    end
+    mod::ById.compile!(db)
+    assert_equal 0, explains
+    nullability = mod::ById.columns.to_h { |col| [col.name, col.nullable] }
+    assert_equal({ "id" => false, "username" => false, "preview" => true, "kind" => true }, nullability)
+  ensure
+    db.singleton_class.send(:remove_method, :catalog) if db.singleton_class.method_defined?(:catalog, false)
+    Object.send(:remove_const, :Cube) if Object.const_defined?(:Cube, false)
+    Qsql.replace_queries(before) if before
+  end
+
+  def test_row_private_kernel_methods_and_raise_column_preserve_errors
+    helper = Module.new do
+      private def included_secret = :hidden
+    end
+    q = queries do
+      const_set(:Child, many("SELECT unnest(:ids::int[]) AS id"))
+      const_set(:WithRaise, one("SELECT 1 AS id, 2 AS raise").has_many(:tags, self::Child, foreign_key: :id).row do
+        include helper
+        private def row_secret = :secret
+        protected def row_protected = :prot
+      end)
+    end
+    row = q::WithRaise.call(db)
+    assert_equal 2, row.raise
+    assert_raises(Qsql::NotLoaded) { row.tags }
+    %i[missing format select open].each do |name|
+      error = assert_raises(NoMethodError) { row.public_send(name) }
+      assert_includes error.message, "has no column '#{name}'"
+      assert_includes error.message, "Add it to the SELECT at"
+    end
+    assert_match(/private method 'row_secret'/, assert_raises(NoMethodError) { row.row_secret }.message)
+    assert_match(/private method 'included_secret'/, assert_raises(NoMethodError) { row.included_secret }.message)
+    assert_match(/protected method 'row_protected'/, assert_raises(NoMethodError) { row.row_protected }.message)
+  end
+
+  def test_definition_validations_reject_bad_names_duplicates_and_children
+    assert_raises(Qsql::DefinitionError) { queries { fragment :"bad-name", "1 = 1" } }
+    assert_raises(Qsql::DefinitionError) { queries { fragment :good, 123 } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Bad, many(123)) } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id /*m*/")).optional(:"a,b", m: "AND true") } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id /*m*/")).optional(:"*/; DROP TABLE users; --", m: "AND true") } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id /*m*/")).optional(:empty, {}) } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id /*m*/")).optional(:bad_val, 123) } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id /*m*/")).optional(:bad_marker, "m*/" => "AND true") } }
+    assert_raises(Qsql::DefinitionError) { queries { const_set(:Q, many("SELECT 1 AS id")).has_many(:tags, "not a statement", foreign_key: :id) } }
+
+    error = assert_raises(Qsql::DefinitionError) do
+      queries do
+        const_set(:Child, many("SELECT unnest(:ids::int[]) AS id"))
+        const_set(:Q, many("SELECT 1 AS id")).has_many(:tags, self::Child, foreign_key: :id).has_many(:tags, self::Child, foreign_key: :id)
+      end
+    end
+    assert_includes error.message, "association :tags already declared at"
+
+    error = assert_raises(Qsql::DefinitionError) do
+      queries { const_set(:Q, many("SELECT 1 AS id WHERE 1 = ANY(:a) AND 1 = ANY(:b)")).skip_if_empty(:a).skip_if_empty(:b) }
+    end
+    assert_includes error.message, "already skipping on empty :a"
+
+    q = queries do
+      const_set(:Child, many("SELECT unnest(:ids::int[]) AS id"))
+      const_set(:Q, many("SELECT 1 AS id")).has_many("tags", self::Child, foreign_key: :id)
+    end
+    assert_equal [1], q::Q.with(:tags).call(db).first.tags.map(&:id)
+  end
+
+  def test_queries_returns_frozen_snapshot
+    assert_predicate Qsql.queries, :frozen?
   end
 
   def test_binds_cannot_be_ruby_keywords
@@ -642,10 +757,54 @@ class ConnectionTest < QsqlTest
     assert_raises(PG::UndefinedColumn) { db.describe("SELECT nope FROM users") }
     described = db.describe("SELECT id FROM users WHERE id = $1")
     assert_equal [1, 1, PG::PQTRANS_IDLE], [described.nfields, described.nparams, db.pg.transaction_status]
+  ensure
+    described&.clear
+  end
+
+  def test_describe_retires_connection_and_clears_results_on_non_pg_exception
+    fresh = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
+    interrupt = Class.new(Exception)
+    results_seen = []
+    get_result = fresh.pg.method(:get_result)
+    fresh.pg.define_singleton_method(:get_result) do
+      raise interrupt, "interrupted mid-describe" if results_seen.size == 1
+      res = get_result.call
+      results_seen << res if res
+      res
+    end
+    assert_raises(interrupt) { fresh.describe("SELECT 1 AS id") }
+    assert fresh.pg.finished?
+    assert_equal 1, results_seen.size
+    assert results_seen.all?(&:cleared?)
+  ensure
+    fresh&.pg&.finish unless fresh&.pg&.finished?
+  end
+
+  def test_types_refresh_for_newly_created_enum_arrays_and_invalidate_without_sql_on_reset
+    enum_name = "qsql_fresh_enum_#{Process.pid}_#{object_id}"
+    conn = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
+    conn.pg.exec("CREATE TYPE #{enum_name} AS ENUM ('alpha', 'beta')").clear
+    q = queries do
+      const_set(:ByEnum, many("SELECT unnest(:vals::#{enum_name}[]) AS val").skip_if_empty(:vals))
+    end
+    assert_equal %w[alpha beta], q::ByEnum.call(conn, vals: %w[alpha beta]).map(&:val)
+    assert_equal [], q::ByEnum.call(conn, vals: [])
+
+    exec_calls = 0
+    orig_exec = conn.pg.method(:exec)
+    conn.pg.define_singleton_method(:exec) do |*args, &blk|
+      exec_calls += 1
+      orig_exec.call(*args, &blk)
+    end
+    conn.session_reset!
+    assert_equal 0, exec_calls, "session_reset! must not issue SQL"
+  ensure
+    conn&.pg&.finish unless conn&.pg&.finished?
+    db.pg.exec("DROP TYPE IF EXISTS #{enum_name} CASCADE").clear
   end
 
   def test_reloaded_queries_replace_the_old_definition_and_reuse_the_prepared_statement
-    before = Qsql.queries.dup
+    before = Qsql.queries
     reload = lambda do
       Object.send(:remove_const, :Reloadable) if Object.const_defined?(:Reloadable)
       Object.const_set(:Reloadable, Module.new { extend Qsql::Queries }).module_eval { const_set(:Tags, value("SELECT count(*) FROM tags")) }
@@ -657,7 +816,7 @@ class ConnectionTest < QsqlTest
     db.transaction { assert_equal 3, Reloadable::Tags.call(db) }
   ensure
     Object.send(:remove_const, :Reloadable)
-    Qsql.instance_variable_set(:@queries, before)
+    Qsql.replace_queries(before)
   end
 end
 

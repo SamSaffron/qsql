@@ -12,10 +12,9 @@ module Qsql
       shape = row.class.column_types if row.is_a?(Row)
       raise ArgumentError, "expected a qsql row from a one or many query" unless shape
 
-      values = row.to_h
       attributes = {}
       each_hydration_column(model, shape, columns) do |name, source, required, column|
-        value = values.fetch(source.to_sym)
+        value = row.instance_variable_get(:"@#{source}")
         if required && value.nil?
           raise ArgumentError, "#{model.name}##{name}: row column #{source.inspect} must not be NULL"
         end
@@ -187,6 +186,12 @@ module Qsql
         @statement.register_hydration(self)
       end
 
+      # CLI audit metadata only: do not resolve the model name or prepare a projection.
+      def qsql_hydration_details
+        model_name = Class === @model_reference ? @model_reference.name : @model_reference
+        { kind: :projection, source: @statement, model_name:, columns: @columns, associations: {}.freeze }
+      end
+
       def prepare!(db = nil)
         @statement.compile!(db) if db
         @statement.fail!("compile the query or pass a qsql database to prepare!(db)") unless @statement.compiled?
@@ -293,6 +298,18 @@ module Qsql
         self
       rescue ArgumentError => error
         @statement.fail!(error.message)
+      end
+
+      def prepared?
+        model, by_pool = @prepared
+        return false unless by_pool
+        pool = model.connection_pool
+        prepared = by_pool[pool]
+        return false unless prepared
+        _, edges = prepared
+        edges.all? { |edge| edge.projection.model.connection_pool.equal?(pool) }
+      rescue ActiveRecord::ConnectionNotEstablished
+        false
       end
 
       def call(...)

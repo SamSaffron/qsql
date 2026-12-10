@@ -370,6 +370,33 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_global_direct_refuses_writes_after_failed_reload_validation
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_ALLOW_WRITE" => "1", "QSQL_SKIP_BOOT" => "1"
+      Qsql.with { |db| assert_equal 1, ItemQueries::Insert.call(db, label: "valid write") }
+      File.write("app/queries/item_queries.rb", <<~QUERY)
+        module ItemQueries
+          extend Qsql::Queries
+          Insert = value("SELECT 1 AS n")
+        end
+      QUERY
+      error = assert_raises(Qsql::DefinitionError) { Rails.application.reloader.reload! }
+      assert_includes error.message, '"ItemQueries::Insert": not a write query'
+      refute Qsql.source.writes_validated?
+      # Restore Insert as a write without re-running validation; global direct must still refuse writes.
+      File.write("app/queries/item_queries.rb", <<~QUERY)
+        module ItemQueries
+          extend Qsql::Queries
+          Insert = exec("INSERT INTO widgets (label) VALUES (:label)")
+        end
+      QUERY
+      load "app/queries/item_queries.rb"
+      Qsql.with do |db|
+        err = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Insert.call(db, label: "unvalidated write") }
+        assert_includes err.message, "passes boot or reload validation"
+      end
+    RUBY
+  end
+
   def test_direct_pool_exhaustion_uses_rails_capacity_and_timeout
     boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
       Qsql.with do
@@ -1949,5 +1976,92 @@ class QsqlRailsTest < Minitest::Test
     assert_equal 1, status.exitstatus
     assert_includes stderr, "could not connect using the Rails database configuration"
     refute_includes stdout + stderr, secret
+  end
+
+  def test_direct_source_batches_session_settings_and_disconnects
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_SKIP_BOOT" => "1"
+      adapter_class = ActiveRecord::Base.connection_pool.db_config.adapter_class
+      setup_exec_params = 0
+      setup_resets = []
+      orig_new_client = adapter_class.method(:new_client)
+      adapter_class.define_singleton_method(:new_client) do |params|
+        pg = orig_new_client.call(params)
+        orig_exec_params = pg.method(:exec_params)
+        pg.define_singleton_method(:exec_params) do |sql, *rest, &blk|
+          setup_exec_params += 1 if sql.include?("set_config")
+          orig_exec_params.call(sql, *rest, &blk)
+        end
+        orig_exec = pg.method(:exec)
+        pg.define_singleton_method(:exec) do |sql, *rest, &blk|
+          setup_resets << sql if sql.start_with?("RESET ")
+          orig_exec.call(sql, *rest, &blk)
+        end
+        pg
+      end
+
+      orig_hash = ActiveRecord::Base.connection_pool.db_config.configuration_hash
+      ActiveRecord::Base.establish_connection(orig_hash.merge(variables: { "qsql.test_tag" => "batched", "work_mem" => :default }))
+
+      first_pg = nil
+      Qsql.with do |db|
+        first_pg = db.pg
+        assert_equal "batched", ItemQueries::Tag.call(db)
+        assert_equal "primary", ItemQueries::First.call(db)
+      end
+      assert_equal 1, setup_exec_params, "expected all set_config settings in one round trip"
+      assert_equal ['RESET "work_mem"'], setup_resets
+
+      # Grab the underlying pool before disconnect! to verify concurrent callers close on return.
+      old_pool = Qsql.source.instance_variable_get(:@pools).values.first.values.first.values.first
+      Qsql.source.disconnect!
+      assert first_pg.finished?
+
+      late_pg = nil
+      old_pool.with { |db| late_pg = db.pg }
+      assert late_pg.finished?, "retired pool must close connections on return instead of leaving them idle"
+
+      Qsql.with do |db|
+        refute_same first_pg, db.pg
+        assert_equal "primary", ItemQueries::First.call(db)
+      end
+    RUBY
+  end
+
+  def test_rails_source_transaction_cannot_start_inside_pipeline
+    boot <<~RUBY
+      Qsql.with do |db|
+        error = assert_raises(Qsql::Error) do
+          db.pipeline do |p|
+            Qsql.source.transaction do
+              p.call(ItemQueries::Insert, label: "outside tx")
+            end
+          end
+        end
+        assert_includes error.message, "inside db.pipeline"
+        assert_equal "1", db.catalog("SELECT COUNT(*) FROM widgets").dig(0, 0)
+      end
+    RUBY
+  end
+
+  def test_rails_source_rejects_non_postgresql_adapters
+    boot <<~RUBY
+      fake_adapter_class = Class.new do
+        def adapter_name = "SQLite"
+        def lock = @lock ||= Mutex.new
+      end
+      fake_adapter = fake_adapter_class.new
+      fake_owner = Class.new do
+        define_singleton_method(:lease_connection) { fake_adapter }
+        define_singleton_method(:with_connection) { |**, &blk| blk.call(fake_adapter) }
+      end
+
+      error = assert_raises(ArgumentError) { Qsql.source.with(connection_owner: fake_owner) { flunk } }
+      assert_includes error.message, "PostgreSQL"
+      assert_includes error.message, "SQLite"
+
+      error = assert_raises(ArgumentError) { Qsql.source.transaction(connection_owner: fake_owner) { flunk } }
+      assert_includes error.message, "PostgreSQL"
+      refute fake_adapter_class.ancestors.any? { |mod| mod.name&.include?("LifecycleHook") }
+    RUBY
   end
 end

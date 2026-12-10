@@ -35,7 +35,7 @@ module Qsql
     def initialize(query, parts)
       @query = query
       @parts = parts.freeze
-      @plans = {}
+      @plans = {}.freeze
     end
 
     def label = @label ||= (@parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]".freeze)
@@ -54,7 +54,7 @@ module Qsql
     attr_reader :hydrations
 
     def register_hydration(hydration)
-      LOCK.synchronize { (@hydrations ||= []) << hydration }
+      LOCK.synchronize { @hydrations = [*@hydrations, hydration].freeze }
     end
 
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
@@ -66,7 +66,13 @@ module Qsql
     # A load plan: this statement plus associations. Build it once and keep it in a constant.
     def with(*names)
       names = names.uniq
-      @plans[names] || LOCK.synchronize { @plans[names] ||= Plan.new(self, names.map { |name| @query.association(name) }) }
+      @plans[names] || LOCK.synchronize do
+        @plans[names] || begin
+          plan = Plan.new(self, names.map { |name| @query.association(name) })
+          @plans = @plans.merge(names.freeze => plan).freeze
+          plan
+        end
+      end
     end
 
     def compile!(db)
@@ -88,8 +94,12 @@ module Qsql
       described = db.describe(sql)
       signature = described.nfields.times.map { |i| [described.fname(i), described.ftype(i)] }
       param_oids = names.each_index.map { |i| described.paramtype(i) }
-      param_map = PG::TypeMapByColumn.new(param_oids.map { |oid| db.types.encoder(oid) })
-      format, result_map = db.types.decoders(described)
+      types = db.types
+      if param_oids.any? { |oid| !types.known?(oid) } || signature.any? { |_, oid| !types.known?(oid) }
+        types = db.refresh_types!
+      end
+      param_map = PG::TypeMapByColumn.new(param_oids.map { |oid| types.encoder(oid) })
+      format, result_map = types.decoders(described)
       coders = nil
       result_signature = signature.each_with_index.map do |(name, oid), i|
         type = db.result_types.identity(oid)
@@ -101,7 +111,7 @@ module Qsql
         [name.freeze, type].freeze
       end.freeze
       columns = Schema.columns(db, self, described, sql)
-      params = names.each_with_index.map { |name, i| Param.new(name, db.types.name(param_oids[i])) }
+      params = names.each_with_index.map { |name, i| Param.new(name, types.name(param_oids[i])) }
       param_signature = param_oids.map { |oid| db.result_types.identity(oid) }.freeze
       LOCK.synchronize do
         next if compiled?
@@ -243,8 +253,8 @@ module Qsql
       @location = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
       @optionals = {}
       @associations = {}
-      @variants = { [] => self }
-      @lookup = { [] => self } # variant(*names) as called, in any order, to its statement
+      @variants = { [].freeze => self }.freeze
+      @lookup = { [].freeze => self }.freeze # variant(*names) as called, in any order, to its statement
       @row_blocks = []
     end
 
@@ -262,13 +272,30 @@ module Qsql
       definable!
       location = caller_locations(1, 1).first
       site = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
+      unless (Symbol === name || String === name) && name.to_s.match?(/\A\w+\z/)
+        raise DefinitionError, "#{site}: optional part name #{name.inspect} must match /\\A\\w+\\z/"
+      end
       part = name.to_sym
       locations = (@optional_locations ||= {})
       if (previous = locations[part])
         raise DefinitionError, "#{site}: optional part #{part.inspect} already declared at #{previous}; use a different name"
       end
-      patches = sql.is_a?(Hash) ? sql : {name => sql}
+      patches = case sql
+                when Hash
+                  raise DefinitionError, "#{site}: optional part #{part.inspect} must replace at least one marker" if sql.empty?
+                  sql
+                when String
+                  { part => sql }
+                else
+                  raise DefinitionError, "#{site}: optional part #{part.inspect} SQL must be a String or Hash"
+                end
       @optionals[part] = patches.to_h do |marker, text|
+        unless (Symbol === marker || String === marker) && marker.to_s.match?(/\A\w+\z/)
+          raise DefinitionError, "#{site}: marker name #{marker.inspect} must match /\\A\\w+\\z/"
+        end
+        unless String === text
+          raise DefinitionError, "#{site}: optional part #{part.inspect} SQL for /*#{marker}*/ must be a String"
+        end
         SQL.marker?(@template, marker) or raise DefinitionError, "#{@location}: no /*#{marker}*/ marker in the SQL"
         [marker.to_sym, @owner.send(:expand, text.strip, location)]
       end
@@ -281,11 +308,19 @@ module Qsql
     # a process actually runs cost anything. The lookup is one Hash read after the first call.
     def variant(*names)
       @lookup[names] || LOCK.synchronize do
-        parts = names.uniq.sort
-        unknown = parts - @optionals.keys
-        unknown.empty? or raise DefinitionError, "#{name}: unknown optional part #{unknown.first.inspect}; declared: #{@optionals.keys.inspect}"
-        replacements_for(parts) # reject competing parts before registering the statement
-        @lookup[names.freeze] = @variants[parts] ||= Statement.new(self, parts)
+        @lookup[names] || begin
+          parts = names.uniq.sort.freeze
+          unknown = parts - @optionals.keys
+          unknown.empty? or raise DefinitionError, "#{name}: unknown optional part #{unknown.first.inspect}; declared: #{@optionals.keys.inspect}"
+          replacements_for(parts) # reject competing parts before registering the statement
+          statement = @variants[parts] || begin
+            created = Statement.new(self, parts)
+            @variants = @variants.merge(parts => created).freeze
+            created
+          end
+          @lookup = @lookup.merge(names.freeze => statement).freeze
+          statement
+        end
       end
     end
 
@@ -304,9 +339,21 @@ module Qsql
     # The child may take more binds; they are passed on from the parent's binds of the same name.
     def has_many(name, child, foreign_key:, key: :id, bind: nil, pluck: nil)
       definable!
-      name.match?(/\A[a-z_][a-z0-9_]*\z/) && !Row.taken?(name) or
+      location = caller_locations(1, 1).first
+      site = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
+      unless (Symbol === name || String === name) && name.to_s.match?(/\A[a-z_][a-z0-9_]*\z/) && !Row.taken?(name)
         raise DefinitionError, "#{@location}: #{name.inspect} cannot be an association name"
-      @associations[name] = Association.new(self, name, child, key, foreign_key, bind, pluck)
+      end
+      assoc = name.to_sym
+      locations = (@association_locations ||= {})
+      if (previous = locations[assoc])
+        raise DefinitionError, "#{site}: association #{assoc.inspect} already declared at #{previous}; use a different name"
+      end
+      unless Statement === child
+        raise DefinitionError, "#{site}: association #{assoc.inspect} child must be a qsql query or variant, got #{child.class}"
+      end
+      locations[assoc] = site
+      @associations[assoc] = Association.new(self, assoc, child, key, foreign_key, bind, pluck)
       self
     end
 
@@ -317,7 +364,13 @@ module Qsql
     # This is a declaration about the SQL: an empty bind guarantees no matching rows.
     def skip_if_empty(bind)
       definable!
+      if @empty_bind
+        raise DefinitionError, "#{@location}: already skipping on empty :#{@empty_bind}; declare only one skip_if_empty"
+      end
       @arity == :many or fail!("skip_if_empty is for many queries")
+      unless (Symbol === bind || String === bind) && bind.to_s.match?(/\A[a-z_]\w*\z/)
+        raise DefinitionError, "#{@location}: #{bind.inspect} cannot be a skip_if_empty bind name"
+      end
       @empty_bind = bind.to_sym
       self
     end
@@ -459,8 +512,9 @@ module Qsql
   end
 
   module Schema
-    OUTER_JOIN = /\b(?:left|right|full)\b/i
-    GROUPING_SETS = /\b(?:rollup|cube|grouping\s+sets)\b/i
+    EXPLAIN_PREFIX = "EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) "
+    OUTER_JOIN = /\b(?:left|right|full)\s+(?:outer\s+)?join\b/i
+    GROUPING_SETS = /\b(?:(?:rollup|cube)\s*\(|grouping\s+sets\b)/i
     EVERY_TABLE = Object.new.tap { |all| def all.include?(_) = true }
 
     # Result columns with types from Describe and nullability from the catalog.
@@ -469,6 +523,9 @@ module Qsql
     def self.columns(db, statement, described, sql)
       nulled = nil
       seen = {}
+      code = SQL.code(sql)
+      grouping_sets = code.match?(GROUPING_SETS)
+      outer_join = !grouping_sets && code.match?(OUTER_JOIN)
       (0...described.nfields).map do |i|
         raw = described.fname(i)
         name = raw.delete_suffix("?").delete_suffix("!")
@@ -481,8 +538,8 @@ module Qsql
           if raw.end_with?("?") then true
           elsif raw.end_with?("!") then false
           elsif !db.types.not_null?(db, table, described.ftablecol(i)) then true
-          elsif sql.match?(GROUPING_SETS) then true
-          elsif !sql.match?(OUTER_JOIN) then false
+          elsif grouping_sets then true
+          elsif !outer_join then false
           else (nulled ||= outer_joined_tables(db, sql)).include?(table)
           end
         Column.new(name, db.types.name(described.ftype(i)), nullable)
@@ -494,7 +551,12 @@ module Qsql
     # (PostgreSQL before 16, or a nullable side the planner replaced), which errs towards nullable.
     def self.outer_joined_tables(db, sql)
       return EVERY_TABLE if db.pg.server_version < 160_000
-      plan = JSON.parse(db.catalog("EXPLAIN (GENERIC_PLAN, VERBOSE, FORMAT JSON) #{sql}")[0][0])[0]["Plan"]
+      begin
+        plan = JSON.parse(db.catalog("#{EXPLAIN_PREFIX}#{sql}")[0][0])[0]["Plan"]
+      rescue PG::Error => error
+        error.instance_variable_set(:@qsql_sql_offset, EXPLAIN_PREFIX.length) unless error.frozen?
+        raise
+      end
       tables = []
       walk = lambda do |node, nulled|
         tables << [node["Schema"], node["Relation Name"]] if nulled && node["Relation Name"]

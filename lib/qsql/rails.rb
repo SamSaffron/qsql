@@ -86,6 +86,11 @@ module Qsql
         end
       end
 
+      def qsql_in_pipeline?
+        db = @raw_connection&.instance_variable_get(:@q_db)
+        !!db&.pipeline?
+      end
+
       def qsql_transaction
         yield
       rescue Exception => error
@@ -148,6 +153,10 @@ module Qsql
     class Source
       def initialize(prepare: true, max_prepared: DB::MAX_PREPARED, pooler: :auto)
         Rails.check_pg_error_translation!
+        @pg_adapter = ActiveRecord::ConnectionAdapters.resolve("postgresql")
+        LOCK.synchronize do
+          @pg_adapter.prepend(LifecycleHook) unless @pg_adapter < LifecycleHook
+        end
         @options = { prepare:, max_prepared:, pooler: }.freeze
       end
 
@@ -155,6 +164,10 @@ module Qsql
       # source will materialize that transaction on the same owner's lease.
       def transaction(connection_owner: ActiveRecord::Base, requires_new: false, isolation: nil)
         connection_owner.with_connection(prevent_permanent_checkout: true) do |adapter|
+          check_adapter!(adapter)
+          if adapter.qsql_in_pipeline?
+            raise Error, "cannot start a transaction inside db.pipeline; wrap db.pipeline inside Qsql.source.transaction instead"
+          end
           connection_owner.transaction(requires_new:, isolation:) do |transaction|
             with(connection_owner:) { |db| adapter.qsql_transaction { yield db, transaction } }
           end
@@ -163,11 +176,10 @@ module Qsql
 
       def with(connection_owner: ActiveRecord::Base)
         adapter = connection_owner.lease_connection
+        check_adapter!(adapter)
         # raw_connection releases the adapter lock before returning the PG connection.
         # Keep Rails and qsql from interleaving on a shared (e.g. fixture-pinned) lease.
         adapter.lock.synchronize do
-          # Install once per class, not per pooled adapter's singleton class.
-          adapter.class.prepend(LifecycleHook) unless adapter.is_a?(LifecycleHook)
           adapter.qsql_with_raw_connection do |raw|
             db = Qsql.connect(raw, **@options)
             db.sync_session!
@@ -175,6 +187,13 @@ module Qsql
             yield db
           end
         end
+      end
+
+      private
+
+      def check_adapter!(adapter)
+        return if adapter.is_a?(@pg_adapter)
+        raise ArgumentError, "qsql requires a PostgreSQL Active Record connection (got #{adapter.adapter_name})"
       end
     end
 
@@ -375,7 +394,7 @@ module Qsql
           end
           # Drop definitions Zeitwerk will unload, including queries deleted by an edit.
           app.reloader.before_class_unload do
-            Qsql::LOCK.synchronize { Qsql.queries.delete_if { |query| managed.key?(query) } }
+            Qsql.unregister { |query| managed.key?(query) }
           end
           app.reloader.to_prepare do
             managed = Qsql::Rails.load_queries(app)

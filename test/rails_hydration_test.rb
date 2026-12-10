@@ -7,7 +7,7 @@ require "qsql/rails/hydration"
 
 class QsqlRailsHydrationTest < Minitest::Test
   def setup
-    @original_queries = Qsql.queries.dup
+    @original_queries = Qsql.queries
     @schema = "qsql_hydration_#{Process.pid}_#{object_id}"
     @pg = PG.connect(*[ENV["DATABASE_URL"]].compact)
     @pg.exec(<<~SQL).clear
@@ -46,7 +46,7 @@ class QsqlRailsHydrationTest < Minitest::Test
   end
 
   def teardown
-    Qsql.queries.replace(@original_queries)
+    Qsql.replace_queries(@original_queries)
     if @reading_pool
       @owner.connection_handler.remove_connection_pool(@owner.connection_specification_name, role: :reading, shard: :default)
     end
@@ -192,6 +192,28 @@ class QsqlRailsHydrationTest < Minitest::Test
     end.message)
   end
 
+  def test_instantiate_reads_decoded_ivars_even_when_row_overrides_to_h_and_hydration_tracks_prepared_state
+    parent = declare(:CustomToH, :one, "SELECT * FROM #{@schema}.parents WHERE id = :id").row do
+      def to_h = raise("to_h must not be called by instantiate")
+    end
+    row = parent.call(@db, id: 1)
+    record = Qsql::Rails.instantiate(@parent, row)
+    assert_equal 1, record.id
+    assert_equal "with children", record.label
+
+    hydrated = Qsql::Rails.hydrate(parent, @parent)
+    refute hydrated.prepared?
+    hydrated.prepare!(@db)
+    assert hydrated.prepared?
+    @reading_pool = @owner.connects_to(database: { reading: @options }).fetch(0)
+    @owner.connected_to(role: :reading) do
+      refute hydrated.prepared?
+      hydrated.prepare!(@db)
+      assert hydrated.prepared?
+    end
+    assert hydrated.prepared?
+  end
+
   private
 
   def declare(name, arity, sql)
@@ -199,11 +221,11 @@ class QsqlRailsHydrationTest < Minitest::Test
   end
 
   def boot_queries
-    existing = Qsql.queries.dup
-    Qsql.queries.replace(existing - @original_queries)
+    existing = Qsql.queries
+    Qsql.replace_queries(existing - @original_queries)
     Qsql.boot!(@db)
     Qsql::Rails.prepare_hydrations!
   ensure
-    Qsql.queries.replace(existing)
+    Qsql.replace_queries(existing)
   end
 end

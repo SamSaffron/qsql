@@ -21,7 +21,7 @@ module Qsql
       values = ->(row) { names.each_index.map { |i| "result.getvalue(#{row}, #{i})" }.join(", ") }
       associations = query.associations.keys.flat_map do |name|
         ["  attr_writer :#{name}",
-         "  def #{name} = @#{name} || raise(Qsql::NotLoaded, \"#{query.name}##{name} is not loaded; call it through .with(:#{name})\")"]
+         "  def #{name} = @#{name} || ::Kernel.raise(Qsql::NotLoaded, \"#{query.name}##{name} is not loaded; call it through .with(:#{name})\")"]
       end
       <<~RUBY
         # Generated from #{query.name} (#{query.location}).
@@ -66,7 +66,7 @@ module Qsql
       check = if mode == :index
         prefix = "#{query.name}.index_by(:#{column}): "
         hint = "distinct keys; use group_by(:#{column}) to keep every row"
-        "raise Qsql::Error, #{prefix.inspect} + \"\#{count} rows but \#{rows.size} #{hint}\" if rows.size != count"
+        "::Kernel.raise Qsql::Error, #{prefix.inspect} + \"\#{count} rows but \#{rows.size} #{hint}\" if rows.size != count"
       end
       <<~RUBY.lines.map { |line| "  #{line}" }.join
         def self.load_keyed(result)
@@ -97,15 +97,17 @@ module Qsql
 
     def method_missing(name, *args, &block)
       type = self.class
-      return super unless type.respond_to?(:column_names) &&
-        !type.private_method_defined?(name) && !type.protected_method_defined?(name)
+      return super unless type.respond_to?(:column_names)
+      if type.private_method_defined?(name) || type.protected_method_defined?(name)
+        return super unless Object.ancestors.include?(type.instance_method(name).owner)
+      end
 
       message = if name == :[]
         "#{type} is one row, not a keyed hash. Read columns with methods; index_by/group_by return hashes of rows."
       else
         "#{type} has no column '#{name}'. Columns: #{type.column_names}. Add it to the SELECT at #{type.query_location}"
       end
-      raise NoMethodError.new(message, name, args, receiver: self)
+      ::Kernel.raise ::NoMethodError.new(message, name, args, receiver: self)
     end
 
     def respond_to_missing?(name, include_private = false) = super

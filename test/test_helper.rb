@@ -28,12 +28,12 @@ class QsqlTest < Minitest::Test
 
   # Define throwaway queries without leaving them in the global registry.
   def queries(&block)
-    before = Qsql.queries.dup
+    before = Qsql.queries
     mod = Module.new { extend Qsql::Queries }
     Object.const_set("T#{mod.object_id}", mod)
     mod.module_eval(&block)
     mod
   ensure
-    Qsql.queries.replace(before)
+    Qsql.replace_queries(before)
   end
 end

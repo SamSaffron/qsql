@@ -13,7 +13,7 @@ module Qsql
     Pooler = Data.define(:version, :pool_mode, :max_prepared_statements)
     RESET_COMMANDS = { discard_all: "DISCARD ALL", deallocate_all: "DEALLOCATE ALL" }.freeze
 
-    attr_reader :pg, :types, :result_types, :max_prepared, :pooler_setting
+    attr_reader :pg, :result_types, :max_prepared, :pooler_setting
 
     # prepare: false never creates named prepared statements: every call is parsed and planned again.
     # max_prepared: cap the named statements with protocol Close; otherwise keep names until reset.
@@ -24,13 +24,30 @@ module Qsql
       @max_prepared = max_prepared
       @pooler_setting = pooler
       %i[auto direct pgbouncer].include?(pooler) or raise ArgumentError, "pooler must be :auto, :direct or :pgbouncer"
-      @state = {} # connection-wide policy, frontend identity and pipeline ownership, shared by both views
+      @state = {} # connection-wide policy, frontend identity, types and pipeline ownership, shared by both views
       detect_session
-      @types = Types.for(pg)
+      @state[:types] = Types.for(pg)
       @result_types = ResultTypes.for(pg)
       @checked = {}  # unnamed statements whose result columns this connection has checked
       @prepared = {} # named statements on the server, least recently used first
     end
+
+    def types
+      if @state[:types_stale] && @pg.pipeline_status == PG::PQ_PIPELINE_OFF && @pg.transaction_status != PG::PQTRANS_INERROR
+        @state[:types] = Types.for(@pg)
+        @state[:types_stale] = false
+      end
+      @state[:types]
+    end
+
+    def refresh_types!
+      return @state[:types] unless @pg.pipeline_status == PG::PQ_PIPELINE_OFF && @pg.transaction_status != PG::PQTRANS_INERROR
+      @state[:types] = Types.refresh(@pg)
+      @state[:types_stale] = false
+      @state[:types]
+    end
+
+    def pipeline? = !!(@state[:pipeline] || (!@pg.finished? && @pg.pipeline_status != PG::PQ_PIPELINE_OFF))
 
     def prepare? = @prepare
 
@@ -66,6 +83,8 @@ module Qsql
       @prepared.clear
       @checked.clear
       @result_types.reset
+      Types.invalidate(@pg) unless @pg.finished?
+      @state[:types_stale] = true
       detect_session
       nil
     rescue StandardError
@@ -217,6 +236,9 @@ module Qsql
     # Commits when the block runs to its end. An exception, throw, break or return rolls back.
     def transaction
       policy&.check_transaction!
+      if pipeline?
+        raise Error, "cannot start a transaction inside db.pipeline; wrap db.pipeline inside db.transaction instead"
+      end
       @pg.transaction_status == PG::PQTRANS_IDLE or
         raise Error, "already in a transaction; they do not nest. If ActiveRecord owns the transaction, just call your queries inside it"
       @pg.exec("BEGIN").clear
@@ -230,10 +252,17 @@ module Qsql
         value
       ensure
         unless committed || @pg.finished? || @pg.status == PG::CONNECTION_BAD || @pg.transaction_status == PG::PQTRANS_IDLE
-          @pg.exec("ROLLBACK").clear
+          active_error = $!
+          begin
+            @pg.exec("ROLLBACK").clear
+          rescue Exception
+            retire!
+            raise unless active_error
+          end
         end
       end
     rescue PG::Error => error
+      retire! if fatal_connection_error?(error)
       translated = translate_pg_error(error)
       raise if translated.equal?(error)
       raise translated, cause: error
@@ -243,6 +272,7 @@ module Qsql
     # Uses the unnamed statement: nothing stays prepared. The caller clears the result.
     def describe(sql)
       results = []
+      result = described = nil
       @pg.enter_pipeline_mode
       @pg.send_prepare("", sql)
       @pg.send_describe_prepared("")
@@ -254,18 +284,26 @@ module Qsql
         end
         break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
         results << result
+        result = nil
       end
       @pg.exit_pipeline_mode
-      failed = results.find { |result| result.result_status == PG::PGRES_FATAL_ERROR }
+      failed = results.find { |item| item.result_status == PG::PGRES_FATAL_ERROR }
       described = results.pop unless failed
-      results.each { |result| result.clear unless result.equal?(failed) }
+      results.each { |item| item.clear unless item.equal?(failed) }
       failed&.check # raises, and the error keeps its result for the checker to read
       described
     rescue PG::Error => error
       if fatal_connection_error?(error) || @pg.pipeline_status != PG::PQ_PIPELINE_OFF
-        results.each { |result| result.clear unless result.equal?(error.result) || result.cleared? }
+        results.each { |item| item.clear unless item.equal?(error.result) || item.cleared? }
+        result.clear if result && !result.equal?(error.result) && !result.cleared?
         retire!
       end
+      raise
+    rescue Exception
+      results.each { |item| item.clear unless item.cleared? }
+      result.clear if result && !result.cleared?
+      described.clear if described && !described.cleared?
+      retire! if @pg.pipeline_status != PG::PQ_PIPELINE_OFF || @pg.status == PG::CONNECTION_BAD
       raise
     end
 
@@ -340,7 +378,7 @@ module Qsql
       close_prepared(@prepared.each_key.first) while @prepared.size > keep
     end
 
-    def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{Integer === oid ? @types.name(oid) : oid}" }.join(', ')})"
+    def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{Integer === oid ? types.name(oid) : oid}" }.join(', ')})"
 
     def prepare(statement)
       @pg.prepare(statement.pg_name, statement.sql).clear
@@ -436,13 +474,38 @@ module Qsql
 
   # Type information for one database, read from the catalog once per process.
   class Types
-    @cache = {}
+    @cache = {}.freeze
+
+    def self.cache_key(pg)
+      [pg.host, pg.port, pg.db].map { |v| String === v ? -v : v }.freeze
+    end
+    private_class_method :cache_key
 
     def self.for(pg)
       key = [pg.host, pg.port, pg.db]
       @cache[key] || begin
         candidate = new(pg)
-        LOCK.synchronize { @cache[key] ||= candidate }
+        LOCK.synchronize do
+          @cache[key] || (@cache = @cache.merge(cache_key(pg) => candidate).freeze)[key]
+        end
+      end
+    end
+
+    def self.refresh(pg)
+      candidate = new(pg)
+      LOCK.synchronize do
+        @cache = @cache.merge(cache_key(pg) => candidate).freeze
+      end
+      candidate
+    end
+
+    def self.invalidate(pg)
+      key = [pg.host, pg.port, pg.db]
+      LOCK.synchronize do
+        return unless @cache.key?(key)
+        copy = @cache.dup
+        copy.delete(key)
+        @cache = copy.freeze
       end
     end
 
@@ -462,8 +525,10 @@ module Qsql
       @binary = maps.map_for(1, :decoder)
       @results = PG::BasicTypeMapForResults.new(maps)
       @names = maps.typenames_by_oid
-      @not_null = {}
+      @not_null = {}.freeze
     end
+
+    def known?(oid) = oid == 0 || @names.key?(oid)
 
     # nil when pg has no encoder for the type; the value is then sent as text with to_s.
     # Arrays of such types (enums, uuids) still need array syntax.
@@ -491,8 +556,10 @@ module Qsql
       columns = @not_null[table] || begin
         candidate = db.catalog(
           "SELECT attnum::text, attnotnull::text FROM pg_attribute WHERE attrelid = $1 AND attnum > 0", [table]
-        ).to_h { |attnum, not_null| [attnum.to_i, not_null == "true"] }
-        LOCK.synchronize { @not_null[table] ||= candidate }
+        ).to_h { |attnum, not_null| [attnum.to_i, not_null == "true"] }.freeze
+        LOCK.synchronize do
+          @not_null[table] || (@not_null = @not_null.merge(table => candidate).freeze)[table]
+        end
       end
       columns.fetch(column, false)
     end

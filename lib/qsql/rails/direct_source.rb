@@ -18,9 +18,26 @@ module Qsql
         @pool_size = pool_size
         @options = { prepare:, max_prepared:, pooler: }.freeze
         @allowed_writes = allowed_writes.map { |label| -String(label) }.to_set.freeze
+        @writes_validated = false
         @pools = {}.freeze
         @translators = ObjectSpace::WeakKeyMap.new
         @lock = Mutex.new
+      end
+
+      def writes_validated? = @writes_validated
+
+      def disconnect!
+        pools = @lock.synchronize do
+          old = @pools
+          @pools = {}.freeze
+          old
+        end
+        pools.each_value do |roles|
+          roles.each_value do |shards|
+            shards.each_value { |pool| pool.send(:retire!) }
+          end
+        end
+        nil
       end
 
       def with(connection_owner: nil, allowed_writes: nil)
@@ -195,12 +212,23 @@ module Qsql
           "timezone" => ("UTC" if ActiveRecord.default_timezone == :utc),
           "search_path" => options[:schema_search_path] || options[:schema_order],
         }.merge((options[:variables] || {}).stringify_keys.transform_keys(&:downcase))
+        resets = []
+        keys = []
+        values = []
         settings.each do |key, value|
           if value == :default || value == ":default"
-            pg.exec("RESET #{pg.escape_identifier(key)}").clear
+            resets << "RESET #{pg.escape_identifier(key)}"
           elsif !value.nil?
-            pg.exec_params("SELECT set_config($1, $2, false)", [key, value.to_s]).clear
+            keys << key
+            values << value.to_s
           end
+        end
+        pg.exec(resets.join("; ")).clear unless resets.empty?
+        unless keys.empty?
+          pg.exec_params(
+            "SELECT set_config(k, v, false) FROM unnest($1::text[], $2::text[]) AS s(k, v)",
+            [Types::ANY_ARRAY.encode(keys), Types::ANY_ARRAY.encode(values)]
+          ).clear
         end
         pg
       rescue Exception
@@ -230,6 +258,8 @@ module Qsql
         writing = ActiveRecord.writing_role
         if !@allowed_writes.include?(label)
           problem = "is not in config.qsql.allowed_writes; add #{label.inspect} to allow it on direct pools"
+        elsif !@source.writes_validated?
+          problem = "cannot run before config.qsql.allowed_writes passes boot or reload validation"
         elsif !@owner
           lease = @scoped ? "Qsql.direct_source.with" : "Qsql.with"
           problem = "has no active direct lease; call it inside #{lease}"

@@ -121,8 +121,21 @@ module Qsql
     # Close idle connections now. Current borrowers finish normally and close on return;
     # new checkouts use a fresh generation (so live connections can temporarily exceed size).
     def disconnect!
+      retire_generation!
+    end
+
+    private
+
+    # Permanently retire a discarded pool so any in-flight checkout closes on return
+    # instead of leaving idle connections in an unreachable pool.
+    def retire!
+      retire_generation!(permanent: true)
+    end
+
+    def retire_generation!(permanent: false)
       replacement = new_generation
       retired = @lock.synchronize do
+        @retired = true if permanent
         generation, @generation = @generation, replacement
         generation
       end
@@ -131,8 +144,6 @@ module Qsql
       retired.idle.clear
       nil
     end
-
-    private
 
     def hold(db)
       Thread.current[@held_key] = db
@@ -153,15 +164,17 @@ module Qsql
     def connect
       pg = db = nil
       ForkHook.open_connection do
-        raw = @factory.call
-        PG::Connection === raw or raise ArgumentError, "the pool's factory must return a PG::Connection"
-        pg = raw
-        @connections[pg] = true
-        usable?(pg) or raise PG::ConnectionBad, "the pool's factory returned a connection that isn't ready"
-        db = Qsql.connect(pg, **@options)
+        begin
+          raw = @factory.call
+          PG::Connection === raw or raise ArgumentError, "the pool's factory must return a PG::Connection"
+          pg = raw
+          @lock.synchronize { @connections[pg] = true }
+          usable?(pg) or raise PG::ConnectionBad, "the pool's factory returned a connection that isn't ready"
+          db = Qsql.connect(pg, **@options)
+        ensure
+          close(pg) if pg && !db
+        end
       end
-    ensure
-      close(pg) if pg && !db
     end
 
     # No network ping. A failure that libpq hasn't detected surfaces to the caller once;
@@ -176,23 +189,25 @@ module Qsql
         close(db.pg)
         db = nil
       end
-      retained = @lock.synchronize do
+      keep_idle = false
+      release_slot = @lock.synchronize do
         next false unless generation.equal?(@generation)
-        generation.idle << db if db
+        if db && !@retired
+          generation.idle << db
+          keep_idle = true
+        end
         true
       end
-      if retained
-        generation.slots << true
-      elsif db
-        close(db.pg)
-      end
+      close(db.pg) if db && !keep_idle
+      generation.slots << true if release_slot
     rescue ClosedQueueError
       # The retiring generation already owns and will close everything in its idle list.
     end
 
     def close(pg)
       pg.finish unless pg.finished?
-      @connections.delete(pg)
+    ensure
+      @lock.synchronize { @connections.delete(pg) }
     end
 
     def after_fork(sink)
