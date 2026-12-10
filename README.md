@@ -497,7 +497,7 @@ end
 
 The Railtie prepares projections at boot and reload, like `hydrate`. `RelatedRecord.prepared?` checks readiness for the model's current Rails pool without checking out a connection. For another role or shard, call `RelatedRecord.prepare!` at startup while that role and shard are active; with `skip_boot`, use `prepare!(db)` after the schema is available. On an unprepared pool the projector does not prepare itself on demand. Pool readiness does not check which database a row was read from. Use a string model name so the SQL checker can load the declaration without loading the model.
 
-Run `bundle exec ruby --yjit bench/row_projection.rb` to compare repeatedly projecting an already-read keyed hash with `row.to_h.stringify_keys`.
+Like Ruby's `Hash#transform_values!`, it may leave earlier values converted if a later row or callback raises; discard the result on failure. Records reflect the snapshot of the read connection, not the pool used for projection. Run `bundle exec ruby --yjit bench/row_projection.rb` to compare repeatedly projecting an already-read keyed hash with `row.to_h.stringify_keys`.
 
 ## Plans
 

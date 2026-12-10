@@ -41,7 +41,7 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 
 ## Project rows without moving a read
 
-For an `.index_by` query, declare `RelatedRecord = Qsql::Rails.project(Related, "Status")`. Keep the read in place: `RelatedRecord.transform_values!(Related.call(db, ids:))`. It replaces typed values in place, keeps the keys, and rejects untyped values or rows from another query. It does not load associations. Select the complete model at its original types; use `columns: { id: :status_id }` for aliases. The Railtie prepares metadata at boot/reload. For other roles/shards, prepare at startup in the corresponding `connected_to` block (`prepare!(db)` with `skip_boot`). `prepared?` is a pool readiness check without a checkout; `transform_values!` never prepares or queries on demand. Active Record instantiation callbacks still run.
+For an `.index_by` query, declare `RelatedRecord = Qsql::Rails.project(Related, "Status")`. Keep the read in place: `RelatedRecord.transform_values!(Related.call(db, ids:))`. It replaces typed values in place, keeps the keys, and rejects untyped values or rows from another query. It does not load associations. Select the complete model at its original types; use `columns: { id: :status_id }` for aliases. The Railtie prepares metadata at boot/reload. For other roles/shards, prepare at startup in the corresponding `connected_to` block (`prepare!(db)` with `skip_boot`). `prepared?` is a pool readiness check without a checkout; `transform_values!` never prepares or queries on demand. Active Record instantiation callbacks still run. Use the result at the original read checkpoint; discard it on error, since earlier values may already have been converted.
 
 ## Verify
 

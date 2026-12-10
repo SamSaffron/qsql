@@ -149,6 +149,20 @@ class QsqlRailsRowProjectionTest < Minitest::Test
     end.message)
   end
 
+  def test_an_error_leaves_earlier_values_converted_in_place
+    query = declare(:BadSecondRow, 'id, label, CASE WHEN id = 2 THEN NULL::integer ELSE lock_version END AS lock_version')
+    projection = Qsql::Rails.project(query, @item).prepare!(@db)
+    rows = query.call(@db)
+    second = rows.fetch(2)
+    finds = []
+    @item.after_find { finds << id }
+
+    assert_match(/lock_version.*must not be NULL/, assert_raises(ArgumentError) { projection.transform_values!(rows) }.message)
+    assert_instance_of @item, rows.fetch(1)
+    assert_same second, rows.fetch(2)
+    assert_equal [1], finds
+  end
+
   def test_readiness_is_pool_specific_and_preparing_another_role_keeps_the_original
     query = declare(:Related)
     projection = Qsql::Rails.project(query, @item).prepare!(@db)
