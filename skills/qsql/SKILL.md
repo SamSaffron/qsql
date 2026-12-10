@@ -43,6 +43,10 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 
 For an `.index_by` query, declare `RelatedRecord = Qsql::Rails.project(Related, "Status")`. Keep the read in place: `RelatedRecord.transform_values!(Related.call(db, ids:))`. It replaces typed values in place, keeps the keys, and rejects untyped values or rows from another query. It does not load associations. Select the complete model at its original types; use `columns: { id: :status_id }` for aliases. The Railtie prepares metadata at boot/reload. For other roles/shards, prepare at startup in the corresponding `connected_to` block (`prepare!(db)` with `skip_boot`). `prepared?` is a pool readiness check without a checkout; `transform_values!` never prepares or queries on demand. Active Record instantiation callbacks still run. Use the result at the original read checkpoint; discard it on error, since earlier values may already have been converted.
 
+## Preload metadata for application-owned serializers
+
+If your serializer already uses Active Record's `instantiate` on JSON or partial attributes, set `config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]` in the Rails environment that uses that path. The list takes concrete model names, not class objects. On boot and reload the Railtie loads Rails schema and primary keys with temporary leases from each model's current pool, without switching roles or shards. Both `config.qsql.skip_boot` and `QSQL_SKIP_BOOT=1` suppress this; `qsql:check` doesn't load the models. This is metadata only, not JSON hydration or an association loader, and adds no request-time preparation.
+
 ## Verify
 
 - Run `qsql check --strict --json PATH`, or `QSQL_CHECK_STRICT=1 bin/rake qsql:check:json` in Rails. Strict mode fails on empty or incomplete coverage, not on a sequential-scan warning. If the variant cap is too small, set `QSQL_MAX_VARIANTS` explicitly.

@@ -256,22 +256,49 @@ module Qsql
       end
     end
 
-    def self.compile_queries(app)
-      direct = app.config.qsql.pools == :direct
+    def self.prepare_app(app)
+      settings = app.config.qsql
+      direct = settings.pools == :direct
       Qsql.direct_source&.validate_allowed_writes!
       Qsql.source.validate_allowed_writes! if direct
-      return if app.config.qsql.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1" || Qsql.queries.empty?
+      return if settings.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1"
 
-      if direct
-        Qsql.boot!
-        prepare_hydrations!
-      else
-        ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) do
+      unless Qsql.queries.empty?
+        if direct
           Qsql.boot!
           prepare_hydrations!
+        else
+          ActiveRecord::Base.connection_pool.with_connection(prevent_permanent_checkout: true) do
+            Qsql.boot!
+            prepare_hydrations!
+          end
+        end
+      end
+      preload_model_metadata(settings.preload_model_metadata)
+    end
+
+    def self.preload_model_metadata(names)
+      unless names.is_a?(Array) && names.all? { |name| name.is_a?(String) && !name.empty? }
+        raise ArgumentError, "config.qsql.preload_model_metadata must be an array of model name strings"
+      end
+
+      models = names.uniq.map do |name|
+        model = Object.const_get(name)
+        unless model.is_a?(Class) && model < ActiveRecord::Base && !model.abstract_class?
+          raise ArgumentError, "config.qsql.preload_model_metadata: #{name} must name a concrete Active Record model"
+        end
+        model
+      end
+      models.group_by(&:connection_pool).each do |pool, models_in_pool|
+        pool.with_connection(prevent_permanent_checkout: true) do
+          models_in_pool.each do |model|
+            model.load_schema
+            model.primary_key
+          end
         end
       end
     end
+    private_class_method :preload_model_metadata
 
     # Attribute auxiliary reads to a separate channel without changing other requests.
     def self.with_notification_name(name)
@@ -302,6 +329,7 @@ module Qsql
       config.qsql = ActiveSupport::OrderedOptions.new
       config.qsql.query_globs = ["app/queries/**/*.rb"]
       config.qsql.skip_boot = false
+      config.qsql.preload_model_metadata = [].freeze
       config.qsql.prepare = true
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
@@ -329,7 +357,7 @@ module Qsql
 
       config.after_initialize do |app|
         managed = Qsql::Rails.load_queries(app)
-        Qsql::Rails.compile_queries(app)
+        Qsql::Rails.prepare_app(app)
         if app.config.reloading_enabled?
           direct = Qsql.source if app.config.qsql.pools == :direct
           sidecar = Qsql.direct_source
@@ -345,7 +373,7 @@ module Qsql
           end
           app.reloader.to_prepare do
             managed = Qsql::Rails.load_queries(app)
-            Qsql::Rails.compile_queries(app)
+            Qsql::Rails.prepare_app(app)
           end
         end
       end

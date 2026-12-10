@@ -870,6 +870,68 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_preloads_model_metadata_without_queries_and_again_after_reload
+    @pg.exec(<<~SQL).clear
+      CREATE TABLE #{@schema}.documents (document_key integer PRIMARY KEY, payload jsonb, omitted text);
+      CREATE TABLE #{@schema}_alt.documents (remote_key integer PRIMARY KEY, payload jsonb, omitted text);
+    SQL
+    File.delete(File.join(@root, "app/queries/item_queries.rb"), File.join(@root, "extra_queries/extra_queries.rb"))
+    FileUtils.mkdir_p(File.join(@root, "app/models/external"))
+    File.write(File.join(@root, "app/models/document.rb"), <<~RUBY)
+      class Document < ActiveRecord::Base; end
+    RUBY
+    File.write(File.join(@root, "app/models/external_record.rb"), <<~RUBY)
+      class ExternalRecord < ActiveRecord::Base
+        self.abstract_class = true
+        connects_to database: { writing: :alternate, reading: :primary }
+      end
+    RUBY
+    File.write(File.join(@root, "app/models/external/document.rb"), <<~RUBY)
+      class External::Document < ExternalRecord
+        self.table_name = "documents"
+
+        def self.load_schema!
+          raise "no scoped checkout for external metadata" unless connection_pool.active_connection?
+          super
+        end
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "Document;External::Document"
+      assert_empty Qsql.queries
+      check = ->(model, key) do
+        pool = model.connection_pool
+        pool.define_singleton_method(:checkout) { |*| raise "serializer checked out a Rails connection" }
+        refute pool.active_connection?, "metadata boot must not keep a lease"
+        assert_equal key, model.primary_key
+        assert_equal :jsonb, model.attribute_types.fetch("payload").type
+        record = model.instantiate(key => 7, "payload" => '{"nested":[1]}')
+        assert_equal 7, record.id
+        assert_equal({ "nested" => [1] }, record.payload)
+        refute record.has_attribute?("omitted")
+      ensure
+        pool.singleton_class.remove_method(:checkout)
+      end
+      check.call(Document, "document_key")
+      check.call(External::Document, "remote_key")
+      ExternalRecord.connected_to(role: :reading) do
+        assert_empty ExternalRecord.connection_pool.connections, "boot must not warm inactive pools"
+      end
+
+      old = External::Document
+      Rails.application.reloader.reload!
+      refute_same old, External::Document
+      check.call(Document, "document_key")
+      check.call(External::Document, "remote_key")
+    RUBY
+  end
+
+  def test_preload_model_metadata_requires_concrete_active_record_model_names
+    _stdout, stderr, status = child("-e", 'require_relative "config/environment"',
+      env: { "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "String" })
+    refute status.success?
+    assert_includes stderr, "config.qsql.preload_model_metadata: String must name a concrete Active Record model"
+  end
+
   def test_qsql_holds_the_rails_lock_for_the_pinned_connection_block
     boot <<~RUBY
       require "timeout"
@@ -1647,11 +1709,18 @@ class QsqlRailsTest < Minitest::Test
   end
 
   def test_skip_boot_by_config_or_environment_does_not_checkout
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/never_load.rb"), 'raise "skip_boot loaded a declared model"')
     [%w[QSQL_RAILS_TEST_SKIP_BOOT 1], %w[QSQL_SKIP_BOOT 1]].each do |key, value|
-      boot <<~RUBY, key => value
-        refute ItemQueries::First.compiled?
-        refute ExtraQueries::Slow.compiled?
-        refute ActiveRecord::Base.connection_pool.connected?
+      boot <<~RUBY, key => value, "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "NeverLoad"
+        check = -> do
+          refute ItemQueries::First.compiled?
+          refute ExtraQueries::Slow.compiled?
+          refute ActiveRecord::Base.connection_pool.connected?
+        end
+        check.call
+        Rails.application.reloader.reload!
+        check.call
       RUBY
     end
   end
@@ -1750,7 +1819,7 @@ class QsqlRailsTest < Minitest::Test
                  results.filter_map { |entry| [entry["name"], entry["writes"]] if entry["writes"] }.to_h)
   end
 
-  def test_rake_check_accepts_hydration_declarations_without_loading_models
+  def test_rake_check_accepts_model_metadata_and_hydration_declarations_without_loading_models
     File.write(File.join(@root, "extra_queries/hydration_queries.rb"), <<~RUBY)
       require "qsql"
       module HydrationQueries
@@ -1759,7 +1828,8 @@ class QsqlRailsTest < Minitest::Test
         WidgetRecord = Qsql::Rails.hydrate(Row, "ModelThatMustNotBeLoaded")
       end
     RUBY
-    stdout, stderr, status = rake("qsql:check:json")
+    stdout, stderr, status = rake("qsql:check:json", env: FORBID_BOOT.merge(
+      "QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA" => "MetadataModelThatMustNotBeLoaded"))
     assert status.success?, "#{stdout}\n#{stderr}"
     result = JSON.parse(stdout).find { |entry| entry["name"] == "HydrationQueries::Row" }
     assert_equal "ok", result.fetch("status")

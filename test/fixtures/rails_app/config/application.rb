@@ -14,6 +14,9 @@ module QsqlRailsFixture
     config.qsql.query_globs += ["extra_queries/*_queries.rb"]
     config.autoload_paths << config.root.join("extra_queries")
     config.qsql.skip_boot = ENV["QSQL_RAILS_TEST_SKIP_BOOT"] == "1"
+    if (names = ENV["QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA"])
+      config.qsql.preload_model_metadata = names.split(";")
+    end
     config.qsql.pools = :direct if ENV["QSQL_RAILS_TEST_DIRECT"] == "1"
     if (size = ENV["QSQL_RAILS_TEST_DIRECT_POOL_SIZE"])
       config.qsql.direct_pool_size = Integer(size, exception: false) || size

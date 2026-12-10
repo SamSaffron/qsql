@@ -146,6 +146,15 @@ A pipelined write is checked against the Rails role when queued. The batch check
 
 The Railtie compiles queries after initialization and again on development reload. Set `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` for database-free tasks such as asset precompilation.
 
+To avoid a first-use metadata checkout when your application calls Active Record's own `instantiate` (for example, on JSON or partial attributes in a serializer), declare the concrete model names in the environment that uses that path:
+
+```ruby
+# config/environments/production.rb, inside Rails.application.configure
+config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]
+```
+
+The default is an empty list. On boot and reload, the Railtie loads each model's Rails schema and primary key using a temporary lease from its current Rails pool. This works even without any qsql queries and with direct qsql pools; it does not switch roles or shards. Both skip-boot settings suppress the preload, and the standalone SQL checker does not resolve the models. The declaration loads metadata only: it does not fetch rows, assemble associations, change qsql's hydration type checks, or add a request-time fallback.
+
 For an allocation comparison on the default, global direct, and explicit sidecar Rails sources, run `bundle exec ruby --disable-yjit bench/rails_allocations.rb` against a disposable database. This includes a reentrant direct lease to measure warm pool lookup without another checkout. The script shows how to select a baseline checkout using the same dependency lock.
 
 ### Direct Rails pools (opt in)
