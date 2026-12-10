@@ -67,7 +67,14 @@ module Qsql
         return
       end
       # Recheck the lease and clear any Rails reads cached during collection, once per write batch.
-      @db.check_write!(@first_write) if @first_write
+      if @first_write
+        if (policy = @db.policy).respond_to?(:scoped_writes?) && policy.scoped_writes?
+          # Nested sidecar leases can change the permitted labels between queue and send.
+          @entries.each { |entry| @db.check_write!(entry.statement) if entry.params && entry.statement.write? }
+        else
+          @db.check_write!(@first_write)
+        end
+      end
       @subscribers = Qsql.subscribers
       commands = []
       @tracked_prepares = @db.tracked_prepares?

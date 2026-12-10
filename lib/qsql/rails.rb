@@ -258,6 +258,7 @@ module Qsql
 
     def self.compile_queries(app)
       direct = app.config.qsql.pools == :direct
+      Qsql.direct_source&.validate_allowed_writes!
       Qsql.source.validate_allowed_writes! if direct
       return if app.config.qsql.skip_boot || ENV["QSQL_SKIP_BOOT"] == "1" || Qsql.queries.empty?
 
@@ -305,6 +306,7 @@ module Qsql
       config.qsql.pooler = :auto
       config.qsql.max_prepared = DB::MAX_PREPARED
       config.qsql.pools = :rails
+      config.qsql.direct_pool_size = nil
       config.qsql.allowed_writes = [].freeze
       config.qsql.notifications = true
       config.qsql.diagnostics = !::Rails.env.production?
@@ -318,6 +320,10 @@ module Qsql
         when :direct then DirectSource.new(**options, allowed_writes: settings.allowed_writes)
         else raise ArgumentError, "config.qsql.pools must be :rails or :direct"
         end
+        size = settings.direct_pool_size
+        Qsql.direct_source = if !size.nil?
+          DirectSource.new(**options, allowed_writes: settings.allowed_writes, pool_size: size)
+        end
         Qsql::Rails.install_notifications if settings.notifications
       end
 
@@ -325,10 +331,12 @@ module Qsql
         managed = Qsql::Rails.load_queries(app)
         Qsql::Rails.compile_queries(app)
         if app.config.reloading_enabled?
-          if app.config.qsql.pools == :direct
-            source = Qsql.source
+          direct = Qsql.source if app.config.qsql.pools == :direct
+          sidecar = Qsql.direct_source
+          if direct || sidecar
             app.autoloaders.main.on_unload do |path, value, _file|
-              source.primary_owner_unloaded(path, value)
+              direct&.primary_owner_unloaded(path, value)
+              sidecar&.primary_owner_unloaded(path, value)
             end
           end
           # Drop definitions Zeitwerk will unload, including queries deleted by an edit.

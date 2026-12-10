@@ -93,7 +93,8 @@ module Qsql
     end
 
     # Optional source policy: check_transaction!, check_write_allowed! (no side effects),
-    # check_write! (also invalidates caches if needed), and translate_pg_error.
+    # check_write! (also invalidates caches if needed), translate_pg_error, and optionally
+    # scoped_writes? (recheck every write before sending a pipeline, not just the first).
     def policy = @state[:policy]
 
     def policy=(policy)
