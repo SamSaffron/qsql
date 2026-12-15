@@ -3,17 +3,19 @@
 ## Check and show
 
 ```sh
+qsql list --json examples/forum.rb
 qsql show --sql-only 'Forum::LatestTopics[in_category]' examples/forum.rb
 qsql show Forum::TopicList examples/forum.rb
 qsql check --strict --json --lint examples/forum.rb
 ```
 
-- **`show --sql-only`** expands the exact variant and lists binds without connecting to PostgreSQL. It can describe a load plan's parent and children; details that require a schema aren't inferred. Normal `show` adds database signatures. For a hydration declaration, it also reports the declared model and alias or association mappings without loading Rails models.
-- **`check`** uses PostgreSQL 16+ to parse and describe declarations, validate their shapes and association contracts, and plan optimizable SQL with `EXPLAIN (GENERIC_PLAN)`. It doesn't execute the statements. Utilities such as `SHOW` are described but not planned. JSON contains the query label, location, SQL, binds, columns, nullability, write classification, and errors where available.
+- **`list`** prints one line per base query: name, base binds, return mode, optional parts and location. No database or variant enumeration. `--json` returns `queries` and `errors`; each query’s `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors retain usable entries but exit 1.
+- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures.
+- **`check`** uses PostgreSQL 16+ to describe statements, validate shapes and associations, and run `EXPLAIN (GENERIC_PLAN)` where applicable. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
 - **`--strict`** fails on empty input or incomplete variant coverage. Compatible variants are checked up to `--max-variants` (default 4,096 per query); increase it if needed. A sequential scan remains a performance warning, not a failure. `show` resolves an exact variant independently of this cap.
 - **`--lint`** flags strings interpolated directly in recognized query, optional-part, and fragment declarations, before requiring those files or connecting. Use binds for requests and declared fragments or parts for static structure. Requires Prism (bundled with standard Ruby 3.3+). It isn't a proof of source provenance or general Ruby data-flow analysis.
 
-Only declarations in the requested paths are audit roots. Required files can supply association children, but include their paths to check their independent queries and variants. Both commands load **trusted Ruby files**; the checker is not a sandbox. `--sql-only` does not validate SQL against a schema. A successful schema check does not prove authorization: exercise the real path with both a permitted and an excluded viewer. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
+Only requested files supply audit roots; include dependencies to check them independently. Commands load **trusted Ruby files**, not sandboxed code. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
 
 The database comes from `--database`, `DATABASE_URL`, or the usual `PG*` variables. In Rails use:
 

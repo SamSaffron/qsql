@@ -8,6 +8,7 @@ module Qsql
   module CLI
     USAGE = <<~TEXT
       usage: qsql check [options] PATH...        verify every query against the database
+             qsql list [--json] PATH...         list query declarations without a database
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
@@ -47,17 +48,21 @@ module Qsql
       end
       command, *paths = parser.parse(argv)
       name = paths.shift if command == "show"
-      return out.puts(parser.help) || 2 if !%w[check show].include?(command) || paths.empty? || (command == "show" && !name)
+      return out.puts(parser.help) || 2 if !%w[check list show].include?(command) || paths.empty? || (command == "show" && !name)
 
       if command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)
         return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
-      elsif (invalid = options.keys - [:database, :sql_only]).any?
-        raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is only for check"
+      else
+        allowed = command == "list" ? [:json] : [:database, :sql_only]
+        if (invalid = (options.keys - allowed).first)
+          raise OptionParser::InvalidOption, "--#{invalid.to_s.tr("_", "-")} is not supported by #{command}"
+        end
       end
 
       inputs = load_files(paths)
+      return list(inputs, out, json: options[:json]) if command == "list"
       if command == "show" && !inputs.errors.empty?
         out.puts Check.text(inputs.errors)
         return 1
@@ -125,6 +130,32 @@ module Qsql
         Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.to_s.strip}")
       end
       Inputs.new(loaded, broken)
+    end
+
+    def self.list(inputs, out, json:)
+      errors = inputs.errors.dup
+      entries = inputs.queries.filter_map do |query|
+        name = query.name
+        _, binds = SQL.number_binds(query.sql_for([]))
+        { name:, location: query.location, arity: query.arity, binds:, parts: query.optional_markers, keyed: query.keyed }.compact
+      rescue DefinitionError => e
+        errors << Check::Result.new(name || "(unnamed)", query.location, :fail, e.message)
+        nil
+      end
+      if json
+        out.puts JSON.pretty_generate(queries: entries, errors: errors.map(&:to_h))
+      else
+        entries.each do |entry|
+          parts = entry[:parts].keys
+          mode, key = entry[:keyed]
+          shape = mode ? "#{entry[:arity]}.#{mode}_by(:#{key})" : entry[:arity]
+          signature = "#{entry[:name]}(#{entry[:binds].join(', ')}) -> #{shape}"
+          signature << "  parts: #{parts.join(', ')}" unless parts.empty?
+          out.puts "#{signature}  #{entry[:location]}"
+        end
+        out.puts Check.text(errors) unless errors.empty?
+      end
+      errors.empty? ? 0 : 1
     end
 
     def self.check(db, inputs, options, out)
