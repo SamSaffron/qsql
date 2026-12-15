@@ -10,6 +10,7 @@ module Qsql
       usage: qsql check [options] PATH...        verify every query against the database
              qsql list [--json] PATH...         list query declarations without a database
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
+             qsql affected --table NAME [options] PATH...  find statements referencing a table
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
       Only declarations in PATH are audit roots. Required files may supply association children;
@@ -38,6 +39,7 @@ module Qsql
       options = {}
       parser = OptionParser.new do |o|
         o.banner = USAGE
+        o.on("--table NAME", "table or view for affected (optionally schema-qualified)") { |name| options[:table] = name }
         o.on("--database URL") { |url| options[:database] = url }
         o.on("--sql-only", "show SQL and bind positions without connecting or typechecking") { options[:sql_only] = true }
         o.on("--json", "machine readable output") { options[:json] = true }
@@ -48,9 +50,17 @@ module Qsql
       end
       command, *paths = parser.parse(argv)
       name = paths.shift if command == "show"
-      return out.puts(parser.help) || 2 if !%w[check list show].include?(command) || paths.empty? || (command == "show" && !name)
+      return out.puts(parser.help) || 2 if !%w[check list show affected].include?(command) || paths.empty? || (command == "show" && !name)
 
-      if command == "check"
+      if command == "affected"
+        raise OptionParser::MissingArgument, "--table" if options[:table].to_s.empty?
+        if (invalid = (options.keys - %i[database table json max_variants]).first)
+          raise OptionParser::InvalidOption, "--#{invalid.to_s.tr("_", "-")} is not supported by affected"
+        end
+        options[:max_variants] = check_options(options)[:max_variants]
+      elsif options.key?(:table)
+        raise OptionParser::InvalidOption, "--table is only for affected"
+      elsif command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)
         return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
@@ -74,6 +84,10 @@ module Qsql
       url = options[:database] || ENV["DATABASE_URL"]
       pg = url ? PG.connect(url) : PG.connect
       db = Qsql.connect(pg)
+      if command == "affected"
+        require "qsql/affected"
+        return Affected.run(db, inputs, table: options[:table], max_variants: options[:max_variants], json: options[:json], out:)
+      end
       command == "check" ? check(db, inputs, options, out) : show(db, name, out, target)
     rescue OptionParser::ParseError => e
       out.puts "qsql: #{e.message}"
