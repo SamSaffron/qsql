@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- Add `qsql list` for offline discovery of query signatures and optional parts, and `qsql show --json` for structured query, variant, load-plan, and Rails hydration metadata.
+- Add `qsql callers NAME PATH...` to find static Ruby call sites and report uncertain references without loading the files. Add `qsql affected --table SCHEMA.TABLE PATH...` to find query variants that reference a table using PostgreSQL parse and rewrite locks without executing the queries.
+- Suggest nearby optional marker names and explain how a variant's selected columns differ from the base query.
+- Add opt-in Rails direct sidecar pools via `config.qsql.direct_pool_size` and `Qsql.direct_source.with`. The default source still leases Active Record connections; sidecar writes require explicit per-lease grants drawn from the configured allowlist.
+- Add `Qsql::Rails.project` to convert already-read keyed qsql rows into persisted Active Record records in place, without fetching rows or loading associations. Add `config.qsql.preload_model_metadata` to warm schema metadata for selected models at boot and reload.
 
 - Tighten SQL write classification (`SQL.write_reason`) to treat `PREPARE`, `SET`, `RESET`, `DISCARD`, `LISTEN`, `UNLISTEN`, `EXPLAIN ANALYZE`, holdable `DECLARE ... WITH HOLD`, and transaction-control commands as writes while eliminating false positives on unreserved identifiers (`update`, `delete`, `insert`, `merge`), `:bind` names, and `substring(... FOR ...)` / `overlay(... FOR ...)`.
 - Guard `db.transaction` and `Qsql.source.transaction` against starting inside `db.pipeline`; harden `db.transaction` rollback/fatal cleanup and `db.describe` exception cleanup.
