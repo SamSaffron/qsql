@@ -227,7 +227,7 @@ module Qsql
       if json
         payload = Show.payload(db, name, target)
         out.puts Show.json(payload)
-        return payload[:status] == "ok" ? 0 : 1
+        return payload[:status] == "fail" ? 1 : 0
       end
       return show_statement(db, target, out) if Statement === target
       return show_hydration(db, name, out, target.qsql_hydration_details) if hydration?(target)

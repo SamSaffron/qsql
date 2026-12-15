@@ -19,13 +19,9 @@ module Qsql
 
     def self.payload(db, name, target)
       node, error = inspect_target(db, name, target)
-      result = {}
-      node.each do |key, value|
-        result[key] = value
-        result[:sql_only] = db.nil? if key == :status
-      end
-      result[:error] = error if error
-      result
+      node[:sql_only] = db.nil?
+      node[:error] = error if error
+      node
     end
 
     # Offline SQL and bind expansion shared by text and JSON --sql-only output.
@@ -58,29 +54,14 @@ module Qsql
       return inspect_sql_only_statement(statement) unless db
 
       result = Check.check(db, statement, Float::INFINITY, dependencies: false)
-      base = result.to_h
-      node = {
+      node = result.to_h.merge(
         kind: "statement",
-        name: base[:name],
-        status: base[:status].to_s,
+        status: result.status.to_s,
         query: query_name(statement),
-        parts: statement.parts.map(&:to_s),
-        location: base[:location],
-        arity: base[:arity]&.to_s,
-        plan: base[:plan],
-        params: base[:params]&.map { |p| { name: p[:name].to_s, type: p[:type] } },
-        binds: result.params&.each_with_index&.map { |p, i| { name: p.name.to_s, position: i + 1 } },
-        columns: base[:columns],
-        keyed: base[:keyed]&.map(&:to_s),
-        skip_if_empty: base[:skip_if_empty]&.to_s,
-        writes: base[:writes],
-        cost: base[:cost],
-        planned: base[:planned],
-        message: base[:message],
-        sqlstate: base[:sqlstate],
-        sql: base[:sql],
-        row_source: (statement.query.row_source if result.status != :fail && statement.query.row_source)
-      }.compact
+        parts: statement.parts,
+        binds: result.params&.each_with_index&.map { |p, i| { name: p.name, position: i + 1 } },
+        row_source: (statement.query.row_source unless result.status == :fail)
+      ).compact
       error = { code: "check_failed", message: result.message, sqlstate: result.sqlstate }.compact if result.status == :fail
       [node, error]
     end
