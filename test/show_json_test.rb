@@ -302,7 +302,7 @@ class ShowJsonTest < QsqlTest
 
     code, strict_err = cli("show", "--json", "--strict", "Forum::UserById", "examples/forum.rb")
     assert_equal 2, code
-    assert_includes strict_err, "--strict is only for check"
+    assert_includes strict_err, "--strict is not supported by show"
 
     code, missing_path = cli("show", "--json", "Forum::UserById")
     assert_equal 2, code

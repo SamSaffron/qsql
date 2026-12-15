@@ -55,7 +55,7 @@ module Qsql
         options = check_options(options)
         return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
       elsif command == "show" && (invalid = options.keys - [:database, :sql_only, :json]).any?
-        raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is only for check"
+        raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is not supported by show"
       end
 
       inputs = load_files(paths)
