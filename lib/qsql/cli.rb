@@ -11,7 +11,7 @@ module Qsql
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
              qsql callers NAME [options] PATH... find static Ruby callers of a query or variant (no load)
 
-      PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
+      PATH is a Ruby file or a directory of query files. callers parses files; other commands load them without your app.
       Only declarations in PATH are audit roots. Required files may supply association children;
       pass those files too to check their independent queries and variants.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
@@ -47,8 +47,8 @@ module Qsql
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
-      name = paths.shift if command == "show" || command == "callers"
-      return out.puts(parser.help) || 2 if !%w[check show callers].include?(command) || paths.empty? || ((command == "show" || command == "callers") && !name)
+      name = paths.shift if %w[show callers].include?(command)
+      return out.puts(parser.help) || 2 if !%w[check show callers].include?(command) || paths.empty?
 
       if command == "callers"
         if (invalid = options.keys - [:json]).any?

@@ -135,8 +135,19 @@ module Qsql
 
       private
 
-      def push_scope(path) = (@nesting.push(path || [Object.new]); begin; yield; ensure; @nesting.pop; end)
-      def with_pipeline_vars(vars) = (saved, @pipeline_vars = @pipeline_vars, vars; begin; yield; ensure; @pipeline_vars = saved; end)
+      def push_scope(path)
+        @nesting.push(path || [Object.new])
+        yield
+      ensure
+        @nesting.pop
+      end
+
+      def with_pipeline_vars(vars)
+        saved, @pipeline_vars = @pipeline_vars, vars
+        yield
+      ensure
+        @pipeline_vars = saved
+      end
 
       def pipeline_param(params)
         case params
@@ -215,10 +226,34 @@ module Qsql
         end
       end
 
-      def declaration_path(node) = ((abs, parts = raw_const(node)) && parts ? (abs ? parts : ((@nesting.last&.all?(Symbol) ? @nesting.last : []) + parts if @nesting.empty? || @nesting.last&.all?(Symbol))) : nil)
-      def static_name(node) = (n = unwrap(node); Prism::SymbolNode === n || Prism::StringNode === n ? n.unescaped : (n.parts.map(&:unescaped).join if Prism::InterpolatedStringNode === n && n.parts.all?(Prism::StringNode)))
-      def unwrap(node) = (node = node.body.body.first while Prism::ParenthesesNode === node && Prism::StatementsNode === node.body && node.body.body.size == 1; node)
-      def record_ref(node, hit) = hit ? record(node, hit.merge(certainty: "uncertain", reason: hit[:reason] || "referenced without direct .call"), hit[:dynamic] ? "dynamic" : "reference") : false
+      def declaration_path(node)
+        absolute, parts = raw_const(node)
+        return unless parts
+        return parts if absolute || @nesting.empty?
+        @nesting.last + parts if @nesting.last.all?(Symbol)
+      end
+
+      def static_name(node)
+        node = unwrap(node)
+        case node
+        when Prism::SymbolNode, Prism::StringNode then node.unescaped
+        when Prism::InterpolatedStringNode
+          node.parts.map(&:unescaped).join if node.parts.all?(Prism::StringNode)
+        end
+      end
+
+      def unwrap(node)
+        while Prism::ParenthesesNode === node && Prism::StatementsNode === node.body && node.body.body.size == 1
+          node = node.body.body.first
+        end
+        node
+      end
+
+      def record_ref(node, hit)
+        return false unless hit
+        reason = hit[:reason] || "referenced without direct .call"
+        record(node, hit.merge(certainty: "uncertain", reason:), hit[:dynamic] ? "dynamic" : "reference")
+      end
 
       def record(node, hit, kind)
         loc = node.location
