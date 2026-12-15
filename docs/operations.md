@@ -10,22 +10,28 @@ qsql check --strict --json --lint examples/forum.rb
 ```
 
 - **`list`** prints one line per base query: name, base binds, return mode, optional parts and location. No database or variant enumeration. `--json` returns `queries` and `errors`; each query’s `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors retain usable entries but exit 1.
-- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures.
+- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures. `--json` returns structured metadata and errors in either mode.
 - **`check`** uses PostgreSQL 16+ to describe statements, validate shapes and associations, and run `EXPLAIN (GENERIC_PLAN)` where applicable. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
 - **`--strict`** fails on empty input or incomplete variant coverage. Compatible variants are checked up to `--max-variants` (default 4,096 per query); increase it if needed. A sequential scan remains a performance warning, not a failure. `show` resolves an exact variant independently of this cap.
 - **`--lint`** flags strings interpolated directly in recognized query, optional-part, and fragment declarations, before requiring those files or connecting. Use binds for requests and declared fragments or parts for static structure. Requires Prism (bundled with standard Ruby 3.3+). It isn't a proof of source provenance or general Ruby data-flow analysis.
 
 Only requested files supply audit roots; include dependencies to check them independently. Commands load **trusted Ruby files**, not sandboxed code. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
 
-The database comes from `--database`, `DATABASE_URL`, or the usual `PG*` variables. In Rails use:
+### Table impact
+
+`qsql affected --table public.topics app/queries` loads trusted Ruby and lists matching variants and locations. PostgreSQL resolves names and expands views; each variant gets a separate transaction to inspect parse/rewrite locks without executing it. Use a development database. Optimized-away references count; triggers, dynamic SQL and runtime partition routing aren't covered. `--json` includes matches and errors. Unsupported utilities, errors and incomplete coverage (`--max-variants`) exit 1.
+
+### Rails checks
+
+CLI connection: `--database`, `DATABASE_URL`, then `PG*`. In Rails:
 
 ```sh
 RAILS_ENV=production QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bundle exec rake qsql:check:json
 ```
 
-The Rails task loads `config/application.rb` and the query files, **not** `config/environment.rb`, initializers, or models. It uses the environment's primary database configuration (including URL override and search path). Put settings it needs where it can read them before app boot. `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1`, and `QSQL_MAX_VARIANTS` work with the CLI and Rails tasks.
+The task loads `config/application.rb` and queries, not `config/environment.rb`, initializers or models. Configure the primary database (including URL overrides and search path) before boot. Rails and CLI checks honor `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1` and `QSQL_MAX_VARIANTS`.
 
-A `?` after a type means it can be `nil`. The checker looks for a `NOT NULL` column that can't be made null by a join or grouping; use an alias such as `AS "name?"` or `AS "name!"` to override nullability deliberately.
+`?` marks nullable types. Infer non-null from `NOT NULL` absent null-introducing joins or grouping. Override deliberately with `AS "name?"` or `AS "name!"`.
 
 ## Instrumentation
 
@@ -36,13 +42,13 @@ end
 # Later: Qsql.unsubscribe(listener)
 ```
 
-Statement events carry `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. On error they carry a `Qsql::ErrorSummary` (`class_name`, `sqlstate`), **not** the exception or server message. Bound values aren't included, but SQL literals are: keep request values in binds. Don't log the caller's raw exception or cause unredacted. A Ruby shaping error (e.g. duplicate `index_by` key) still raises to the caller; successful SQL doesn't become a failed statement event.
+Statement events carry `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. Errors include `Qsql::ErrorSummary` (`class_name`, `sqlstate`), **not** the exception or server message. Events include SQL literals, not binds. Bind request values; redact exceptions and causes before logging. Ruby shaping errors (e.g. duplicate `index_by` keys) raise without changing successful SQL events.
 
 `Qsql.subscribe(:pipeline) { |event| ... }` reports `statement_count`, `sync_count`, and `connection`. It counts commands sent, including those PostgreSQL skipped after an error, and the acknowledged execution Sync. It excludes unsent calls, prepares, compilation Describe, post-Sync cache maintenance, standalone queries, and batches without an acknowledged Sync. This measures warm batch boundaries, not every network exchange.
 
 ### Rails logging and profiling
 
-The Railtie forwards statement events as `sql.qsql` via `ActiveSupport::Notifications`. Use `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` for auxiliary work or `config.qsql.notifications = false` to turn off the bridge. Without an interested subscriber, statement timing and event allocation are skipped. The bridge still reports **statements**, not network trips.
+The Railtie forwards **statements**, not trips, via `ActiveSupport::Notifications` (`sql.qsql`). Rename auxiliary events with `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` or disable forwarding with `config.qsql.notifications = false`. Without subscribers, timing and event allocation are skipped.
 
 ```ruby
 ActiveSupport::Notifications.subscribe("sql.qsql") do |event|

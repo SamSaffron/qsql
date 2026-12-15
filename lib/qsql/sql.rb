@@ -39,6 +39,16 @@ module Qsql
       false
     end
 
+    # All /*name*/ markers outside strings, identifiers and other comments, in appearance order.
+    def self.markers(sql)
+      found = []
+      sql.scan(TOKEN) do
+        name = $~[:block]&.[](%r{\A/\*(\w+)\*/\z}, 1)
+        found << name if name && !found.include?(name)
+      end
+      found
+    end
+
     # Switch each /*name*/ marker on (its SQL) or off. An off marker alone on its line takes the line with it.
     def self.switch(sql, markers, replacements)
       switched = sql.gsub(TOKEN) do
