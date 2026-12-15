@@ -25,7 +25,7 @@ bundle exec rake bench:publish # publish a report from clean benchmark inputs
 
 The full run records unrounded samples in `tmp/bench/results.json` without overwriting the report. Publication requires committed benchmark inputs and archives `RESULTS.md`, `results.json`, and the exact `Gemfile.lock` under `tmp/bench/publication-*`. Keep that directory with the report. To reproduce a result, check out the recorded revision, restore its lockfile, and use the recorded runtime and benchmark overrides. The original dirty-tree timings are historical; the fingerprint doesn't reconstruct the modified source.
 
-For more focused comparisons with the same dependencies, use `bench/rails_allocations.rb` (Rails-leased, global direct, and sidecar), `bench/hydration.rb`, or `bench/row_projection.rb` against a disposable database. The script headers describe setup and comparison options.
+For more focused comparisons with the same dependencies, use `bench/rails_allocations.rb` (Rails-leased, global direct, and sidecar), `bench/hydration.rb`, or `bench/row_projection.rb` against a disposable database. The script headers describe setup and comparison options. The allocation benchmark validates its direct write allowlists during setup, outside the measured loop, just as Rails does at boot.
 
 ### Pipeline measurements
 

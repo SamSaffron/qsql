@@ -44,9 +44,11 @@ module RailsAllocations
       "Default Qsql.with and read pipeline" => -> { Qsql.with { |db| db.pipeline { |p| p.call(Row, id: 1) }.value } },
       "Checked one-row hydration" => -> { Qsql::Rails.instantiate(Item, typed) }
     }
-    # Select the same source as config.qsql.pools = :direct without booting an app.
+    # Set up the same source as config.qsql.pools = :direct without booting an app.
     direct = Qsql::Rails::DirectSource.new(prepare: true, max_prepared: Qsql::DB::MAX_PREPARED,
                                           pooler: :auto, allowed_writes: [Write.label])
+    # Run the boot-time validation on versions that provide it; older baselines predate it.
+    direct.validate_allowed_writes! if direct.respond_to?(:validate_allowed_writes!)
     direct_cases = {
       "Direct Qsql.with only" => -> { Qsql.with { :ok } },
       "Direct Qsql.with and typed read" => cases.fetch("Default Qsql.with and typed read"),
