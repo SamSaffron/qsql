@@ -324,10 +324,13 @@ module Qsql
       end
     end
 
+    # A snapshot of part names and the markers they replace, without registering variants.
+    def optional_markers = @optionals.transform_values(&:keys)
+
     # Every combination of optional parts that can be switched on together (parts that replace the
     # same marker are alternatives), or nil when there are more than limit.
     def combinations(limit)
-      markers = @optionals.transform_values(&:keys)
+      markers = optional_markers
       @optionals.each_key.reduce([[]]) do |combos, part|
         more = combos.filter_map { |combo| combo + [part] if combo.none? { |other| markers[other].intersect?(markers[part]) } }
         return nil if combos.size + more.size > limit

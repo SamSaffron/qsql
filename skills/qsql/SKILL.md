@@ -48,6 +48,6 @@ For an existing serializer that calls Active Record's `instantiate` on JSON or p
 ## Verify
 
 - Run `qsql check --strict --json --lint PATH`, or `QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bin/rake qsql:check:json` in Rails. Strict mode fails on empty or incomplete coverage, not on a sequential-scan warning. Raise `QSQL_MAX_VARIANTS` if needed. Lint flags direct Ruby interpolation in SQL declarations; it does not prove where values came from.
-- Use `qsql show --sql-only NAME PATH` to expand an exact query, variant, or load plan without a database. Omit `--sql-only` for column and bind types. Both commands load **trusted Ruby files**; `check` describes and plans SQL without running the statements. Rails needs database configuration before initializers run.
+- Discover queries with `qsql list PATH`. Expand variants or plans offline with `qsql show --sql-only NAME PATH`; omit `--sql-only` for types. Commands load **trusted Ruby files**. `check` plans without executing SQL. Configure Rails databases before initializers run.
 - Test the real call path and assert the result. For access-scoped queries, test both a caller who should see a row and one who must not.
 - Project instructions win: look for an `AGENTS.md` next to the query files.

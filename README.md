@@ -55,12 +55,13 @@ Use `Qsql.source.transaction` for Rails-managed transactions and callbacks. Opt-
 ## Check
 
 ```sh
-bundle exec qsql show --sql-only UserQueries::ById app/queries  # no database
+bundle exec qsql list app/queries
+bundle exec qsql show --sql-only UserQueries::ById app/queries
 bundle exec qsql check --strict --json --lint app/queries       # live schema
 # Rails: QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bin/rake qsql:check:json
 ```
 
-`show` expands an exact query, variant (`'QueryName[part]'`), or named load plan. Omit `--sql-only` to see database types and signatures. `check` plans SQL without executing the statements. Strict mode fails on empty or incomplete coverage; `--lint` flags direct Ruby interpolation in query declarations. Both commands **load trusted Ruby files**. Neither proves access rules: test who can and can't see the same row. [Audit options and coverage](docs/operations.md#check-and-show).
+`list` shows names, base binds, optional parts and locations offline. `show` expands a query, variant (`'QueryName[part]'`) or plan; omit `--sql-only` for database types. `check` plans without executing SQL. Strict mode requires complete, nonempty coverage; `--lint` flags direct interpolation. All **load trusted Ruby files**. Test authorization separately with permitted and excluded viewers. [Audit options and coverage](docs/operations.md#check-and-show).
 
 ## Batch reads
 

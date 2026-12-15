@@ -132,6 +132,66 @@ class AuditCliTest < QsqlTest
     end
   end
 
+  def test_list_is_offline_and_scoped_to_declarations_without_building_variants
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "other.rb"), "module Other; extend Qsql::Queries; Hidden = value('SELECT 1'); end")
+      file = File.join(dir, "catalog.rb")
+      File.write(file, <<~'RUBY')
+        require_relative 'other'
+        def PG.connect(*) = raise('unexpected connection')
+        module Catalog
+          extend Qsql::Queries
+          fragment :fields, ':id::int AS id'
+          Search = many("SELECT {fields}, ':literal' WHERE :id > 0 /*filter*/ /*sort*/").index_by(:id)
+          Search.optional :recent, filter: 'AND created_at > :since', sort: 'ORDER BY created_at'
+          Search.optional :oldest, sort: 'ORDER BY id'
+          def Search.combinations(*) = raise('enumerated variants')
+          def Search.variant(*) = raise('registered variant')
+          Count = value('SELECT count(*) FROM items')
+        end
+      RUBY
+      code, out = cli("list", file, file)
+      assert_equal 0, code, out
+      assert_equal <<~TEXT, out
+        Catalog::Search(id) -> many.index_by(:id)  parts: recent, oldest  #{file}:6
+        Catalog::Count() -> value  #{file}:11
+      TEXT
+      code, out = cli("list", "--json", file)
+      assert_equal 0, code, out
+      data = JSON.parse(out)
+      assert_empty data.fetch("errors")
+      assert_equal %w[Catalog::Search Catalog::Count], data.fetch("queries").map { |q| q.fetch("name") }
+      assert_equal({ "name" => "Catalog::Search", "location" => "#{file}:6", "arity" => "many", "binds" => ["id"], "keyed" => %w[index id],
+                     "parts" => { "recent" => %w[filter sort], "oldest" => ["sort"] } }, data["queries"].first)
+    end
+  end
+
+  def test_list_reports_load_and_bind_errors_alongside_usable_queries
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "partial.rb"), <<~'RUBY')
+        module Partial
+          extend Qsql::Queries
+          Bad = value('SELECT $1')
+          Good = value('SELECT 2')
+        end
+      RUBY
+      File.write(File.join(dir, "broken.rb"), "raise 'file did not load'")
+      code, out = cli("list", "--json", dir)
+      assert_equal 1, code, out
+      data = JSON.parse(out)
+      assert_equal ["Partial::Good"], data.fetch("queries").map { |q| q.fetch("name") }
+      assert_equal ["RuntimeError: file did not load", "found $1; use :named binds only"], data.fetch("errors").map { |e| e.fetch("message") }
+    end
+  end
+
+  def test_list_rejects_check_and_show_options_before_loading_files
+    %w[--strict --sql-only].each do |flag|
+      code, out = in_process("list", flag, "missing.rb")
+      assert_equal 2, code
+      assert_includes out, "#{flag} is not supported by list"
+    end
+  end
+
   def test_show_sql_only_expands_the_exact_variant_before_any_connection
     Dir.mktmpdir do |dir|
       file = File.join(dir, "offline.rb")
