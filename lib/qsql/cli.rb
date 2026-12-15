@@ -3,6 +3,7 @@
 require "optparse"
 require "qsql"
 require "qsql/rails/hydration"
+require "qsql/show"
 
 module Qsql
   module CLI
@@ -65,7 +66,7 @@ module Qsql
         options = check_options(options)
         return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
       else
-        allowed = command == "list" ? [:json] : [:database, :sql_only]
+        allowed = command == "list" ? [:json] : [:database, :sql_only, :json]
         if (invalid = (options.keys - allowed).first)
           raise OptionParser::InvalidOption, "--#{invalid.to_s.tr("_", "-")} is not supported by #{command}"
         end
@@ -74,12 +75,17 @@ module Qsql
       inputs = load_files(paths)
       return list(inputs, out, json: options[:json]) if command == "list"
       if command == "show" && !inputs.errors.empty?
-        out.puts Check.text(inputs.errors)
+        if options[:json]
+          message = inputs.errors.map { |e| "#{e.location}: #{e.message}" }.join("; ")
+          out.puts Show.json(Show.error_payload(:load_error, message, name:, sql_only: options[:sql_only], errors: inputs.errors.map(&:to_h)))
+        else
+          out.puts Check.text(inputs.errors)
+        end
         return 1
       end
       return check(nil, inputs, options, out) if command == "check" && inputs.queries.empty?
       target = resolve(name, inputs) if command == "show"
-      return show(nil, name, out, target) if options[:sql_only]
+      return show(nil, name, out, target, json: options[:json]) if options[:sql_only]
 
       url = options[:database] || ENV["DATABASE_URL"]
       pg = url ? PG.connect(url) : PG.connect
@@ -88,15 +94,24 @@ module Qsql
         require "qsql/affected"
         return Affected.run(db, inputs, table: options[:table], max_variants: options[:max_variants], json: options[:json], out:)
       end
-      command == "check" ? check(db, inputs, options, out) : show(db, name, out, target)
+      command == "check" ? check(db, inputs, options, out) : show(db, name, out, target, json: options[:json])
     rescue OptionParser::ParseError => e
       out.puts "qsql: #{e.message}"
       2
     rescue DefinitionError => e
-      out.puts "qsql: #{e.message}"
+      if command == "show" && options[:json]
+        out.puts Show.json(Show.error_payload(:definition_error, e.message, name:, sql_only: options[:sql_only]))
+      else
+        out.puts "qsql: #{e.message}"
+      end
       1
     rescue PG::ConnectionBad
-      out.puts "qsql: could not connect to PostgreSQL; check --database, DATABASE_URL and PG* variables"
+      message = "could not connect to PostgreSQL; check --database, DATABASE_URL and PG* variables"
+      if command == "show" && options[:json]
+        out.puts Show.json(Show.error_payload(:connection_error, message, name:, sql_only: options[:sql_only]))
+      else
+        out.puts "qsql: #{message}"
+      end
       1
     ensure
       pg&.close
@@ -236,9 +251,7 @@ module Qsql
     end
     private_class_method :registered_source?
 
-    def self.hydration?(target)
-      Kernel === target && Kernel.instance_method(:respond_to?).bind_call(target, :qsql_hydration_details)
-    end
+    def self.hydration?(target) = Show.hydration?(target)
     private_class_method :hydration?
 
     # An alias can live outside the query's namespace. Resolve only exact,
@@ -254,8 +267,13 @@ module Qsql
       nil
     end
 
-    def self.show(db, name, out, target = nil)
+    def self.show(db, name, out, target = nil, json: false)
       target ||= resolve(name)
+      if json
+        payload = Show.payload(db, name, target)
+        out.puts Show.json(payload)
+        return payload[:status] == "fail" ? 1 : 0
+      end
       return show_statement(db, target, out) if Statement === target
       return show_hydration(db, name, out, target.qsql_hydration_details) if hydration?(target)
 
@@ -275,7 +293,11 @@ module Qsql
       end
       status
     rescue DefinitionError => e
-      out.puts "qsql: #{e.message}"
+      if json
+        out.puts Show.json(Show.error_payload(:definition_error, e.message, name:, sql_only: db.nil?))
+      else
+        out.puts "qsql: #{e.message}"
+      end
       1
     end
 
@@ -310,15 +332,16 @@ module Qsql
     end
 
     def self.show_sql_statement(statement, out)
-      label = statement.label
-      body, names = SQL.number_binds(statement.query.sql_for(statement.parts))
-      binds = names.each_with_index.map { |name, i| "#{name.inspect} -> $#{i + 1}" }
-      out.puts label, "-- #{statement.query.location}", "/* #{label} */ #{body}",
+      expanded = Show.sql_only_statement(statement)
+      if (error = expanded[:error])
+        label = expanded[:label]
+        out.puts "qsql: #{label ? "#{label} (#{statement.query.location}): " : ""}#{error.message}"
+        return 1
+      end
+      binds = expanded[:names].each_with_index.map { |name, i| "#{name.inspect} -> $#{i + 1}" }
+      out.puts expanded[:label], "-- #{statement.query.location}", expanded[:sql],
         "binds: #{binds.empty? ? 'none' : binds.join(', ')}", ""
       0
-    rescue DefinitionError => e
-      out.puts "qsql: #{label ? "#{label} (#{statement.query.location}): " : ""}#{e.message}"
-      1
     end
     private_class_method :show_sql_statement
   end

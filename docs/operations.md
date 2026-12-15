@@ -10,7 +10,7 @@ qsql check --strict --json --lint examples/forum.rb
 ```
 
 - **`list`** prints one line per base query: name, base binds, return mode, optional parts and location. No database or variant enumeration. `--json` returns `queries` and `errors`; each query’s `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors retain usable entries but exit 1.
-- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures.
+- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures. `--json` returns structured metadata and errors in either mode.
 - **`check`** uses PostgreSQL 16+ to describe statements, validate shapes and associations, and run `EXPLAIN (GENERIC_PLAN)` where applicable. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
 - **`--strict`** fails on empty input or incomplete variant coverage. Compatible variants are checked up to `--max-variants` (default 4,096 per query); increase it if needed. A sequential scan remains a performance warning, not a failure. `show` resolves an exact variant independently of this cap.
 - **`--lint`** flags strings interpolated directly in recognized query, optional-part, and fragment declarations, before requiring those files or connecting. Use binds for requests and declared fragments or parts for static structure. Requires Prism (bundled with standard Ruby 3.3+). It isn't a proof of source provenance or general Ruby data-flow analysis.
