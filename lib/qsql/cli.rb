@@ -12,8 +12,9 @@ module Qsql
              qsql list [--json] PATH...         list query declarations without a database
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
              qsql affected --table NAME [options] PATH...  find statements referencing a table
+             qsql callers NAME [options] PATH... find static Ruby callers of a query or variant (no load)
 
-      PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
+      PATH is a Ruby file or a directory of query files. callers parses files; other commands load them without your app.
       Only declarations in PATH are audit roots. Required files may supply association children;
       pass those files too to check their independent queries and variants.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
@@ -50,8 +51,8 @@ module Qsql
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
-      name = paths.shift if command == "show"
-      return out.puts(parser.help) || 2 if !%w[check list show affected].include?(command) || paths.empty? || (command == "show" && !name)
+      name = paths.shift if %w[show callers].include?(command)
+      return out.puts(parser.help) || 2 if !%w[check list show affected callers].include?(command) || paths.empty? || (command == "show" && !name)
 
       if command == "affected"
         raise OptionParser::MissingArgument, "--table" if options[:table].to_s.empty?
@@ -61,6 +62,12 @@ module Qsql
         options[:max_variants] = check_options(options)[:max_variants]
       elsif options.key?(:table)
         raise OptionParser::InvalidOption, "--table is only for affected"
+      elsif command == "callers"
+        if (invalid = options.keys - [:json]).any?
+          raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is not supported for callers"
+        end
+        require "qsql/callers"
+        return Callers.run(name, paths, json: options[:json], out: out)
       elsif command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)

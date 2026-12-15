@@ -1,0 +1,182 @@
+# frozen_string_literal: true
+
+$LOAD_PATH.unshift File.expand_path("../lib", __dir__)
+require "json"
+require "minitest/autorun"
+require "open3"
+require "qsql/cli"
+require "stringio"
+require "tmpdir"
+
+class CallersTest < Minitest::Test
+  def run_cli(*args)
+    out = StringIO.new
+    [Qsql::CLI.run(args, out: out), out.string]
+  end
+
+  def with_files(files)
+    Dir.mktmpdir do |dir|
+      files.each do |rel, content|
+        path = File.join(dir, rel)
+        FileUtils.mkdir_p(File.dirname(path))
+        File.write(path, content)
+      end
+      yield dir
+    end
+  end
+
+  def test_direct_calls_namespaces_variants_and_non_calls
+    with_files("queries.rb" => <<~'RUBY', "app.rb" => <<~'RUBY') do |dir|
+      module Forum
+        extend Qsql::Queries
+        LatestTopics = many("SELECT 1 /*in_category*/ /*by_author*/")
+        LatestTopics.optional :in_category, "AND 1 = 1"
+        LatestTopics.optional :by_author, "AND 2 = 2"
+        LatestTopics.row { def unread? = false }
+        LatestTopics.has_many :tags, TagNames, foreign_key: :id
+        TopicList = LatestTopics.with(:tags)
+      end
+    RUBY
+      # Forum::LatestTopics.call(db) in comment
+      TEXT = "Forum::LatestTopics.call(db)"
+      module Forum
+        def self.quick(db) = self::LatestTopics.(db, viewer: 1, limit: 5)
+        class Feed
+          def load(db, parts)
+            LatestTopics.call(db, viewer: 1, limit: 10)
+            ::Forum::LatestTopics.variant(:in_category).call(db, viewer: 1, category_id: 2, limit: 5)
+            LatestTopics.variant(:by_author, :in_category).with(:tags).call(db, viewer: 1)
+            LatestTopics.variant(*parts).call(db, viewer: 1)
+            LatestTopics.compile!(db)
+          end
+        end
+      end
+      class Forum::Compact
+        def nope(db)
+          LatestTopics.call(db) # Ruby lexical nesting does not include Forum here
+        end
+      end
+    RUBY
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics", dir)
+      assert_equal 0, code, out
+      data = JSON.parse(out)
+      assert_equal "Forum::LatestTopics", data["target"]
+      assert_equal 2, data["files_scanned"]
+      rows = data["callers"].map { |c| [File.basename(c["file"]), c["line"], c["certainty"], c["kind"], c["variant"], c["reason"]] }
+      assert_equal [
+        ["app.rb", 4, "certain", "call", nil, nil],
+        ["app.rb", 7, "certain", "call", nil, nil],
+        ["app.rb", 8, "certain", "call", ["in_category"], nil],
+        ["app.rb", 9, "certain", "call", %w[by_author in_category], nil],
+        ["app.rb", 10, "uncertain", "call", nil, "dynamic variant arguments"],
+        ["queries.rb", 8, "uncertain", "reference", nil, "referenced without direct .call"]
+      ], rows
+
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics[in_category]", dir)
+      assert_equal 0, code, out
+      variant_rows = JSON.parse(out)["callers"].map { |c| [File.basename(c["file"]), c["line"], c["certainty"], c["variant"], c["reason"]] }
+      assert_equal [
+        ["app.rb", 8, "certain", ["in_category"], nil],
+        ["app.rb", 10, "uncertain", nil, "dynamic variant arguments"]
+      ], variant_rows
+
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics[by_author, in_category]", dir)
+      assert_equal 0, code, out
+      both = JSON.parse(out)
+      assert_equal "Forum::LatestTopics[by_author,in_category]", both["target"]
+      assert_equal [9, 10], both["callers"].map { |c| c["line"] }
+    end
+  end
+
+  def test_pipelines_and_dynamic_or_uncertain_calls
+    with_files("svc.rb" => <<~'RUBY') do |dir|
+      def batch(db, helper_pipe, mod, name, meth, extra)
+        db.pipeline do |p|
+          p.call(Forum::LatestTopics, viewer: 1, limit: 5)
+          p.call(Forum::LatestTopics.variant(:in_category), viewer: 1, category_id: 2, limit: 5)
+          p.call(Forum::LatestTopics.variant(:by_author, *extra), viewer: 1)
+        end
+        db.pipeline { _1.call(Forum::LatestTopics, viewer: 1, limit: 1) }
+        helper_pipe.call(Forum::LatestTopics, viewer: 1)
+        Forum::LatestTopics.public_send(:call, db, viewer: 1)
+        Forum::LatestTopics.public_send(meth, db)
+        Forum.const_get(:LatestTopics).call(db, viewer: 1)
+        Forum.const_get(name).call(db, viewer: 1)
+        mod::LatestTopics.call(db, viewer: 1)
+        run_helper(Forum::LatestTopics, db)
+      end
+    RUBY
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"].map { |c| [c["line"], c["certainty"], c["kind"], c["variant"], c["reason"]] }
+      assert_equal [
+        [3, "certain", "pipeline", nil, nil],
+        [4, "certain", "pipeline", ["in_category"], nil],
+        [5, "uncertain", "pipeline", ["by_author"], "dynamic variant arguments"],
+        [7, "certain", "pipeline", nil, nil],
+        [8, "uncertain", "pipeline", nil, "passed to .call on unknown receiver (possible pipeline)"],
+        [9, "certain", "call", nil, nil],
+        [10, "uncertain", "dynamic", nil, "dynamic dispatch via public_send"],
+        [11, "certain", "call", nil, nil],
+        [12, "uncertain", "dynamic", nil, "dynamic constant lookup on Forum via const_get"],
+        [13, "uncertain", "dynamic", nil, "dynamic namespace receiver for ::LatestTopics"],
+        [14, "uncertain", "reference", nil, "referenced without direct .call"]
+      ], rows
+
+      # Incompatible static part in dynamic variant (:by_author, *extra) is excluded for [in_category].
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics[in_category]", dir)
+      assert_equal 0, code, out
+      lines = JSON.parse(out)["callers"].map { |c| c["line"] }
+      assert_includes lines, 4
+      refute_includes lines, 5
+    end
+  end
+
+  def test_offline_never_loads_scanned_files_and_formats_text
+    with_files("danger.rb" => <<~'RUBY') do |dir|
+      File.write(File.join(__dir__, "executed"), "boom")
+      raise "scanned file must never be loaded"
+      Forum::UserById.call(db, id: 7)
+    RUBY
+      env = { "DATABASE_URL" => "postgres://invalid.invalid:1/nope", "PGHOST" => "/nonexistent" }
+      stdout, stderr, status = Open3.capture3(env, RbConfig.ruby, "-Ilib", "exe/qsql", "callers", "Forum::UserById", dir)
+      assert_empty stderr
+      assert_equal 0, status.exitstatus, stdout
+      refute File.exist?(File.join(dir, "executed"))
+      assert_includes stdout, "certain   call"
+      assert_includes stdout, "danger.rb:3"
+      assert_includes stdout, "1 certain, 0 uncertain (1 file scanned)"
+    end
+  end
+
+  def test_errors_and_cli_validation
+    with_files("broken.rb" => "def oops(\n") do |dir|
+      missing = File.join(dir, "missing.rb")
+      code, out = run_cli("callers", "Forum::UserById", dir, missing)
+      assert_equal 1, code
+      assert_includes out, "syntax error"
+      assert_includes out, "No such file or directory"
+      assert_includes out, "2 errors"
+
+      code, out = run_cli("callers", "--json", "Forum::UserById", dir)
+      assert_equal 1, code
+      assert_equal 1, JSON.parse(out)["errors"].size
+    end
+
+    code, out = run_cli("callers", "not_a_const", "examples/forum.rb")
+    assert_equal 1, code
+    assert_includes out, "invalid query name"
+
+    code, out = run_cli("callers", "Forum::UserById[]", "examples/forum.rb")
+    assert_equal 1, code
+    assert_includes out, "invalid variant parts"
+
+    code, out = run_cli("callers", "--strict", "Forum::UserById", "examples/forum.rb")
+    assert_equal 2, code
+    assert_includes out, "--strict is not supported for callers"
+
+    code, out = run_cli("callers", "Forum::UserById")
+    assert_equal 2, code
+    assert_includes out, "qsql callers NAME"
+  end
+end
