@@ -296,7 +296,7 @@ module Qsql
         unless String === text
           raise DefinitionError, "#{site}: optional part #{part.inspect} SQL for /*#{marker}*/ must be a String"
         end
-        SQL.marker?(@template, marker) or raise DefinitionError, "#{@location}: no /*#{marker}*/ marker in the SQL"
+        SQL.marker?(@template, marker) or raise DefinitionError, missing_marker_message(marker)
         [marker.to_sym, @owner.send(:expand, text.strip, location)]
       end
       locations[part] = site
@@ -414,14 +414,21 @@ module Qsql
     # All variants share one row class and one result shape.
     def row_class_for(statement)
       shape = statement.columns.each_with_index.map { |c, i| [c.name, statement.result_signature[i][1]] }
-      @shape ||= shape
-      shape == @shape or statement.fail!("returns different columns than #{name}; optional parts must not change the SELECT list")
-      return unless %i[many one].include?(@arity)
-      overlap = @associations.keys.map(&:to_s) & shape.map(&:first)
-      overlap.empty? or statement.fail!("association :#{overlap.first} has the same name as a column")
-      if @keyed && !shape.any? { |name, _| name == @keyed.last }
-        statement.fail!("does not select #{@keyed.last}; select it or change the key column")
+      if @shape
+        shape == @shape or statement.fail!(projection_mismatch_message(statement))
       end
+      if %i[many one].include?(@arity)
+        overlap = @associations.keys.map(&:to_s) & shape.map(&:first)
+        overlap.empty? or statement.fail!("association :#{overlap.first} has the same name as a column")
+        if @keyed && !shape.any? { |name, _| name == @keyed.last }
+          statement.fail!("does not select #{@keyed.last}; select it or change the key column")
+        end
+      end
+      unless @shape
+        @shape = shape
+        @shape_statement = statement
+      end
+      return unless %i[many one].include?(@arity)
       @row_source ||= Row.source(self, statement.columns)
       @row_class ||= Row.build(self, @row_source, @row_blocks, @shape, statement.signature.map(&:last))
     end
@@ -429,6 +436,55 @@ module Qsql
     def seal! = @sealed = true
 
     private
+
+    def missing_marker_message(marker)
+      available = SQL.markers(@template)
+      if available.empty?
+        "#{@location}: no /*#{marker}*/ marker in the SQL (available markers: none)"
+      else
+        suggestion = if defined?(DidYouMean::SpellChecker)
+          DidYouMean::SpellChecker.new(dictionary: available).correct(marker.to_s).first
+        end
+        listed = available.map { |m| "/*#{m}*/" }.join(", ")
+        hint = suggestion ? "; did you mean /*#{suggestion}*/?" : ""
+        "#{@location}: no /*#{marker}*/ marker in the SQL#{hint} (available markers: #{listed})"
+      end
+    end
+
+    def projection_mismatch_message(statement)
+      expected = column_descriptors(@shape_statement)
+      actual = column_descriptors(statement)
+      expected_by_name = expected.to_h { |col_name, id, type| [col_name, [id, type]] }
+      actual_by_name = actual.to_h { |col_name, id, type| [col_name, [id, type]] }
+
+      diff = []
+      missing = expected.filter_map { |col_name, _, type| "#{col_name} #{type}" unless actual_by_name.key?(col_name) }
+      added = actual.filter_map { |col_name, _, type| "#{col_name} #{type}" unless expected_by_name.key?(col_name) }
+      changed = expected.filter_map do |col_name, exp_id, exp_type|
+        next unless (act = actual_by_name[col_name])
+        act_id, act_type = act
+        "#{col_name} #{exp_type} -> #{act_type}" if exp_id != act_id
+      end
+      common_expected = expected.filter_map { |col_name, _, _| col_name if actual_by_name.key?(col_name) }
+      common_actual = actual.filter_map { |col_name, _, _| col_name if expected_by_name.key?(col_name) }
+
+      diff << "missing: #{missing.join(', ')}" unless missing.empty?
+      diff << "added: #{added.join(', ')}" unless added.empty?
+      diff << "type changed: #{changed.join(', ')}" unless changed.empty?
+      diff << "reordered" if common_expected != common_actual
+
+      expected_list = expected.map { |col_name, _, type| "#{col_name} #{type}" }.join(", ")
+      actual_list = actual.map { |col_name, _, type| "#{col_name} #{type}" }.join(", ")
+      "returns different columns than #{@shape_statement.label}; optional parts must not change the SELECT list " \
+        "(#{diff.join('; ')}; expected: #{expected_list}; got: #{actual_list})"
+    end
+
+    def column_descriptors(statement)
+      statement.columns.each_with_index.map do |col, i|
+        identity = statement.result_signature[i][1]
+        [col.name, identity, Integer === identity ? col.type : identity.to_s]
+      end
+    end
 
     def key_rows(mode, column)
       definable!
