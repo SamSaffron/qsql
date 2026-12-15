@@ -9,6 +9,7 @@ module Qsql
     USAGE = <<~TEXT
       usage: qsql check [options] PATH...        verify every query against the database
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
+             qsql callers NAME [options] PATH... find static Ruby callers of a query or variant (no load)
 
       PATH is a Ruby file or a directory of query files. They are loaded on their own, without your app.
       Only declarations in PATH are audit roots. Required files may supply association children;
@@ -46,10 +47,16 @@ module Qsql
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
-      name = paths.shift if command == "show"
-      return out.puts(parser.help) || 2 if !%w[check show].include?(command) || paths.empty? || (command == "show" && !name)
+      name = paths.shift if command == "show" || command == "callers"
+      return out.puts(parser.help) || 2 if !%w[check show callers].include?(command) || paths.empty? || ((command == "show" || command == "callers") && !name)
 
-      if command == "check"
+      if command == "callers"
+        if (invalid = options.keys - [:json]).any?
+          raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is not supported for callers"
+        end
+        require "qsql/callers"
+        return Callers.run(name, paths, json: options[:json], out: out)
+      elsif command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)
         return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)

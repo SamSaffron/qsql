@@ -100,7 +100,7 @@ In the [published benchmark](https://github.com/SamSaffron/qsql/blob/main/bench/
 
 ### For coding agents
 
-The gem ships a short [qsql skill](skills/qsql/SKILL.md) with common mistakes and verification commands. Copy it into your app:
+Find callers offline (no load): `qsql callers UserQueries::ById [--json] app` (flags uncertain dynamic calls). Copy the [qsql skill](skills/qsql/SKILL.md):
 
 ```sh
 mkdir -p .agents/skills
