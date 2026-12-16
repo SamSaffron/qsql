@@ -44,6 +44,31 @@ class ExecutionTest < QsqlTest
     pg&.close
   end
 
+  def test_bind_values_never_change_the_sql_postgresql_receives
+    q = queries do
+      fragment :copy, ":term::text AS repeated"
+      const_set(:Echo, tuples(<<~SQL))
+        SELECT current_query() AS source, :term::text AS term, {copy}, :pattern::text AS pattern
+      SQL
+    end
+    echo = q::Echo.compile!(db)
+    assert_equal %i[term pattern], echo.params.map(&:name)
+    assert_includes echo.sql, "$1::text AS term, $1::text AS repeated, $2::text AS pattern"
+
+    terms = ["plain", "why?", "really??", "O'Brien", "a\\b", "x\ny", ":term", "$1", "{copy}", "/*filter*/", "50%_off"]
+    binds = terms.map { |term| { term:, pattern: "%#{term}%" } }
+    # current_query() reports the server's SQL, not just the template cached in Ruby.
+    expected = terms.map { |term| [[echo.sql, term, term, "%#{term}%"]] }
+    # Both views share the prepared cache. Exercise unnamed execution first.
+    [[db.unprepared, false], [db, true]].each do |connection, named|
+      assert_equal expected, binds.map { |args| echo.call(connection, **args) }
+      assert_equal named, db.prepared.include?(echo.pg_name)
+      batch = connection.pipeline { |p| binds.map { |args| p.call(echo, **args) } }
+      assert_equal expected, batch.map(&:value)
+      assert_equal named, db.prepared.include?(echo.pg_name)
+    end
+  end
+
   def test_locked_cte_can_batch_update_and_feed_typed_returning_into_another_write
     db.pg.exec(<<~SQL).clear
       CREATE TABLE write_jobs (id bigint PRIMARY KEY, attempts integer NOT NULL);

@@ -16,7 +16,7 @@ module Qsql
         options = CLI.check_options(json:)
         if options[:lint]
           files = Qsql::Rails.query_files(app)
-          return 1 if CLI.lint_failed?(files, json:, out:)
+          return 1 if CLI.lint_failed?(files, json:, out:, static_sql: options[:static_sql])
         end
         db = connect(app, err) or return 1
         inputs = CLI.load_files(files || Qsql::Rails.query_files(app))

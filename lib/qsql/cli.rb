@@ -47,6 +47,7 @@ module Qsql
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--strict", "fail if no queries or not all variants checked (QSQL_CHECK_STRICT=1)") { options[:strict] = true }
         o.on("--lint", "reject direct Ruby interpolation in declared SQL (QSQL_CHECK_LINT=1; no taint analysis)") { options[:lint] = true }
+        o.on("--static-sql", "require literal SQL in recognized declarations; implies --lint (QSQL_CHECK_STATIC_SQL=1)") { options[:static_sql] = true }
         o.on("--seq-scan-rows N", Integer, "warn on sequential scans of tables this big (default 10000)") { |n| options[:seq_scan_rows] = n }
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
@@ -71,7 +72,7 @@ module Qsql
       elsif command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)
-        return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:)
+        return 1 if options[:lint] && lint_failed?(paths, json: options[:json], out:, static_sql: options[:static_sql])
       else
         allowed = command == "list" ? [:json] : [:database, :sql_only, :json]
         if (invalid = (options.keys - allowed).first)
@@ -129,14 +130,22 @@ module Qsql
       unless /\A[0-9]+\z/.match?(max.to_s) && max.to_i.positive?
         raise OptionParser::InvalidArgument, "--max-variants / QSQL_MAX_VARIANTS must be a positive integer"
       end
-      CHECK_DEFAULTS.merge(strict: ENV["QSQL_CHECK_STRICT"] == "1", lint: ENV["QSQL_CHECK_LINT"] == "1", **options, max_variants: max.to_i)
+      merged = CHECK_DEFAULTS.merge(
+        strict: ENV["QSQL_CHECK_STRICT"] == "1",
+        lint: ENV["QSQL_CHECK_LINT"] == "1",
+        static_sql: ENV["QSQL_CHECK_STATIC_SQL"] == "1",
+        **options,
+        max_variants: max.to_i
+      )
+      merged[:lint] ||= merged[:static_sql]
+      merged
     end
 
     # Reject source issues before evaluating the Ruby files or connecting.
-    def self.lint_failed?(paths, json:, out:)
+    def self.lint_failed?(paths, json:, out:, static_sql: false)
       require "qsql/source_lint"
       files = input_files(paths).map { |file| ruby_path(file) }.uniq
-      results = files.flat_map { |path| path.end_with?(".rb") && File.file?(path) ? SourceLint.check(path) : [] }
+      results = files.flat_map { |path| path.end_with?(".rb") && File.file?(path) ? SourceLint.check(path, static_sql:) : [] }
       return false if results.empty?
 
       out.puts json ? Check.json(results) : Check.text(results)

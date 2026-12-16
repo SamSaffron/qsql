@@ -6,14 +6,16 @@
 qsql list --json examples/forum.rb
 qsql show --sql-only 'Forum::LatestTopics[in_category]' examples/forum.rb
 qsql show Forum::TopicList examples/forum.rb
-qsql check --strict --json --lint examples/forum.rb
+qsql check --strict --json --static-sql examples/forum.rb
 ```
 
-- **`list`** prints one line per base query: name, base binds, return mode, optional parts and location. No database or variant enumeration. `--json` returns `queries` and `errors`; each query’s `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors retain usable entries but exit 1.
-- **`show --sql-only`** expands exact variants and plan children offline, including binds. Hydrations show model and mappings without loading models. Normal `show` adds database signatures. `--json` returns structured metadata and errors in either mode.
+- **`list`** shows base queries, binds, return modes, parts and locations offline without enumerating variants. `--json` returns `queries` and `errors`; `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors preserve usable entries but exit 1.
+- **`show --sql-only`** expands variants and plan children offline, including binds. Hydrations show models and mappings without loading models. Normal `show` adds database signatures. Both support `--json` for metadata and errors.
 - **`check`** uses PostgreSQL 16+ to describe statements, validate shapes and associations, and run `EXPLAIN (GENERIC_PLAN)` where applicable. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
-- **`--strict`** fails on empty input or incomplete variant coverage. Compatible variants are checked up to `--max-variants` (default 4,096 per query); increase it if needed. A sequential scan remains a performance warning, not a failure. `show` resolves an exact variant independently of this cap.
-- **`--lint`** flags strings interpolated directly in recognized query, optional-part, and fragment declarations, before requiring those files or connecting. Use binds for requests and declared fragments or parts for static structure. Requires Prism (bundled with standard Ruby 3.3+). It isn't a proof of source provenance or general Ruby data-flow analysis.
+- **`--strict`** fails on empty input or incomplete coverage, not sequential scans. `--max-variants` caps compatible combinations (default 4,096 per query). Exact `show` lookups ignore this cap.
+- **`--lint`** flags direct interpolation and common string builders. **`--static-sql`** includes lint and requires literals (strings, heredocs or literal concatenation). Constants, helpers and even `.freeze` or `.squish` fail. Use `fragment` for shared SQL, `.variant` for structure and binds for values.
+
+Both checks use Prism (bundled with Ruby 3.3+) before loading queries or connecting. They recognize queries and fragments under `extend Qsql::Queries` and `.optional` on queries defined in the same file. Indirect DSLs, dynamic receivers and method bodies can go unchecked. Neither traces data flow.
 
 Only requested files supply audit roots; include dependencies to check them independently. Commands load **trusted Ruby files**, not sandboxed code. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
 
@@ -26,10 +28,10 @@ Only requested files supply audit roots; include dependencies to check them inde
 CLI connection: `--database`, `DATABASE_URL`, then `PG*`. In Rails:
 
 ```sh
-RAILS_ENV=production QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bundle exec rake qsql:check:json
+RAILS_ENV=production QSQL_CHECK_STRICT=1 QSQL_CHECK_STATIC_SQL=1 bundle exec rake qsql:check:json
 ```
 
-The task loads `config/application.rb` and queries, not `config/environment.rb`, initializers or models. Configure the primary database (including URL overrides and search path) before boot. Rails and CLI checks honor `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1` and `QSQL_MAX_VARIANTS`.
+The task loads `config/application.rb` and queries, not `config/environment.rb`, initializers or models. Configure the primary database (including URL overrides and search path) before boot. Rails and CLI honor `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1`, `QSQL_CHECK_STATIC_SQL=1` and `QSQL_MAX_VARIANTS`.
 
 `?` marks nullable types. Infer non-null from `NOT NULL` absent null-introducing joins or grouping. Override deliberately with `AS "name?"` or `AS "name!"`.
 

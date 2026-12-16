@@ -5,7 +5,7 @@ description: ALWAYS activate before reading, writing or debugging code that uses
 
 # qsql
 
-Queries are SQL assigned to constants in a module that does `extend Qsql::Queries`. Each is compiled once against the live schema; per call it binds, runs and builds plain row objects. There is no ORM behind it: no lazy loading, no models, nothing fetched that you didn't SELECT. Get a connection with `Qsql.with { |db| ... }` (leases Active Record by default in Rails).
+Declare queries as constants in a module with `extend Qsql::Queries`. qsql compiles against the live schema and returns plain data. No lazy loads. `Qsql.with { |db| ... }` leases a connection (Active Record by default in Rails).
 
 ## What a call returns
 
@@ -24,7 +24,7 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 ## Rules that bite
 
 1. **A row has exactly the columns in its SELECT.** Need another value? Add it to the SELECT (alias with `AS name`). `row[:x]` does not exist; call `row.x`.
-2. **Binds are keywords named after `:name` in the SQL.** Pass every bind the chosen statement uses and nothing else. Arrays go in as `= ANY(:ids)` / `<> ALL(:ids)`.
+2. **Declare SQL. Bind values.** Never reuse rendered SQL as a template. For `name ILIKE :pattern`, pass `pattern: "%#{term}%"`. Pass exactly the keywords the statement uses. Bind arrays with `= ANY(:ids)` / `<> ALL(:ids)`.
 3. **One query per batch, never per item.** Load a page of ids with `ANY(:ids)` and look rows up in a keyed hash; never call a query inside a loop over rows.
 4. **Pipelines:** `handle = db.pipeline { |p| p.call(Query, **binds) }`; read `handle.value` after the block. Queue independent calls on the same `p`; start the next stage only when it needs the previous results. `sql.qsql` counts statements, not trips. [Pipeline measurements](https://github.com/SamSaffron/qsql#pipelines).
 5. **Optional parts:** `Q.optional(:part, "SQL")` replaces `/*part*/`; `Q.optional(:part, marker_a: "...", marker_b: "...")` replaces several markers. Pick at runtime with `Q.variant(*parts)`. Parts that replace the same marker are alternatives and can't be selected together. Never build SQL strings at runtime.
@@ -47,7 +47,7 @@ For an existing serializer that calls Active Record's `instantiate` on JSON or p
 
 ## Verify
 
-- Run `qsql check --strict --json --lint PATH`, or `QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bin/rake qsql:check:json` in Rails. Strict mode fails on empty or incomplete coverage, not on a sequential-scan warning. Raise `QSQL_MAX_VARIANTS` if needed. Lint flags direct Ruby interpolation in SQL declarations; it does not prove where values came from.
+- Run `qsql check --strict --json --static-sql PATH`, or `QSQL_CHECK_STRICT=1 QSQL_CHECK_STATIC_SQL=1 bin/rake qsql:check:json` in Rails. `--strict` requires nonempty, complete coverage; sequential scans only warn. Raise `QSQL_MAX_VARIANTS` if needed. `--static-sql` extends `--lint` to require literal SQL at recognized declarations. Neither traces data flow.
 - Discover queries with `qsql list PATH`. Expand variants or plans offline with `qsql show --sql-only NAME PATH`; omit `--sql-only` for types. Commands load **trusted Ruby files**. `check` plans without executing SQL. Configure Rails databases before initializers run.
 - Test the real call path and assert the result. For access-scoped queries, test both a caller who should see a row and one who must not.
 - Project instructions win: look for an `AGENTS.md` next to the query files.
