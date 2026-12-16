@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `qsql check --static-sql` (`QSQL_CHECK_STATIC_SQL=1`) to require literal SQL at recognized query, fragment and optional-part declarations.
+
 ## 0.3.0
 
 - Add `qsql list` for offline discovery of query signatures and optional parts, and `qsql show --json` for structured query, variant, load-plan, and Rails hydration metadata.

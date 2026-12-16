@@ -2,9 +2,9 @@
 
 SQL-first data access for Ruby and PostgreSQL. Put the SQL, its binds, and its result shape in one named definition.
 
-- **Fast by design.** Compile at boot or first use. Warm calls encode binds, execute SQL, and shape the result. [See measured costs](#benchmarks).
-- **Easy to secure and audit.** Declare SQL and variants in source; pass request values separately as binds. Inspect what actually runs with [`qsql show`](#check).
-- **Agent first.** No hidden joins or lazy loads. Errors name what went wrong and point back to the definition. Prefer one explicit query over helpers an agent has to trace across files.
+- **Fast by design.** Compile at boot or first use. Warm calls bind, execute and shape results. [Benchmarks](#benchmarks).
+- **Declare SQL. Bind values.** qsql replaces `:id` with `$1`, never with the value. Even unprepared calls send values separately.
+- **Agent first.** No hidden joins or lazy loads. Errors point to the definition. Prefer one explicit query over chains of helpers.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ user = UserQueries::ById.call(db, id: 7)
 user&.username
 ```
 
-Rows expose only the selected columns, as methods (`row.username`, not `row[:username]`). A missing reader raises; nothing fetches more data. Bind keywords match the SQL exactly. For a standalone app, set `Qsql.source` to a `Qsql::Pool` and use `Qsql.with { |db| ... }` to lease for a block.
+Rows expose only selected columns (`row.username`, not `row[:username]`). Missing readers raise. Bind keywords match the SQL exactly. Standalone apps can set `Qsql.source` to a `Qsql::Pool` and lease with `Qsql.with { |db| ... }`.
 
 | Declaration | Returns |
 |---|---|
@@ -57,19 +57,21 @@ Use `Qsql.source.transaction` for Rails-managed transactions and callbacks. Opt-
 ```sh
 bundle exec qsql list app/queries
 bundle exec qsql show --sql-only UserQueries::ById app/queries
-bundle exec qsql check --strict --json --lint app/queries       # live schema
-# Rails: QSQL_CHECK_STRICT=1 QSQL_CHECK_LINT=1 bin/rake qsql:check:json
+bundle exec qsql check --strict --json --static-sql app/queries  # live schema
+# Rails: QSQL_CHECK_STRICT=1 QSQL_CHECK_STATIC_SQL=1 bin/rake qsql:check:json
 ```
 
-`list` shows names, base binds, optional parts and locations offline. `show` expands a query, variant (`'QueryName[part]'`) or plan; omit `--sql-only` for database types. `check` plans without executing SQL. Strict mode requires complete, nonempty coverage; `--lint` flags direct interpolation. All **load trusted Ruby files**. Test authorization separately with permitted and excluded viewers. [Audit options and coverage](docs/operations.md#check-and-show).
+`list` shows names, binds, parts and locations offline. `show` expands queries, variants (`'QueryName[part]'`) and plans; omit `--sql-only` for database types. `check` plans without executing statements. `--strict` requires complete, nonempty coverage. `--static-sql` includes `--lint` and requires literal SQL at recognized declarations. Use **trusted Ruby files**. Test permitted and excluded viewers separately. [Audit options and coverage](docs/operations.md#check-and-show).
 
 ## Batch reads
 
 Use `WHERE id = ANY(:ids)` and key results by ID instead of querying once per item. `.skip_if_empty(:ids)` is only for an empty array that guarantees no rows **and no required side effects**. For related rows, declare `.has_many` and call a named `.with(:children)` plan; it loads children once for all parents. [Association and array examples](docs/queries.md#batch-by-key).
 
-### Optional parts and shared SQL
+## Optional parts and shared SQL
 
-Declare `.optional(:by_author, "AND author_id = :author_id")` at a `/*by_author*/` marker. Call `.variant(:by_author)` with the binds that variant uses. Choose from trusted parts at runtime; don't build SQL from request values. [Variants, alternative markers, and fragments](docs/queries.md#optional-parts-and-shared-sql).
+A search helper should return a pattern, not a `WHERE` clause. For `name ILIKE :pattern`, pass `pattern: "%#{term}%"`. A `?` or `:id` in `term` can't add a bind. `%` and `_` still act as wildcards. Never reuse rendered SQL as a template.
+
+To change structure, declare `.optional(:by_author, "AND author_id = :author_id")` at `/*by_author*/`. Select `.variant(:by_author)` and supply its binds. [Variants and fragments](docs/queries.md#optional-parts-and-shared-sql).
 
 ## Pipelines
 

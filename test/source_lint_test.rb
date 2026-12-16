@@ -5,11 +5,11 @@ require "qsql/source_lint"
 require "tmpdir"
 
 class SourceLintTest < Minitest::Test
-  def lint(source)
+  def lint(source, static_sql: false)
     Dir.mktmpdir do |dir|
       path = File.join(dir, "queries.rb")
       File.write(path, source)
-      Qsql::SourceLint.check(path)
+      Qsql::SourceLint.check(path, static_sql:)
     end
   end
 
@@ -128,5 +128,51 @@ class SourceLintTest < Minitest::Test
       [27, "Ruby interpolation", "value"]
     ], sites
     assert results.all? { |result| result.status == :fail }
+  end
+
+  def test_static_sql_accepts_literal_parts_and_ignores_unrelated_dsls
+    assert_empty lint(<<~'RUBY', static_sql: true)
+      module OtherDSL
+        extend Unrelated::Queries
+        List = many(SQL)
+      end
+      module StaticQueries
+        extend Qsql::Queries
+        fragment :cols, "id, " + "title"
+        List = many(<<~SQL)
+          SELECT {cols} FROM items WHERE active /*filter*/ /*sort*/
+        SQL
+        List.optional(:single, filter: "AND " 'visible')
+        List.optional(:multi, filter: "AND id = :id", sort: "ORDER BY id")
+      end
+    RUBY
+  end
+
+  def test_static_sql_rejects_indirect_arguments_only_at_recognized_declarations
+    source = <<~'RUBY'
+      module Queries
+        extend Qsql::Queries
+        SQL = "SELECT 1"
+        text = "SELECT 2"
+        A = one(SQL)
+        B = many(text)
+        C = value(build_sql)
+        D = many(*args)
+        fragment :f, helper(:private_term)
+        fragment(*args)
+        Base = many("SELECT 1 /*a*/ /*b*/")
+        Base.optional(:h, patches)
+        Base.optional(:kw, a: "ORDER BY id", b: text)
+        Base.optional(:splat, **patches)
+        Base.optional(*args)
+      end
+    RUBY
+    assert_empty lint(source)
+    results = lint(source, static_sql: true)
+    assert_equal [5, 6, 7, 8, 9, 10, 12, 13, 14, 15], results.map { |r| r.location.split(":").last.to_i }
+    assert results.all? { |r| r.status == :fail && r.sql.nil? && !r.message.include?("private_term") }
+    assert_includes results.first.message, "named binds"
+    assert_includes results.first.message, "fragments"
+    assert_includes results.first.message, ".variant(...)"
   end
 end

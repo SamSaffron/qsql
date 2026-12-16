@@ -10,7 +10,7 @@ class AuditCliTest < QsqlTest
 
   # A fresh CLI process only sees definitions in its input files.
   def cli(*args, **env)
-    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil, "QSQL_CHECK_LINT" => nil }
+    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil, "QSQL_CHECK_LINT" => nil, "QSQL_CHECK_STATIC_SQL" => nil }
     stdout, stderr, status = Open3.capture3(defaults.merge(env), RbConfig.ruby, "-Ilib", "exe/qsql", *args)
     assert_empty stderr
     [status.exitstatus, stdout]
@@ -185,7 +185,7 @@ class AuditCliTest < QsqlTest
   end
 
   def test_list_rejects_check_and_show_options_before_loading_files
-    %w[--strict --sql-only].each do |flag|
+    %w[--strict --lint --static-sql --sql-only].each do |flag|
       code, out = in_process("list", flag, "missing.rb")
       assert_equal 2, code
       assert_includes out, "#{flag} is not supported by list"
@@ -280,6 +280,34 @@ class AuditCliTest < QsqlTest
     end
   end
 
+  def test_static_sql_rejects_indirect_sql_before_loading_or_connecting
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "static_queries.rb")
+      File.write(path, <<~'RUBY')
+        raise "loaded before linting" if ENV["FORBID_LOAD"]
+        module StaticCliQueries
+          extend Qsql::Queries
+          SQL = "SELECT 1 AS n"
+          Count = value(SQL)
+        end
+      RUBY
+      code, out = cli("check", "--lint", path)
+      assert_equal 0, code, out
+
+      unavailable = { "DATABASE_URL" => "host=#{dir}/missing-socket", "FORBID_LOAD" => "1" }
+      code, out = cli("check", "--static-sql", "--json", path, **unavailable)
+      assert_equal 1, code
+      result = JSON.parse(out).fetch(0)
+      assert_equal ["source lint", "fail", "#{path}:5"], result.values_at("name", "status", "location")
+      assert_includes result.fetch("message"), "Non-literal SQL in qsql value"
+      refute_includes result, "sql"
+
+      code, out = cli("check", "--lint", path, **unavailable, "QSQL_CHECK_STATIC_SQL" => "1")
+      assert_equal 1, code
+      assert_includes out, "#{path}:5: Non-literal SQL in qsql value"
+    end
+  end
+
   def test_rails_check_task_lints_discovered_query_files_before_connecting
     Dir.mktmpdir do |dir|
       file = File.join(dir, "lint_queries.rb")
@@ -288,6 +316,7 @@ class AuditCliTest < QsqlTest
         module RailsLintQueries
           extend Qsql::Queries
           Count = value("SELECT #{1}")
+          Other = value(sql_from_helper)
         end
       RUBY
       script = <<~RUBY
@@ -296,17 +325,20 @@ class AuditCliTest < QsqlTest
         Rails.application.load_tasks
         Rake::Task["qsql:check:json"].invoke
       RUBY
-      env = { "QSQL_CHECK_LINT" => "1", "RAILS_ENV" => "development", "QSQL_RAILS_TEST_FORBID_BOOT" => "1",
-        "QSQL_RAILS_TEST_SCHEMA" => "qsql_test", "QSQL_RAILS_TEST_INVALID_SSLMODE" => "invalid" }
-      out, err, status = Open3.capture3(env, RbConfig.ruby, "-Ilib", "-e", script, file)
-      assert_empty err
-      assert_equal 1, status.exitstatus
-      assert_equal [["source lint", "fail", "#{file}:4"]], JSON.parse(out).map { |row| row.values_at("name", "status", "location") }
+      env = { "QSQL_CHECK_LINT" => nil, "QSQL_CHECK_STATIC_SQL" => nil, "RAILS_ENV" => "development",
+        "QSQL_RAILS_TEST_FORBID_BOOT" => "1", "QSQL_RAILS_TEST_SCHEMA" => "qsql_test", "QSQL_RAILS_TEST_INVALID_SSLMODE" => "invalid" }
+      { "QSQL_CHECK_LINT" => [4], "QSQL_CHECK_STATIC_SQL" => [4, 5] }.each do |flag, lines|
+        out, err, status = Open3.capture3(env.merge(flag => "1"), RbConfig.ruby, "-Ilib", "-e", script, file)
+        assert_empty err
+        assert_equal 1, status.exitstatus
+        expected = lines.map { |n| ["source lint", "fail", "#{file}:#{n}"] }
+        assert_equal expected, JSON.parse(out).map { |row| row.values_at("name", "status", "location") }
+      end
     end
   end
 
   def test_strict_mode_preserves_seq_scan_warnings
-    code, out = cli("check", "--json", "--strict", "--lint", "--seq-scan-rows", "1", "examples/forum.rb")
+    code, out = cli("check", "--json", "--strict", "--lint", "--static-sql", "--seq-scan-rows", "1", "examples/forum.rb")
     assert_equal 0, code, out
     assert JSON.parse(out).any? { |row| row["status"] == "warn" && !row.key?("coverage") }
   end

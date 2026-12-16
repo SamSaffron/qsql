@@ -9,7 +9,7 @@ class ShowJsonTest < QsqlTest
   HYDRATION_QUERIES = "test/fixtures/audit_hydration_queries.rb"
 
   def cli(*args, **env)
-    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil, "QSQL_CHECK_LINT" => nil }
+    defaults = { "QSQL_CHECK_STRICT" => nil, "QSQL_MAX_VARIANTS" => nil, "QSQL_CHECK_LINT" => nil, "QSQL_CHECK_STATIC_SQL" => nil }
     stdout, stderr, status = Open3.capture3(defaults.merge(env), RbConfig.ruby, "-Ilib", "exe/qsql", *args)
     assert_empty stderr
     [status.exitstatus, stdout]
@@ -300,9 +300,11 @@ class ShowJsonTest < QsqlTest
     assert_includes text_out, "Forum::LatestTopics[in_category]\n"
     assert_includes text_out, "binds: :viewer -> $1, :category_id -> $2, :limit -> $3"
 
-    code, strict_err = cli("show", "--json", "--strict", "Forum::UserById", "examples/forum.rb")
-    assert_equal 2, code
-    assert_includes strict_err, "--strict is not supported by show"
+    %w[--strict --static-sql].each do |flag|
+      code, err_out = cli("show", "--json", flag, "Forum::UserById", "examples/forum.rb")
+      assert_equal 2, code
+      assert_includes err_out, "#{flag} is not supported by show"
+    end
 
     code, missing_path = cli("show", "--json", "Forum::UserById")
     assert_equal 2, code

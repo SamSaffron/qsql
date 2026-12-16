@@ -9,17 +9,21 @@ module Qsql
   # arguments at declarations in classes/modules that extend Qsql::Queries.
   # Do not resolve other files, arbitrary helpers, or dynamic receivers.
   module SourceLint
-    def self.check(path)
+    def self.check(path, static_sql: false)
       parsed = Prism.parse(File.binread(path), filepath: path)
       return [] unless parsed.success? # Leave syntax diagnostics to the normal file loader.
 
-      visitor = Visitor.new
+      visitor = Visitor.new(static_sql:)
       visitor.visit(parsed.value)
       file = path.delete_prefix("#{Dir.pwd}/")
       visitor.findings.sort_by { |location, _, _| location.start_offset }.map do |location, kind, method|
-        message = if kind == :interpolation
+        message = case kind
+        when :interpolation
           "Ruby interpolation in qsql #{method} SQL; use named binds (e.g. :id) for values " \
             "or static optional parts selected with .variant(...) for SQL structure"
+        when :non_static
+          "Non-literal SQL in qsql #{method}; use literal SQL with named binds (e.g. :id), " \
+            "fragments ({name}), or static optional parts selected with .variant(...)"
         else
           "Dynamic string construction in qsql #{method} SQL; use named binds (e.g. :id) for values, " \
             "fragments ({name}) for shared SQL, or static optional parts selected with .variant(...) for SQL structure"
@@ -37,7 +41,8 @@ module Qsql
 
       attr_reader :findings
 
-      def initialize
+      def initialize(static_sql: false)
+        @static_sql = static_sql
         @findings = []
         @namespace = []
         @qsql_modules = Set.new
@@ -98,20 +103,13 @@ module Qsql
           resolved = resolve_constant_path(call.receiver)
           @qsql_modules.add(resolved) if resolved
         end
-        if (arguments = call.arguments&.arguments)
-          if call.name == :optional && arguments.size == 2 && query?(call.receiver)
-            sql = unparenthesized(arguments.last)
-            if Prism::HashNode === sql || Prism::KeywordHashNode === sql
-              sql.elements.each { |entry| lint_string(:optional, entry.value) if Prism::AssocNode === entry }
-            else
-              lint_string(:optional, sql)
-            end
-          elsif qsql_receiver?(call)
-            if CONSTRUCTORS.include?(call.name) && arguments.size == 1
-              lint_string(call.name, arguments.first)
-            elsif call.name == :fragment && arguments.size == 2
-              lint_string(call.name, arguments.last)
-            end
+        if call.arguments
+          if call.name == :optional && query?(call.receiver)
+            lint_declaration(call, arity: 2)
+          elsif CONSTRUCTORS.include?(call.name) && qsql_receiver?(call)
+            lint_declaration(call, arity: 1)
+          elsif call.name == :fragment && qsql_receiver?(call)
+            lint_declaration(call, arity: 2)
           end
         end
         super
@@ -209,9 +207,33 @@ module Qsql
         node
       end
 
+      def lint_declaration(call, arity:)
+        args = call.arguments.arguments
+        if args.size != arity || (@static_sql && Prism::SplatNode === args.first)
+          return flag_non_static(call.arguments.location, call.name)
+        end
+
+        sql = unparenthesized(args.last)
+        if call.name == :optional && (Prism::HashNode === sql || Prism::KeywordHashNode === sql)
+          sql.elements.each do |entry|
+            Prism::AssocNode === entry ? lint_string(:optional, entry.value) : flag_non_static(entry.location, :optional)
+          end
+        else
+          lint_string(call.name, sql)
+        end
+      end
+
+      def flag_non_static(location, method)
+        @findings << [location, :non_static, method] if @static_sql
+      end
+
       def lint_string(method, sql)
-        finding = inspect_sql_node(unparenthesized(sql))
-        @findings << [*finding, method] if finding
+        node = unparenthesized(sql)
+        if (finding = inspect_sql_node(node))
+          @findings << [*finding, method]
+        elsif @static_sql && !static_string?(node)
+          flag_non_static(node.location, method)
+        end
       end
 
       def inspect_sql_node(node)
