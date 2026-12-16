@@ -55,14 +55,17 @@ class ExecutionTest < QsqlTest
     assert_equal %i[term pattern], echo.params.map(&:name)
     assert_includes echo.sql, "$1::text AS term, $1::text AS repeated, $2::text AS pattern"
 
-    terms = ["plain", "why?", "really??", "O'Brien", ":term", "$1", "{copy}", "/*filter*/", "50%_off"]
+    terms = ["plain", "why?", "really??", "O'Brien", "a\\b", "x\ny", ":term", "$1", "{copy}", "/*filter*/", "50%_off"]
     binds = terms.map { |term| { term:, pattern: "%#{term}%" } }
     # current_query() reports the server's SQL, not just the template cached in Ruby.
     expected = terms.map { |term| [[echo.sql, term, term, "%#{term}%"]] }
-    [db, db.unprepared].each do |connection|
+    # Both views share the prepared cache. Exercise unnamed execution first.
+    [[db.unprepared, false], [db, true]].each do |connection, named|
       assert_equal expected, binds.map { |args| echo.call(connection, **args) }
+      assert_equal named, db.prepared.include?(echo.pg_name)
       batch = connection.pipeline { |p| binds.map { |args| p.call(echo, **args) } }
       assert_equal expected, batch.map(&:value)
+      assert_equal named, db.prepared.include?(echo.pg_name)
     end
   end
 

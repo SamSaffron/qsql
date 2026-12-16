@@ -165,12 +165,14 @@ class SourceLintTest < Minitest::Test
         Base.optional(:kw, a: "ORDER BY id", b: text)
         Base.optional(:splat, **patches)
         Base.optional(*args)
+        Frozen = value("SELECT 3".freeze)
       end
     RUBY
     assert_empty lint(source)
     results = lint(source, static_sql: true)
-    assert_equal [5, 6, 7, 8, 9, 10, 12, 13, 14, 15], results.map { |r| r.location.split(":").last.to_i }
+    assert_equal [5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16], results.map { |r| r.location.split(":").last.to_i }
     assert results.all? { |r| r.status == :fail && r.sql.nil? && !r.message.include?("private_term") }
+    assert_includes results.first.message, "--static-sql rejects constants"
     assert_includes results.first.message, "named binds"
     assert_includes results.first.message, "fragments"
     assert_includes results.first.message, ".variant(...)"

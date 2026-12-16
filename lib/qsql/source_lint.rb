@@ -22,8 +22,8 @@ module Qsql
           "Ruby interpolation in qsql #{method} SQL; use named binds (e.g. :id) for values " \
             "or static optional parts selected with .variant(...) for SQL structure"
         when :non_static
-          "Non-literal SQL in qsql #{method}; use literal SQL with named binds (e.g. :id), " \
-            "fragments ({name}), or static optional parts selected with .variant(...)"
+          "Non-literal SQL in qsql #{method}; --static-sql rejects constants, variables and helper calls. " \
+            "Use named binds (e.g. :id) for values, fragments ({name}) or .variant(...) for structure"
         else
           "Dynamic string construction in qsql #{method} SQL; use named binds (e.g. :id) for values, " \
             "fragments ({name}) for shared SQL, or static optional parts selected with .variant(...) for SQL structure"
