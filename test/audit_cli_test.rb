@@ -270,9 +270,13 @@ class AuditCliTest < QsqlTest
       assert_includes result.fetch("message"), ".variant(...)"
       refute_includes result, "sql"
 
-      code, out = cli("check", path.delete_suffix(".rb"), **unavailable, "QSQL_CHECK_LINT" => "1")
+      code, out = cli("check", path, **unavailable, "QSQL_CHECK_LINT" => "1")
       assert_equal 1, code
       assert_includes out, "#{path}:4: Ruby interpolation"
+
+      code, out = cli("check", path.delete_suffix(".rb"), **unavailable, "QSQL_CHECK_LINT" => "1")
+      assert_equal 1, code
+      assert_includes out, "non-.rb path"
 
       code, out = cli("show", "LintQueries::Count", "--sql-only", path, **unavailable, "QSQL_CHECK_LINT" => "1")
       assert_equal 0, code, out
@@ -305,6 +309,199 @@ class AuditCliTest < QsqlTest
       code, out = cli("check", "--lint", path, **unavailable, "QSQL_CHECK_STATIC_SQL" => "1")
       assert_equal 1, code
       assert_includes out, "#{path}:5: Non-literal SQL in qsql value"
+    end
+  end
+
+  def test_lint_rejects_non_rb_paths_without_requiring_or_loading_them
+    Dir.mktmpdir do |dir|
+      marker = File.join(dir, "loaded.txt")
+      unavailable = { "DATABASE_URL" => "host=#{dir}/missing-socket" }
+
+      # Explicit non-.rb file with Ruby code / side effect.
+      txt = File.join(dir, "queries.txt")
+      File.write(txt, "File.write(#{marker.inspect}, 'txt')\n")
+      code, out = cli("check", "--lint", "--json", txt, **unavailable)
+      assert_equal 1, code
+      result = JSON.parse(out).fetch(0)
+      assert_equal ["source lint", "fail"], result.values_at("name", "status")
+      assert_includes result.fetch("message"), "non-.rb path"
+      refute File.exist?(marker)
+
+      # Real native extension (both direct .so/.bundle path and extensionless path that require would resolve to it).
+      dlext = RbConfig::CONFIG["DLEXT"]
+      real_so = Dir[File.join(RbConfig::CONFIG["rubyarchdir"], "*.#{dlext}")].first
+      if real_so
+        ext_so = File.join(dir, "native_ext.#{dlext}")
+        File.symlink(real_so, ext_so)
+        [ext_so, ext_so.delete_suffix(".#{dlext}")].each do |target|
+          code, out = cli("check", "--lint", "--json", target, **unavailable)
+          assert_equal 1, code
+          assert_equal "source lint", JSON.parse(out).fetch(0).fetch("name")
+          assert_includes out, "non-.rb path"
+
+          code, out = cli("check", "--json", target, **unavailable)
+          assert_equal 1, code
+          assert_includes out, "refusing to load non-.rb path"
+        end
+      end
+
+      # Non-regular .rb file (FIFO): rejected immediately without hanging require.
+      if File.respond_to?(:mkfifo)
+        fifo = File.join(dir, "pipe.rb")
+        File.mkfifo(fifo)
+        code, out = cli("check", "--lint", "--json", fifo, **unavailable)
+        assert_equal 1, code
+        assert_includes out, "non-regular file"
+      end
+
+      # Subdirectory named *.rb inside a scanned directory is skipped while .rb files inside it are still linted.
+      scan_dir = File.join(dir, "scan_dir")
+      nested_dir = File.join(scan_dir, "subdir.rb")
+      Dir.mkdir(scan_dir)
+      Dir.mkdir(nested_dir)
+      File.write(File.join(nested_dir, "inner.rb"), <<~'RUBY')
+        raise "inner loaded before lint"
+        module NestedDirQueries
+          extend Qsql::Queries
+          Bad = value(["SELECT ", x].join)
+        end
+      RUBY
+      code, out = cli("check", "--lint", "--json", File.join(dir, "scan_dir"), **unavailable)
+      assert_equal 1, code
+      assert_equal [File.join(nested_dir, "inner.rb") + ":4"], JSON.parse(out).map { |r| r.fetch("location") }
+
+      # Existing extensionless file shadowing a .rb file: must never silently skip lint and require the .rb file.
+      shadow = File.join(dir, "shadowed")
+      shadow_rb = "#{shadow}.rb"
+      File.write(shadow, "not ruby\n")
+      File.write(shadow_rb, <<~RUBY)
+        File.write(#{marker.inspect}, "shadow_rb")
+        module ShadowedQueries
+          extend Qsql::Queries
+          Bad = value("SELECT \#{1}")
+        end
+      RUBY
+      code, out = cli("check", "--lint", "--json", shadow, **unavailable)
+      assert_equal 1, code
+      assert_equal "source lint", JSON.parse(out).fetch(0).fetch("name")
+      assert_includes out, "non-.rb path"
+      refute File.exist?(marker)
+
+      # Mixed clean .rb + non-.rb path: lint failure prevents loading the clean .rb file too.
+      clean_rb = File.join(dir, "clean.rb")
+      File.write(clean_rb, <<~RUBY)
+        File.write(#{marker.inspect}, "clean_rb")
+        module CleanCliQueries
+          extend Qsql::Queries
+          Ok = value("SELECT 1 AS n")
+        end
+      RUBY
+      code, out = cli("check", "--static-sql", clean_rb, txt, **unavailable)
+      assert_equal 1, code
+      assert_includes out, "non-.rb path"
+      refute File.exist?(marker)
+
+      # Missing foo.rb must report a lint failure under --lint, a LoadError without --lint, and never load foo.rb.rb.
+      double_rb = File.join(dir, "double.rb.rb")
+      File.write(double_rb, "File.write(#{marker.inspect}, 'double_rb')\n")
+      code, out = cli("check", "--lint", File.join(dir, "double.rb"), **unavailable)
+      assert_equal 1, code
+      assert_includes out, "source lint"
+      assert_includes out, "Errno::ENOENT"
+      refute File.exist?(marker)
+
+      code, out = cli("check", File.join(dir, "double.rb"), **unavailable)
+      assert_equal 1, code
+      assert_includes out, "LoadError"
+      refute File.exist?(marker)
+    end
+  end
+
+  def test_check_does_not_require_any_file_when_any_input_fails_lint_or_parse
+    Dir.mktmpdir do |dir|
+      marker = File.join(dir, "loaded.txt")
+      unavailable = { "DATABASE_URL" => "host=#{dir}/missing-socket" }
+
+      clean_rb = File.join(dir, "a_clean.rb")
+      File.write(clean_rb, <<~RUBY)
+        File.write(#{marker.inspect}, "clean_rb")
+        module PrecheckClean
+          extend Qsql::Queries
+          Ok = value("SELECT 1 AS n")
+        end
+      RUBY
+
+      broken_rb = File.join(dir, "b_syntax.rb")
+      File.write(broken_rb, "module Broken\n  def oops(\nend\n")
+      missing_rb = File.join(dir, "c_missing.rb")
+      txt = File.join(dir, "d_other.txt")
+      File.write(txt, "not ruby\n")
+
+      # Explicit extensionless path must never implicitly append .rb (with or without --lint).
+      [
+        [["check", "--lint", "--json", clean_rb.delete_suffix(".rb")], "non-.rb path"],
+        [["check", "--json", clean_rb.delete_suffix(".rb")], "refusing to load non-.rb path"],
+        # Lint mode reports syntax errors and missing .rb inputs before loading any file.
+        [["check", "--lint", "--json", clean_rb, broken_rb], "Ruby syntax error"],
+        [["check", "--lint", "--json", clean_rb, missing_rb], "Errno::ENOENT"],
+        # Non-lint mode parse-checks and validates all inputs before requiring the first file.
+        [["check", "--json", clean_rb, broken_rb], "SyntaxError"],
+        [["check", "--json", clean_rb, missing_rb], "LoadError"],
+        [["check", "--json", clean_rb, txt], "refusing to load non-.rb path"]
+      ].each do |argv, expected|
+        code, out = cli(*argv, **unavailable)
+        assert_equal 1, code, out
+        assert_includes out, expected
+        refute File.exist?(marker), "#{argv.join(' ')} required clean.rb before failing"
+      end
+
+      if Process.euid != 0
+        unreadable_rb = File.join(dir, "e_unreadable.rb")
+        File.write(unreadable_rb, "module Secret; end\n")
+        File.chmod(0o000, unreadable_rb)
+        begin
+          [["check", "--lint", "--json", clean_rb, unreadable_rb], ["check", "--json", clean_rb, unreadable_rb]].each do |argv|
+            code, out = cli(*argv, **unavailable)
+            assert_equal 1, code, out
+            assert_includes out, "Errno::EACCES"
+            refute File.exist?(marker), "#{argv.join(' ')} required clean.rb before failing"
+          end
+        ensure
+          File.chmod(0o600, unreadable_rb)
+        end
+      end
+    end
+  end
+
+  def test_cli_lint_tracks_extend_across_files_before_loading
+    Dir.mktmpdir do |dir|
+      unavailable = { "DATABASE_URL" => "host=#{dir}/missing-socket" }
+      base = File.join(dir, "a_base.rb")
+      extra = File.join(dir, "b_extra.rb")
+      File.write(base, <<~'RUBY')
+        raise "base loaded before lint"
+        module CrossCliQueries
+          extend Qsql::Queries
+          Base = many("SELECT 1 /*f*/")
+        end
+      RUBY
+      File.write(extra, <<~'RUBY')
+        raise "extra loaded before lint"
+        module CrossCliQueries
+          Bad = many(["SELECT ", col].join)
+          def self.build(col)
+            one("SELECT #{col}")
+          end
+        end
+      RUBY
+
+      [[dir], [extra, base]].each do |args|
+        code, out = cli("check", "--lint", "--json", *args, **unavailable)
+        assert_equal 1, code
+        rows = JSON.parse(out)
+        assert_equal [[extra + ":3", "source lint"], [extra + ":5", "source lint"]],
+                     rows.map { |r| r.values_at("location", "name") }
+      end
     end
   end
 

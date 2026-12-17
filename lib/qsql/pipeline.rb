@@ -44,20 +44,14 @@ module Qsql
     end
 
     def call(statement, **binds)
-      @collecting or raise Error, "add statements inside the pipeline block"
+      check_collecting!
       Statement === statement or raise ArgumentError, "pipeline takes statements, not association load plans; run .with(...) separately"
       begin
         statement.compile!(@db)
       rescue PG::Error => error
         raise PipelineError, "#{statement.label}: #{error.message.strip}"
       end
-      params = statement.pipeline_params(**binds)
-      if params && statement.write? && (policy = @db.policy)
-        # Honor the caller's role now; invalidate its query cache only if the batch actually runs.
-        policy.check_write_allowed!(statement)
-        @first_write ||= statement
-      end
-      enqueue(statement, params)
+      enqueue(statement, statement.pipeline_params(**binds))
     end
 
     def run
@@ -68,12 +62,21 @@ module Qsql
       end
       # Recheck the lease and clear any Rails reads cached during collection, once per write batch.
       if @first_write
-        if (policy = @db.policy).respond_to?(:scoped_writes?) && policy.scoped_writes?
-          # Nested sidecar leases can change the permitted labels between queue and send.
+        policy = @db.policy
+        if (policy.respond_to?(:scoped_writes?) && policy.scoped_writes?) || !policy.equal?(@enqueue_policy)
+          # Nested sidecar leases or a policy change during collection can change permitted labels.
           @entries.each { |entry| @db.check_write!(entry.statement) if entry.params && entry.statement.write? }
         else
           @db.check_write!(@first_write)
         end
+      end
+      # Cold statements prepared or executed for the first time in this batch need the same session check as DB#first_exec.
+      @entries.each do |entry|
+        next unless entry.params
+        key = entry.statement.key
+        next if entry.prepared ? @prepared[key] : @checked[key]
+        @db.check_standard_conforming_strings!
+        break
       end
       # Take one listener snapshot before sending, not a fanout lookup per entry.
       subscribers = Qsql.subscribers
@@ -145,8 +148,26 @@ module Qsql
 
     private
 
+    def check_collecting!
+      @collecting or raise Error, "add statements inside the pipeline block"
+    end
+
     # A compiled association can supply its own consumer to stitch a typed result before it is cleared.
     def enqueue(statement, params, &consume)
+      check_collecting!
+      Statement === statement && statement.compiled? or
+        raise ArgumentError, "pipeline enqueue requires a compiled Qsql::Statement"
+      if params && statement.write?
+        policy = @db.policy
+        # Honor the caller's role now; invalidate its query cache only if the batch actually runs.
+        policy&.check_write_allowed!(statement)
+        if @first_write
+          @enqueue_policy = nil unless policy.equal?(@enqueue_policy)
+        else
+          @first_write = statement
+          @enqueue_policy = policy
+        end
+      end
       # A cold, shard-local result needs type metadata before entering libpq pipeline mode.
       @db.result_types.prime if params && statement.local_result_types?
       future = Result.new(statement)
@@ -174,9 +195,9 @@ module Qsql
           commands << [:parse, entry, key]
           (@new_parses ||= {})[key] = true
         end
-        @pg.send_query_prepared(statement.pg_name, entry.params, statement.format, statement.param_map)
+        @pg.send_query_prepared(statement.pg_name, entry.params, statement.format, DB::STRINGS)
       else
-        @pg.send_query_params(statement.sql, entry.params, statement.format, statement.param_map)
+        @pg.send_query_params(statement.sql, entry.params, statement.format, DB::STRINGS)
       end
       commands << [:execute, entry, key]
     end
@@ -217,7 +238,7 @@ module Qsql
             result = nil # the PG exception owns its diagnostic result
             if kind == :parse
               record_uncertain(key)
-              @prepared[key] = false if !@tracked_prepares && error.is_a?(PG::DuplicatePstatement)
+              (@duplicates ||= []) << key if !@tracked_prepares && error.is_a?(PG::DuplicatePstatement)
             elsif entry.prepared && error.is_a?(PG::InvalidSqlStatementName)
               @db.forget_missing(key, error)
             end
@@ -251,6 +272,9 @@ module Qsql
     def reconcile_prepared(send_error)
       record_uncertain(@sending_parse) if @sending_parse
       @uncertain&.each { |key| @db.close_prepared(key) }
+      if @duplicates && !@pg.finished? && @pg.transaction_status == PG::PQTRANS_IDLE && @pg.respond_to?(:close_prepared)
+        @duplicates.each { |key| @db.close_prepared(key) }
+      end
       @db.enforce_max_prepared
     rescue PG::Error
       # An unacknowledged Close cannot justify forgetting a name. If we can't reconcile,

@@ -181,8 +181,19 @@ module Qsql
         # Keep Rails and qsql from interleaving on a shared (e.g. fixture-pinned) lease.
         adapter.lock.synchronize do
           adapter.qsql_with_raw_connection do |raw|
-            db = Qsql.connect(raw, **@options)
-            db.sync_session!
+            db = nil
+            begin
+              db = Qsql.connect(raw, **@options)
+              db.sync_session!
+            rescue Exception => error
+              # Retire a poisoned raw connection when no Rails transaction is open so
+              # qsql_with_raw_connection disconnects and replaces it instead of reusing it.
+              # Leave a healthy connection intact if Qsql.connect rejected mismatched/invalid options.
+              if (db || !error.is_a?(ArgumentError)) && !adapter.transaction_open?
+                db ? db.retire! : (raw.finish unless raw.finished?)
+              end
+              raise
+            end
             db.policy ||= Policy.new(adapter)
             yield db
           end
@@ -199,6 +210,8 @@ module Qsql
 
     class Policy
       def initialize(adapter) = @adapter = adapter
+
+      def rails_pool = @adapter.pool
 
       def check_transaction!
         raise Error, "Active Record owns this lease; use Qsql.source.transaction (pass connection_owner: for a role/shard on another model)"
@@ -328,6 +341,8 @@ module Qsql
       Thread.current[:qsql_notification_name] = previous
     end
 
+    # Publishes sql.qsql events to ActiveSupport::Notifications. Subscribers are trusted
+    # code: event payloads include the raw PG::Connection (:connection) and SQL text (:sql).
     def self.install_notifications
       notifications = ActiveSupport::Notifications
       listening = -> { notifications.notifier.listening?(notification_name) }

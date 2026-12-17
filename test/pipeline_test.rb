@@ -349,6 +349,42 @@ class PipelineTest < QsqlTest
     Qsql.unsubscribe(callback) if callback
   end
 
+  def test_calling_a_finished_pipeline_rejects_before_compiling_or_encoding
+    q = queries do
+      const_set(:Uncompiled, value("SELECT id FROM users WHERE id = :id"))
+      const_set(:Compiled, value("SELECT 1 AS n"))
+    end
+    q::Compiled.compile!(@batch_db)
+    refute q::Uncompiled.compiled?
+
+    captured = nil
+    @batch_db.pipeline { |p| captured = p }
+
+    abandoned = nil
+    assert_raises(RuntimeError) do
+      @batch_db.pipeline do |p|
+        abandoned = p
+        raise "abort"
+      end
+    end
+
+    describes = 0
+    @batch_db.define_singleton_method(:describe) { |sql| describes += 1; super(sql) }
+
+    [captured, abandoned].each do |pipeline|
+      error = assert_raises(Qsql::Error) { pipeline.call(q::Uncompiled, id: 1) }
+      assert_equal "add statements inside the pipeline block", error.message
+      refute q::Uncompiled.compiled?, "calling a finished pipeline must not compile the statement"
+      assert_equal 0, describes
+
+      bad_bind_error = assert_raises(Qsql::Error) { pipeline.call(q::Compiled, unexpected: 1) }
+      assert_equal "add statements inside the pipeline block", bad_bind_error.message
+
+      enqueue_error = assert_raises(Qsql::Error) { pipeline.__send__(:enqueue, q::Compiled, []) }
+      assert_equal "add statements inside the pipeline block", enqueue_error.message
+    end
+  end
+
   private
 
   # These tests need objects that outlive a Sync/transaction boundary.

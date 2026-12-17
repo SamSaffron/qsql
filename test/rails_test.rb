@@ -780,7 +780,7 @@ class QsqlRailsTest < Minitest::Test
             assert_match(/\\AColdErrors::Missing: PG::UndefinedTable:/, error.message)
             assert_instance_of PG::UndefinedTable, error.cause
             assert_equal query.sql, error.sql
-            assert_equal [1], error.binds
+            assert_equal(pipeline ? ["1"] : [1], error.binds)
             assert_same ActiveRecord::Base.connection_pool, error.connection_pool
           end
         end
@@ -2062,6 +2062,543 @@ class QsqlRailsTest < Minitest::Test
       error = assert_raises(ArgumentError) { Qsql.source.transaction(connection_owner: fake_owner) { flunk } }
       assert_includes error.message, "PostgreSQL"
       refute fake_adapter_class.ancestors.any? { |mod| mod.name&.include?("LifecycleHook") }
+    RUBY
+  end
+
+  def test_direct_source_rejects_weakened_standard_conforming_strings_and_enforces_on
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_SKIP_BOOT" => "1"
+      base_hash = ActiveRecord::Base.connection_pool.db_config.configuration_hash
+      adapter_class = ActiveRecord::Base.connection_pool.db_config.adapter_class
+      orig_new_client = adapter_class.method(:new_client)
+
+      bad_configs = [
+        { variables: { "standard_conforming_strings" => "off" } },
+        { variables: { standard_conforming_strings: "OFF" } },
+        { variables: { standard_conforming_strings: false } },
+        { variables: { standard_conforming_strings: "false" } },
+        { variables: { standard_conforming_strings: "0" } },
+        { variables: { standard_conforming_strings: 0 } },
+        { variables: { standard_conforming_strings: "no" } },
+        { variables: { standard_conforming_strings: :default } },
+        { variables: { standard_conforming_strings: ":default" } },
+        { variables: { standard_conforming_strings: "" } },
+        { variables: { "STANDARD_CONFORMING_STRINGS" => "off" } },
+        { variables: { " standard_conforming_strings " => "off" } },
+        { variables: { "standard_conforming_strings" => "off", "STANDARD_CONFORMING_STRINGS" => "on" } },
+      ]
+
+      adapter_class.define_singleton_method(:new_client) { |*| raise "must reject before connecting" }
+      begin
+        bad_configs.each_with_index do |extra, i|
+          owner = Object.const_set(:"BadScsOwner\#{i}", Class.new(ActiveRecord::Base))
+          owner.abstract_class = true
+          owner.establish_connection(base_hash.merge(extra))
+          error = assert_raises(ArgumentError, "expected ArgumentError for \#{extra.inspect}") do
+            Qsql.source.with(connection_owner: owner) { flunk "must not connect" }
+          end
+          assert_includes error.message, "standard_conforming_strings"
+        end
+      ensure
+        adapter_class.define_singleton_method(:new_client, orig_new_client)
+      end
+
+      [
+        { variables: { standard_conforming_strings: "on" } },
+        { variables: { " standard_conforming_strings " => "on" } },
+        { variables: { standard_conforming_strings: true } },
+        { variables: { standard_conforming_strings: nil } },
+        { options: "-c standard_conforming_strings=off" },
+        { options: "-c standard_conforming_strings=off", variables: { standard_conforming_strings: nil } },
+      ].each_with_index do |extra, i|
+        owner = Object.const_set(:"GoodScsOwner\#{i}", Class.new(ActiveRecord::Base))
+        owner.abstract_class = true
+        owner.establish_connection(base_hash.merge(extra))
+        Qsql.source.with(connection_owner: owner) do |db|
+          assert_equal "on", db.pg.parameter_status("standard_conforming_strings")
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+      end
+
+      # Empty/blank variable key fails validation before connecting.
+      blank_owner = Object.const_set(:BlankVarOwner, Class.new(ActiveRecord::Base))
+      blank_owner.abstract_class = true
+      blank_owner.establish_connection(base_hash.merge(variables: { "   " => "on" }))
+      assert_raises(ArgumentError) { Qsql.source.with(connection_owner: blank_owner) { flunk } }
+
+      # Verify connect fails closed and closes pg if server still reports non-on SCS.
+      created_pg = nil
+      adapter_class.define_singleton_method(:new_client) do |params|
+        pg = orig_new_client.call(params)
+        created_pg = pg
+        orig_status = pg.method(:parameter_status)
+        pg.define_singleton_method(:parameter_status) do |name|
+          name == "standard_conforming_strings" ? "off" : orig_status.call(name)
+        end
+        pg
+      end
+      begin
+        owner = Object.const_set(:FailClosedScsOwner, Class.new(ActiveRecord::Base))
+        owner.abstract_class = true
+        owner.establish_connection(base_hash)
+        error = assert_raises(Qsql::Error) { Qsql.source.with(connection_owner: owner) { flunk } }
+        assert_includes error.message, "standard_conforming_strings=on"
+        assert created_pg.finished?, "failed connect must close pg"
+      ensure
+        adapter_class.define_singleton_method(:new_client, orig_new_client)
+        Qsql.source.disconnect!
+      end
+    RUBY
+  end
+
+  def test_direct_source_search_path_quoting_and_variable_precedence
+    comma_schema = "#{@schema},comma"
+    quote_schema = "#{@schema}\"quote"
+    mixed_schema = "#{@schema}_Mixed"
+    extra_schemas = [comma_schema, quote_schema, mixed_schema]
+    @pg.exec(<<~SQL).clear
+      CREATE SCHEMA #{@pg.escape_identifier(comma_schema)};
+      CREATE SCHEMA #{@pg.escape_identifier(quote_schema)};
+      CREATE SCHEMA #{@pg.escape_identifier(mixed_schema)};
+      CREATE TABLE #{@pg.escape_identifier(comma_schema)}.comma_items (label text NOT NULL);
+      INSERT INTO #{@pg.escape_identifier(comma_schema)}.comma_items VALUES ('from_comma');
+      CREATE TABLE #{@pg.escape_identifier(quote_schema)}.quote_items (label text NOT NULL);
+      INSERT INTO #{@pg.escape_identifier(quote_schema)}.quote_items VALUES ('from_quote');
+      CREATE TABLE #{@pg.escape_identifier(mixed_schema)}.mixed_items (label text NOT NULL);
+      INSERT INTO #{@pg.escape_identifier(mixed_schema)}.mixed_items VALUES ('from_mixed');
+    SQL
+
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_SKIP_BOOT" => "1"
+      base_hash = ActiveRecord::Base.connection_pool.db_config.configuration_hash
+      primary_schema = #{@schema.inspect}
+      alt_schema = #{"#{@schema}_alt".inspect}
+      comma_schema = #{comma_schema.inspect}
+      quote_schema = #{quote_schema.inspect}
+      mixed_schema = #{mixed_schema.inspect}
+
+      # variables["search_path"] (including padded/upper-case keys) cannot override configured schema_search_path.
+      [
+        { schema_search_path: primary_schema, variables: { "search_path" => alt_schema } },
+        { schema_search_path: primary_schema, variables: { "SEARCH_PATH" => alt_schema } },
+        { schema_search_path: primary_schema, variables: { " search_path " => alt_schema } },
+        { schema_search_path: primary_schema, variables: { search_path: :default } },
+        { schema_search_path: primary_schema, variables: { search_path: ":default" } },
+      ].each_with_index do |extra, i|
+        owner = Object.const_set(:"PrecedenceOwner\#{i}", Class.new(ActiveRecord::Base))
+        owner.abstract_class = true
+        owner.establish_connection(base_hash.merge(extra))
+        Qsql.source.with(connection_owner: owner) do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+          if (reported = db.pg.parameter_status("search_path"))
+            assert_equal primary_schema, reported
+          end
+        end
+      end
+
+      # Without explicit schema_search_path, variables["search_path"] (including padded keys and Array) applies.
+      [
+        { variables: { search_path: [alt_schema, "public"] } },
+        { variables: { " search_path " => [alt_schema, "public"], " work_mem " => :default } },
+      ].each_with_index do |extra, i|
+        var_owner = Object.const_set(:"VarSearchPathOwner\#{i}", Class.new(ActiveRecord::Base))
+        var_owner.abstract_class = true
+        var_owner.establish_connection(base_hash.except(:schema_search_path, :schema_order).merge(extra))
+        Qsql.source.with(connection_owner: var_owner) do |db|
+          assert_equal "alternate", ItemQueries::First.call(db)
+        end
+      end
+
+      # Array schema_search_path quotes each identifier properly and preserves "$user"/public semantics.
+      arr_owner = Object.const_set(:ArraySearchPathOwner, Class.new(ActiveRecord::Base))
+      arr_owner.abstract_class = true
+      arr_owner.establish_connection(base_hash.merge(
+        schema_search_path: ["$user", comma_schema, quote_schema, mixed_schema, "public"]
+      ))
+      Qsql.source.with(connection_owner: arr_owner) do |db|
+        assert_equal [["from_comma"]], db.catalog("SELECT label FROM comma_items")
+        assert_equal [["from_quote"]], db.catalog("SELECT label FROM quote_items")
+        assert_equal [["from_mixed"]], db.catalog("SELECT label FROM mixed_items")
+        show_path = db.catalog("SHOW search_path").dig(0, 0)
+        assert show_path.start_with?('"$user", ')
+        assert show_path.end_with?(', "public"')
+      end
+
+      # Comma-separated string schema_search_path matches Rails PostgreSQLAdapter semantics.
+      csv_path = "\\"$user\\", \#{primary_schema}, public"
+      csv_owner = Object.const_set(:CsvSearchPathOwner, Class.new(ActiveRecord::Base))
+      csv_owner.abstract_class = true
+      csv_owner.establish_connection(base_hash.merge(schema_search_path: csv_path))
+      Qsql.source.with(connection_owner: csv_owner) do |db|
+        assert_equal "primary", ItemQueries::First.call(db)
+        if (reported = db.pg.parameter_status("search_path"))
+          assert_equal csv_path, reported
+        end
+      end
+
+      # Empty array and empty string produce an empty search_path.
+      [[], ""].each_with_index do |empty_path, i|
+        empty_owner = Object.const_set(:"EmptyPathOwner\#{i}", Class.new(ActiveRecord::Base))
+        empty_owner.abstract_class = true
+        empty_owner.establish_connection(base_hash.merge(schema_search_path: empty_path))
+        Qsql.source.with(connection_owner: empty_owner) do |db|
+          assert_equal [["{}"]], db.catalog("SELECT current_schemas(false)")
+        end
+      end
+
+      # Invalid schema_search_path shapes fail fast before connecting.
+      [123, false, [""], [nil], [42]].each_with_index do |bad, i|
+        bad_owner = Object.const_set(:"BadPathOwner\#{i}", Class.new(ActiveRecord::Base))
+        bad_owner.abstract_class = true
+        bad_owner.establish_connection(base_hash.merge(schema_search_path: bad))
+        assert_raises(ArgumentError) { Qsql.source.with(connection_owner: bad_owner) { flunk } }
+      end
+
+      # SQL injection attempt in string search_path is rejected by set_config without executing SQL.
+      inj_owner = Object.const_set(:InjPathOwner, Class.new(ActiveRecord::Base))
+      inj_owner.abstract_class = true
+      inj_owner.establish_connection(base_hash.merge(
+        schema_search_path: "\#{primary_schema}; CREATE TABLE \#{primary_schema}.pwned (id int)"
+      ))
+      assert_raises(PG::InvalidParameterValue) { Qsql.source.with(connection_owner: inj_owner) { flunk } }
+      Qsql.source.with do |db|
+        assert_nil db.catalog("SELECT to_regclass('\#{primary_schema}.pwned')").dig(0, 0)
+      end
+      Qsql.source.disconnect!
+    RUBY
+  ensure
+    if @pg
+      drop = extra_schemas.map { |name| "DROP SCHEMA IF EXISTS #{@pg.escape_identifier(name)} CASCADE" }.join("; ")
+      @pg.exec("SET client_min_messages TO warning; #{drop}").clear
+    end
+  end
+
+  def test_direct_source_pool_retires_connection_on_session_drift
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          SetConfig = value("SELECT set_config(:key, :val, false)")
+        end
+      RUBY
+    end
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      alt_schema = #{"#{@schema}_alt".inspect}
+
+      first_pg = nil
+      reported_search_path = nil
+      Qsql.with do |db|
+        first_pg = db.pg
+        assert_equal "primary", ItemQueries::First.call(db)
+        if (reported_search_path = db.pg.parameter_status("search_path"))
+          assert_equal alt_schema, ItemQueries::SetConfig.call(db, key: "search_path", val: alt_schema)
+        end
+      end
+      if reported_search_path
+        assert first_pg.finished?, "direct pool must retire connection after search_path drift"
+        Qsql.with do |db|
+          refute_same first_pg, db.pg
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+      end
+
+      scs_pg = nil
+      Qsql.with do |db|
+        scs_pg = db.pg
+        assert_equal "off", ItemQueries::SetConfig.call(db, key: "standard_conforming_strings", val: "off")
+      end
+      assert scs_pg.finished?, "direct pool must retire connection after standard_conforming_strings drift"
+      Qsql.with do |db|
+        refute_same scs_pg, db.pg
+        assert_equal "on", db.pg.parameter_status("standard_conforming_strings")
+        assert_equal "primary", ItemQueries::First.call(db)
+      end
+    RUBY
+  end
+
+  def test_direct_source_verifies_effective_search_path_without_parameter_status_and_handles_pgbouncer
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1", "QSQL_SKIP_BOOT" => "1"
+      base_hash = ActiveRecord::Base.connection_pool.db_config.configuration_hash
+      primary_schema = #{@schema.inspect}
+      adapter_class = ActiveRecord::Base.connection_pool.db_config.adapter_class
+      orig_new_client = adapter_class.method(:new_client)
+
+      # 1. On PG < 18 (parameter_status("search_path") == nil), DirectSource still verifies
+      #    search_path from the set_config round trip and fails closed on mismatch.
+      created_pg = nil
+      spoof_mismatch = false
+      adapter_class.define_singleton_method(:new_client) do |params|
+        pg = orig_new_client.call(params)
+        created_pg = pg
+        orig_status = pg.method(:parameter_status)
+        pg.define_singleton_method(:parameter_status) do |name|
+          return nil if name == "search_path"
+          orig_status.call(name)
+        end
+        if spoof_mismatch
+          orig_exec_params = pg.method(:exec_params)
+          pg.define_singleton_method(:exec_params) do |sql, *rest, &blk|
+            res = orig_exec_params.call(sql, *rest, &blk)
+            if sql.include?("set_config")
+              res.define_singleton_method(:values) { [["standard_conforming_strings", "on"], ["search_path", "wrong_schema"]] }
+            end
+            res
+          end
+        end
+        pg
+      end
+      begin
+        ok_owner = Object.const_set(:PrePg18OkOwner, Class.new(ActiveRecord::Base))
+        ok_owner.abstract_class = true
+        ok_owner.establish_connection(base_hash.merge(schema_search_path: primary_schema))
+        Qsql.source.with(connection_owner: ok_owner) do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+
+        spoof_mismatch = true
+        bad_owner = Object.const_set(:PrePg18BadOwner, Class.new(ActiveRecord::Base))
+        bad_owner.abstract_class = true
+        bad_owner.establish_connection(base_hash.merge(schema_search_path: primary_schema))
+        error = assert_raises(Qsql::Error) { Qsql.source.with(connection_owner: bad_owner) { flunk } }
+        assert_includes error.message, "does not match configured"
+        assert created_pg.finished?, "mismatched set_config search_path must close pg"
+      ensure
+        adapter_class.define_singleton_method(:new_client, orig_new_client)
+        Qsql.source.disconnect!
+      end
+
+      # 2. PgBouncer transaction/statement pooling checks for configured search_path.
+      stub_pooler = lambda do |mode:, report_search_path:|
+        created_pg = nil
+        adapter_class.define_singleton_method(:new_client) do |params|
+          pg = orig_new_client.call(params)
+          created_pg = pg
+          orig_status = pg.method(:parameter_status)
+          pg.define_singleton_method(:parameter_status) do |name|
+            case name
+            when "pgbouncer.version" then "1.26.1"
+            when "pgbouncer.pool_mode" then mode
+            when "search_path" then report_search_path ? (orig_status.call(name) || primary_schema) : nil
+            else orig_status.call(name)
+            end
+          end
+          pg
+        end
+      end
+
+      begin
+        # Transaction mode without libpq search_path reporting (PG < 18) fails closed.
+        stub_pooler.call(mode: "transaction", report_search_path: false)
+        tx_pre18 = Object.const_set(:PgBouncerTxPre18Owner, Class.new(ActiveRecord::Base))
+        tx_pre18.abstract_class = true
+        tx_pre18.establish_connection(base_hash.merge(schema_search_path: primary_schema))
+        error = assert_raises(Qsql::Error) { Qsql.source.with(connection_owner: tx_pre18) { flunk } }
+        assert_includes error.message, "track_extra_parameters"
+        assert created_pg.finished?, "failed PgBouncer search_path check must close pg"
+
+        # Statement mode with configured search_path always fails closed.
+        stub_pooler.call(mode: "statement", report_search_path: true)
+        stmt_owner = Object.const_set(:PgBouncerStmtOwner, Class.new(ActiveRecord::Base))
+        stmt_owner.abstract_class = true
+        stmt_owner.establish_connection(base_hash.merge(schema_search_path: primary_schema, prepared_statements: false))
+        error = assert_raises(Qsql::Error) { Qsql.source.with(connection_owner: stmt_owner) { flunk } }
+        assert_includes error.message, "statement"
+        assert created_pg.finished?
+
+        # Session mode works even when libpq does not report search_path.
+        stub_pooler.call(mode: "session", report_search_path: false)
+        sess_owner = Object.const_set(:PgBouncerSessionOwner, Class.new(ActiveRecord::Base))
+        sess_owner.abstract_class = true
+        sess_owner.establish_connection(base_hash.merge(schema_search_path: primary_schema))
+        Qsql.source.with(connection_owner: sess_owner) do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+
+        # Transaction mode with PG 18 search_path reporting succeeds (operator sets track_extra_parameters).
+        stub_pooler.call(mode: "transaction", report_search_path: true)
+        tx_pg18 = Object.const_set(:PgBouncerTxPg18Owner, Class.new(ActiveRecord::Base))
+        tx_pg18.abstract_class = true
+        tx_pg18.establish_connection(base_hash.merge(schema_search_path: primary_schema))
+        Qsql.source.with(connection_owner: tx_pg18) do |db|
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+      ensure
+        adapter_class.define_singleton_method(:new_client, orig_new_client)
+        Qsql.source.disconnect!
+      end
+    RUBY
+  end
+
+  def test_rails_source_retires_poisoned_connection_outside_transaction_and_preserves_inside_transaction
+    boot <<~RUBY
+      # 1. Poisoning an already-wrapped Rails connection outside a transaction:
+      #    sync_session! raises, retires raw, Active Record disconnects and replaces it.
+      poisoned_pg = nil
+      Qsql.with do |db|
+        poisoned_pg = db.pg
+        assert_equal "primary", ItemQueries::First.call(db)
+        db.pg.exec("SET standard_conforming_strings = off").clear
+      end
+      error = assert_raises(Qsql::Error) { Qsql.with { flunk "must refuse standard_conforming_strings=off" } }
+      assert_includes error.message, "standard_conforming_strings"
+      assert poisoned_pg.finished?, "poisoned raw connection must be finished when no Rails transaction is open"
+      Qsql.with do |fresh|
+        refute_same poisoned_pg, fresh.pg
+        assert_equal "on", fresh.pg.parameter_status("standard_conforming_strings")
+        assert_equal "primary", ItemQueries::First.call(fresh)
+      end
+
+      # 2. Poisoning a fresh Rails connection BEFORE Qsql.connect wraps it also retires and recovers.
+      ActiveRecord::Base.connection.disconnect!
+      ActiveRecord::Base.connection.execute("SET standard_conforming_strings = off")
+      unwrapped_pg = ActiveRecord::Base.connection.raw_connection
+      error = assert_raises(Qsql::Error) { Qsql.with { flunk "must refuse unwrapped poisoned connection" } }
+      assert_includes error.message, "standard_conforming_strings"
+      assert unwrapped_pg.finished?, "unwrapped poisoned raw connection must be finished outside transaction"
+      Qsql.with do |fresh|
+        refute_same unwrapped_pg, fresh.pg
+        assert_equal "on", fresh.pg.parameter_status("standard_conforming_strings")
+        assert_equal "primary", ItemQueries::First.call(fresh)
+      end
+
+      # 3. Inside an open Rails transaction, sync_session! failure must NOT kill the connection;
+      #    rolling back SET LOCAL leaves the same connection healthy.
+      tx_pg = Qsql.with { |db| db.pg }
+      error = assert_raises(Qsql::Error) do
+        ActiveRecord::Base.transaction do
+          ActiveRecord::Base.connection.execute("SET LOCAL standard_conforming_strings = off")
+          Qsql.with { flunk "must refuse standard_conforming_strings=off in transaction" }
+        end
+      end
+      assert_includes error.message, "standard_conforming_strings"
+      refute tx_pg.finished?, "must not kill raw connection while a Rails transaction is open"
+      Qsql.with do |after_tx|
+        assert_same tx_pg, after_tx.pg
+        assert_equal "on", after_tx.pg.parameter_status("standard_conforming_strings")
+        assert_equal "primary", ItemQueries::First.call(after_tx)
+      end
+    RUBY
+  end
+
+  def test_rails_source_option_mismatch_preserves_healthy_connection_and_enclosing_lease
+    boot <<~RUBY
+      healthy_db = healthy_pg = prepared = nil
+      Qsql.with do |db|
+        healthy_db = db
+        healthy_pg = db.pg
+        assert_equal "primary", ItemQueries::First.call(db)
+        prepared = db.prepared
+      end
+
+      mismatched = Qsql::Rails::Source.new(prepare: !healthy_db.prepare?)
+
+      # 1. Option mismatch outside a transaction must not disconnect or retire the healthy connection.
+      error = assert_raises(ArgumentError) { mismatched.with { flunk "must reject mismatched options" } }
+      assert_includes error.message, "already wrapped"
+      refute healthy_pg.finished?, "option mismatch must not finish a healthy connection"
+      assert_same healthy_pg, ActiveRecord::Base.lease_connection.raw_connection
+      Qsql.with do |again|
+        assert_same healthy_db, again
+        assert_same healthy_pg, again.pg
+        assert_equal prepared, again.prepared
+        assert_equal "primary", ItemQueries::First.call(again)
+      end
+
+      # 2. Option mismatch inside an enclosing Qsql.with block must not break the enclosing lease.
+      Qsql.with do |outer_db|
+        assert_same healthy_db, outer_db
+        error = assert_raises(ArgumentError) { mismatched.with { flunk "must reject nested mismatched options" } }
+        assert_includes error.message, "already wrapped"
+        refute outer_db.pg.finished?, "nested option mismatch must not kill the enclosing connection"
+        assert_same healthy_pg, ActiveRecord::Base.lease_connection.raw_connection
+        assert_equal prepared, outer_db.prepared
+        assert_equal "primary", ItemQueries::First.call(outer_db)
+      end
+    RUBY
+  end
+
+  def test_hydration_rejects_db_from_wrong_rails_pool_for_rails_and_direct_sources
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
+      class ApplicationRecord < ActiveRecord::Base
+        self.abstract_class = true
+        connects_to database: { writing: :primary, reading: :alternate }
+      end
+    RUBY
+    File.write(File.join(@root, "app/models/secondary_record.rb"), <<~RUBY)
+      class SecondaryRecord < ActiveRecord::Base
+        self.abstract_class = true
+        connects_to database: { writing: :primary, reading: :alternate }
+      end
+    RUBY
+    File.write(File.join(@root, "app/models/widget.rb"), <<~RUBY)
+      class Widget < ApplicationRecord; end
+    RUBY
+    File.write(File.join(@root, "app/models/secondary_widget.rb"), <<~RUBY)
+      class SecondaryWidget < SecondaryRecord
+        self.table_name = "widgets"
+      end
+    RUBY
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Widgets = many("SELECT id, label FROM widgets ORDER BY id")
+          Models = Qsql::Rails.hydrate(Widgets, "Widget")
+          SecondaryModels = Qsql::Rails.hydrate(Widgets, "SecondaryWidget")
+        end
+      RUBY
+    end
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1"
+      ApplicationRecord.connected_to(role: :reading) { ItemQueries::Models.prepare! }
+      SecondaryRecord.connected_to(role: :reading) { ItemQueries::SecondaryModels.prepare! }
+      refute_same ActiveRecord::Base.connection_pool, SecondaryRecord.connection_pool
+
+      events = []
+      listener = Qsql.subscribe { |event| events << event.label }
+      begin
+        # Distinct pool objects for the same (db_config, role, shard) are accepted:
+        # 1. Qsql.with (leases ActiveRecord::Base) hydrating SecondaryWidget (distinct pool for :primary/:writing/:default).
+        Qsql.with do |base_db|
+          assert_equal ["primary"], ItemQueries::SecondaryModels.call(base_db).map(&:label)
+          # Cross-role is still rejected even when base_db matches writing tuple.
+          SecondaryRecord.connected_to(role: :reading) do
+            before = events.size
+            error = assert_raises(Qsql::Error) { ItemQueries::SecondaryModels.call(base_db) }
+            assert_includes error.message, "different Active Record pool"
+            assert_equal before, events.size
+          end
+        end
+
+        # 2. Nested direct leases overwriting DirectPolicy@rails_pool with a sibling owner on the same (db_config, role, shard).
+        Qsql.direct_source.with(connection_owner: SecondaryRecord) do |outer_db|
+          Qsql.direct_source.with(connection_owner: ActiveRecord::Base) do |inner_db|
+            assert_same outer_db, inner_db
+            assert_equal ["primary"], ItemQueries::SecondaryModels.call(inner_db).map(&:label)
+          end
+        end
+
+        [Qsql.source, Qsql.direct_source].each do |source|
+          source.with(connection_owner: ApplicationRecord) do |writing_db|
+            assert_equal ["primary"], ItemQueries::Models.call(writing_db).map(&:label)
+            ApplicationRecord.connected_to(role: :reading) do
+              before = events.size
+              error = assert_raises(Qsql::Error) { ItemQueries::Models.call(writing_db) }
+              assert_includes error.message, "different Active Record pool"
+              assert_equal before, events.size, "provenance guard must fail before executing SQL"
+
+              source.with(connection_owner: ApplicationRecord) do |reading_db|
+                assert_equal ["alternate"], ItemQueries::Models.call(reading_db).map(&:label)
+              end
+            end
+          end
+        end
+
+        leaked_direct = Qsql.direct_source.with(connection_owner: ApplicationRecord) { |db| db }
+        before = events.size
+        error = assert_raises(Qsql::Error) { ItemQueries::Models.call(leaked_direct) }
+        assert_includes error.message, "no active Rails lease"
+        assert_equal before, events.size
+      ensure
+        Qsql.unsubscribe(listener)
+        Qsql.direct_source.disconnect!
+      end
     RUBY
   end
 end

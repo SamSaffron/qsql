@@ -2,7 +2,8 @@
 
 module Qsql
   # Parse and rewrite acquire relation locks even when the optimizer would
-  # remove the scan. An unnamed Describe never executes the user's statement.
+  # remove the scan. Runs against a development/staging database using an unnamed
+  # Describe (extended protocol), which never executes the user's statement.
   module Affected
     SCOPE = "Parse/rewrite locks only; excludes runtime dependencies such as triggers and dynamic SQL."
 
@@ -69,6 +70,7 @@ module Qsql
 
     def self.references?(db, statement, oid)
       sql, = SQL.number_binds(statement.query.sql_for(statement.parts))
+      raise DefinitionError, "multi-statement SQL not analyzed" unless DB.single_statement?(sql)
       raise DefinitionError, "utility statement not analyzed" unless Check.plannable?(sql)
 
       # A new transaction per variant prevents earlier locks contaminating a

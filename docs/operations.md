@@ -11,17 +11,17 @@ qsql check --strict --json --static-sql examples/forum.rb
 
 - **`list`** shows base queries, binds, return modes, parts and locations offline without enumerating variants. `--json` returns `queries` and `errors`; `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors preserve usable entries but exit 1.
 - **`show --sql-only`** expands variants and plan children offline, including binds. Hydrations show models and mappings without loading models. Normal `show` adds database signatures. Both support `--json` for metadata and errors.
-- **`check`** uses PostgreSQL 16+ to describe statements, validate shapes and associations, and run `EXPLAIN (GENERIC_PLAN)` where applicable. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
+- **`check`** connects to PostgreSQL to describe statements, validate shapes and associations, and plan single plannable statements with `EXPLAIN (GENERIC_PLAN)`. Run it against a development or staging database. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
 - **`--strict`** fails on empty input or incomplete coverage, not sequential scans. `--max-variants` caps compatible combinations (default 4,096 per query). Exact `show` lookups ignore this cap.
-- **`--lint`** flags direct interpolation and common string builders. **`--static-sql`** includes lint and requires literals (strings, heredocs or literal concatenation). Constants, helpers and even `.freeze` or `.squish` fail. Use `fragment` for shared SQL, `.variant` for structure and binds for values.
+- **`--lint`** flags direct Ruby interpolation and dynamic string builders whose parts aren't literals in declared SQL. **`--static-sql`** includes `--lint` and requires literals (strings, heredocs, or literal concatenation); constants, helpers, and even `.freeze` or `.squish` fail. Use `fragment` for shared SQL, `.variant` for structure, and binds for values.
 
-Both checks use Prism (bundled with Ruby 3.3+) before loading queries or connecting. They recognize queries and fragments under `extend Qsql::Queries` and `.optional` on queries defined in the same file. Indirect DSLs, dynamic receivers and method bodies can go unchecked. Neither traces data flow.
+Both checks use Prism (bundled with Ruby 3.3+) before loading files or connecting, so a failing lint run (including syntax or missing-file errors) never loads any files. They inspect top-level declarations and method bodies (`def self.x`, `class << self`, `module_function`), and track `extend Qsql::Queries` and declared queries across files linted together (without following `require`). Indirect DSLs, arbitrary helpers, local variables, and dynamic receivers can still go unchecked; neither is taint analysis.
 
-Only requested files supply audit roots; include dependencies to check them independently. Commands load **trusted Ruby files**, not sandboxed code. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
+Only requested files supply audit roots; include dependencies to check them independently. `check`, `show`, `list`, and `affected` load **trusted `.rb` files** (or directories), not sandboxed code. Explicit paths are taken literally (no implicit `.rb`), non-`.rb` or non-regular explicit paths are refused, and missing files or syntax errors fail before any file loads. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
 
 ### Table impact
 
-`qsql affected --table public.topics app/queries` loads trusted Ruby and lists matching variants and locations. PostgreSQL resolves names and expands views; each variant gets a separate transaction to inspect parse/rewrite locks without executing it. Use a development database. Optimized-away references count; triggers, dynamic SQL and runtime partition routing aren't covered. `--json` includes matches and errors. Unsupported utilities, errors and incomplete coverage (`--max-variants`) exit 1.
+`qsql affected --table public.topics app/queries` loads trusted `.rb` files and lists matching variants and locations. PostgreSQL resolves names and expands views; each single plannable variant is analyzed in a separate transaction with an unnamed `Describe` to inspect parse/rewrite locks without executing it. Use a development or staging database. Optimized-away references count; triggers, dynamic SQL and runtime partition routing aren't covered. `--json` includes matches and errors. Unsupported utilities, multi-statement SQL, errors and incomplete coverage (`--max-variants`) exit 1.
 
 ### Rails checks
 
@@ -44,13 +44,13 @@ end
 # Later: Qsql.unsubscribe(listener)
 ```
 
-Statement events carry `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. Errors include `Qsql::ErrorSummary` (`class_name`, `sqlstate`), **not** the exception or server message. Events include SQL literals, not binds. Bind request values; redact exceptions and causes before logging. Ruby shaping errors (e.g. duplicate `index_by` keys) raise without changing successful SQL events.
+Statement events carry `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. Errors include `Qsql::ErrorSummary` (`class_name`, `sqlstate`), **not** the exception or server message. Events include SQL literals, not binds. Bind request values; redact exceptions and causes before logging. Ruby shaping errors (e.g. duplicate `index_by` keys) raise without changing successful SQL events. Subscribers run synchronously and receive the raw `PG::Connection` and SQL text; treat them as trusted code ([sessions and runtime boundaries](#sessions-and-runtime-boundaries)).
 
 `Qsql.subscribe(:pipeline) { |event| ... }` reports `statement_count`, `sync_count`, and `connection`. It counts commands sent, including those PostgreSQL skipped after an error, and the acknowledged execution Sync. It excludes unsent calls, prepares, compilation Describe, post-Sync cache maintenance, standalone queries, and batches without an acknowledged Sync. This measures warm batch boundaries, not every network exchange.
 
 ### Rails logging and profiling
 
-The Railtie forwards **statements**, not trips, via `ActiveSupport::Notifications` (`sql.qsql`). Rename auxiliary events with `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` or disable forwarding with `config.qsql.notifications = false`. Without subscribers, timing and event allocation are skipped.
+The Railtie forwards **statements**, not trips, via `ActiveSupport::Notifications` (`sql.qsql`). Subscribers receive `:connection` and `:sql` in the payload and are trusted code. Rename auxiliary events with `Qsql::Rails.with_notification_name("sql.qsql.shadow") { ... }` or disable forwarding with `config.qsql.notifications = false`. Without subscribers, timing and event allocation are skipped.
 
 ```ruby
 ActiveSupport::Notifications.subscribe("sql.qsql") do |event|
@@ -60,6 +60,16 @@ end
 ```
 
 If rack-mini-profiler already patches `pg`, don't also forward `sql.qsql` to it or statements may appear twice.
+
+## Sessions and runtime boundaries
+
+qsql requires `standard_conforming_strings = on` and raises `Qsql::Error` if it is off on connect, lease sync, cold describe/prepare, or first execution. On the default Rails source, a failed session check outside an Active Record transaction retires the raw connection so Active Record replaces it. `Qsql::Pool` snapshots 9 libpq-reported session parameters on connect (`standard_conforming_strings`, `search_path` on PostgreSQL 18+, `session_authorization`, `is_superuser`, `default_transaction_read_only`, `client_encoding`, `TimeZone`, `DateStyle`, and `IntervalStyle`) and retires (closes) the connection at checkin if any changed during the lease. `SET LOCAL` inside a transaction is unaffected. Non-reported settings (`work_mem`, `statement_timeout`, non-superuser `SET ROLE`, temp tables, advisory locks) are not detected — enforce boundaries with PostgreSQL roles and grants.
+
+Write policy (Rails read-only guards and direct `allowed_writes`) is enforced inside `DB#exec` for every compiled statement (uncompiled statements raise `Qsql::Error`) and at pipeline enqueue (covering association children) and send. Raw `db.pg`, volatile functions in read queries (`SELECT set_config(...)`, `nextval`, advisory locks), and instrumentation subscribers are outside this boundary; use PostgreSQL roles and grants for access control.
+
+Prepared statement names are `q_` followed by 40 hex characters of SHA-256. `DISCARD ALL` and any `DEALLOCATE` (named or `ALL`) cannot be declared as queries; use `db.reset_session!`. On a direct idle PostgreSQL connection with protocol Close support (`close_prepared`), `PG::DuplicatePstatement` closes the existing statement and prepares it fresh rather than adopting it; in a pipeline, colliding names are closed after the batch finishes.
+
+Result signatures (column names and types) are checked on a statement's first execution per connection (and after eviction), not on every warm call. Keep schemas consistent across endpoints (including replicas) and restart processes or reset sessions after signature-changing DDL.
 
 ## Behind PgBouncer
 

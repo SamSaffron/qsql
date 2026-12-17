@@ -12,9 +12,11 @@ Qsql.boot! # optional: compile through the configured source
 Qsql.with { |db| Forum::UserById.call(db, id: 7) }
 ```
 
-Keep the handle inside the lease. Nested standalone leases on the same thread or fiber share a connection. Exhaustion raises `Qsql::Pool::CheckoutTimeout`. Broken connections are replaced, not replayed. `pool.disconnect!` closes idle connections immediately and checked-out connections on return. Fork outside connection setup; children open their own sessions.
+Keep the handle inside the lease. Nested standalone leases on the same thread or fiber share a connection. Exhaustion raises `Qsql::Pool::CheckoutTimeout`. Broken connections and pooled connections with drifted session state are retired, not replayed ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries)). `pool.disconnect!` closes idle connections immediately and checked-out connections on return. Fork outside connection setup; children open their own sessions.
 
-Pass only the keywords that the selected statement uses. Invalid integer binds name the bind, query, and definition without echoing the supplied value. Missing and unknown keywords get query-aware errors outside production by default. For that extra context in production, set `Qsql.diagnostics = true`, `QSQL_DIAGNOSTICS=1`, or Rails `config.qsql.diagnostics` **before compiling**. With diagnostics off, Ruby reports its normal keyword errors.
+Pass only the keywords that the selected statement uses. Integer validation follows PostgreSQL's `pg` encoder (`int2`, `int4`, `int8`, `oid`, `oid[]`, and any other integer-encoded type): non-integer values and strings like `"12abc"` raise `ArgumentError` (with `Qsql::InvalidBind` as cause), naming the bind, query, and definition without echoing the supplied value. Missing and unknown keywords get query-aware errors outside production by default. For that extra context in production, set `Qsql.diagnostics = true`, `QSQL_DIAGNOSTICS=1`, or Rails `config.qsql.diagnostics` **before compiling**. With diagnostics off, Ruby reports its normal keyword errors.
+
+For `json` and `jsonb` binds, pass a `Hash` or `Array` (or `nil`); binding a Ruby `String` such as `'{"a":1}'` stores a JSON string because `pg`'s JSON encoder serializes strings. Named binds follow PostgreSQL lexical rules: `arr[:hi]` is parsed as a bind subscript (`arr[$1]`), so for an array slice with an omitted lower bound and a column upper bound write `arr[:"hi"]` or `arr[1:hi]`. Declared SQL must be valid UTF-8 (or ASCII-only in an ASCII-compatible encoding) with no NUL bytes, and compilation fails closed if PostgreSQL describes a different parameter count than qsql's binds.
 
 ## Batch by key
 
@@ -76,7 +78,9 @@ Topics.optional :by_author,
 ByAuthor = Topics.variant(:by_author)
 ```
 
-Declare every replacement up front, including multi-marker changes. Two parts that target the same marker are alternatives; selecting both raises. Reusing a fragment or part name also raises, with both declaration sites. Variants share the same selected columns and types. `ByAuthor.call(db, limit: 30, author: "sam")` uses only the binds in its SQL; the base query takes just `limit:`. `Qsql.boot!` compiles the base, individual parts, and variants already selected by declarations. Other combinations compile on first use. [Inspect an exact variant or check all combinations](operations.md#check-and-show).
+Declare every replacement up front, including multi-marker changes; an optional part replaces every occurrence of its `/*marker*/` in the template. Two parts that target the same marker are alternatives; selecting both raises. Reusing a fragment or part name also raises, with both declaration sites. Variants share the same selected columns and types. `ByAuthor.call(db, limit: 30, author: "sam")` uses only the binds in its SQL; the base query takes just `limit:`. `Qsql.boot!` compiles the base, individual parts, and variants already selected by declarations. Other combinations compile on first use. [Inspect an exact variant or check all combinations](operations.md#check-and-show).
+
+Declaration names accept a `Symbol` or plain ASCII `String` matching the relevant identifier rule: `/\A[a-z_][a-z0-9_]*\z/` for `index_by`, `group_by`, and `has_many` (`name`, `key:`, `foreign_key:`, `pluck:`); `/\A[a-z_]\w*\z/` for `skip_if_empty` and `has_many` `bind:`; and `/\A\w+\z/` for `fragment`, `optional`, and marker names. Runtime selectors (`variant(...)` and `.with(...)`) require declared `Symbol` names and keep bounded lookup caches.
 
 ## Writes and transactions
 
@@ -106,7 +110,7 @@ Use `db.transaction { ... }` on standalone and direct leases. It doesn't nest an
 
 ## Pipelines
 
-[Working example](../README.md#pipelines). Queue statements sharing one dependency stage, then read the handles. Don't read `.value` inside the block or start a pipeline per helper. A helper can accept the caller's pipeline and return handles. Pipelines can run inside a transaction but cannot nest. Load plans run separately from `p.call` because their children need the parent result first.
+[Working example](../README.md#pipelines). Queue statements sharing one dependency stage, then read the handles. Don't read `.value` inside the block or start a pipeline per helper. A helper can accept the caller's pipeline and return handles. Pipelines can run inside a transaction but cannot nest. Load plans run separately from `p.call` because their children need the parent result first. Binds are encoded to frozen wire values at enqueue, so mutating caller objects afterwards cannot change what is sent. Write policies are checked at enqueue and rechecked at send ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries)).
 
 A standalone statement failure raises `Qsql::PipelineError` with the query label and PG cause. Skipped handles raise `Qsql::PipelineSkipped`. Earlier results can be readable **even if the writes roll back**. An error first detected at commit names the batch. Rails translates named PostgreSQL errors into Active Record exceptions. A failed batch is never replayed.
 
@@ -114,6 +118,6 @@ A standalone statement failure raises `Qsql::PipelineError` with the query label
 
 Prepared statements are the default. Use `Query.custom_plan` or `db.unprepared` when actual bind values should determine the plan on every call. `db.unprepared` shares the connection, transaction, and caches; the unnamed path neither uses nor evicts named plans. Set `prepare: false` on the connection or pool to default to unnamed execution.
 
-With libpq 17+ protocol Close support, `max_prepared` (default 1,000) caps the connection's prepared statements by closing the least recently used names. A pipeline can briefly exceed the cap until Sync. [PgBouncer setup and session resets](operations.md#behind-pgbouncer) have additional requirements.
+With libpq 17+ protocol Close support, `max_prepared` (default 1,000) caps the connection's prepared statements by closing the least recently used names. A pipeline can briefly exceed the cap until Sync. Use `db.reset_session!` instead of declaring reset SQL ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries) · [PgBouncer](operations.md#behind-pgbouncer)).
 
-Queries expect consistent schemas. On a connection's first use, qsql checks result-column names and types. Enums and enum arrays compare by schema, type name, and ordered labels, not by numeric OID. Other database-local result types need an explicit cast to a common type across endpoints (including replicas). Restart after signature-changing DDL. A timestamp without time zone is treated as UTC; a `Qsql::DB` is for one thread at a time.
+Queries expect consistent schemas; result signatures are checked on first execution per connection ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries)). Enums and enum arrays compare by schema, type name, and ordered labels, not by numeric OID. Other database-local result types need an explicit cast to a common type across endpoints (including replicas). Restart after signature-changing DDL. A timestamp without time zone is treated as UTC; a `Qsql::DB` is for one thread at a time.

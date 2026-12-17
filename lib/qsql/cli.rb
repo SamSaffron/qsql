@@ -46,7 +46,7 @@ module Qsql
         o.on("--sql-only", "show SQL and bind positions without connecting or typechecking") { options[:sql_only] = true }
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--strict", "fail if no queries or not all variants checked (QSQL_CHECK_STRICT=1)") { options[:strict] = true }
-        o.on("--lint", "reject direct Ruby interpolation in declared SQL (QSQL_CHECK_LINT=1; no taint analysis)") { options[:lint] = true }
+        o.on("--lint", "reject interpolation and dynamic string construction in declared SQL (QSQL_CHECK_LINT=1; no taint analysis)") { options[:lint] = true }
         o.on("--static-sql", "require literal SQL in recognized declarations; implies --lint (QSQL_CHECK_STATIC_SQL=1)") { options[:static_sql] = true }
         o.on("--seq-scan-rows N", Integer, "warn on sequential scans of tables this big (default 10000)") { |n| options[:seq_scan_rows] = n }
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
@@ -144,8 +144,29 @@ module Qsql
     # Reject source issues before evaluating the Ruby files or connecting.
     def self.lint_failed?(paths, json:, out:, static_sql: false)
       require "qsql/source_lint"
-      files = input_files(paths).map { |file| ruby_path(file) }.uniq
-      results = files.flat_map { |path| path.end_with?(".rb") && File.file?(path) ? SourceLint.check(path, static_sql:) : [] }
+      prefix = "#{Dir.pwd}/"
+      lintable = []
+      results = []
+      input_files(paths).map { |file| File.expand_path(file) }.uniq.each do |path|
+        if !path.end_with?(".rb")
+          results << Check::Result.new(
+            "source lint",
+            path.delete_prefix(prefix),
+            :fail,
+            "non-.rb path cannot be linted; pass a .rb file or directory"
+          )
+        elsif File.exist?(path) && !File.file?(path)
+          results << Check::Result.new(
+            "source lint",
+            path.delete_prefix(prefix),
+            :fail,
+            "non-regular file cannot be linted; pass a .rb file or directory"
+          )
+        else
+          lintable << path
+        end
+      end
+      results.concat(SourceLint.check_files(lintable, static_sql:)) unless lintable.empty?
       return false if results.empty?
 
       out.puts json ? Check.json(results) : Check.text(results)
@@ -153,29 +174,57 @@ module Qsql
     end
 
     def self.input_files(paths)
-      paths.flat_map { |path| File.directory?(path) ? Dir[File.join(path, "**/*.rb")].sort : [path] }.uniq
+      paths.flat_map do |path|
+        File.directory?(path) ? Dir[File.join(path, "**/*.rb")].select { |file| File.file?(file) }.sort : [path]
+      end.uniq
     end
     private_class_method :input_files
 
-    def self.ruby_path(file)
-      path = File.expand_path(file)
-      !File.file?(path) && File.file?("#{path}.rb") ? "#{path}.rb" : path
-    end
-    private_class_method :ruby_path
-
     # A file that does not load is reported like a query that does not compile.
+    # Validate and parse-check all inputs before requiring the first file.
     def self.load_files(paths)
+      checked = []
+      broken = []
+      input_files(paths).uniq { |file| File.expand_path(file) }.each do |file|
+        path = File.expand_path(file)
+        if !path.end_with?(".rb")
+          broken << Check::Result.new(file, file, :fail, "refusing to load non-.rb path; pass a .rb file or directory")
+        elsif File.exist?(path) && !File.file?(path)
+          broken << Check::Result.new(file, file, :fail, "refusing to load non-regular file; pass a .rb file or directory")
+        elsif !File.exist?(path)
+          broken << Check::Result.new(file, file, :fail, "LoadError: cannot load such file -- #{path}")
+        else
+          parse_check(path)
+          checked << [file, path]
+        end
+      rescue ScriptError, StandardError => e
+        broken << Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.to_s.strip}")
+      end
+      return Inputs.new(Set.new, broken) unless broken.empty?
+
       loaded = Set.new
-      broken = input_files(paths).filter_map do |file|
-        path = ruby_path(file)
+      checked.each do |file, path|
         require path
         loaded << File.realpath(path)
-        nil
       rescue ScriptError, StandardError => e
-        Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.to_s.strip}")
+        broken << Check::Result.new(file, file, :fail, "#{e.class}: #{e.message.lines.first.to_s.strip}")
       end
       Inputs.new(loaded, broken)
     end
+
+    def self.parse_check(path)
+      if defined?(RubyVM::InstructionSequence)
+        RubyVM::InstructionSequence.compile_file(path)
+      else
+        require "prism"
+        parsed = Prism.parse(File.binread(path), filepath: path)
+        return if parsed.success?
+
+        err = parsed.errors.first
+        raise SyntaxError, "#{path}#{":#{err.location.start_line}" if err&.location}: #{err&.message || 'syntax error'}"
+      end
+    end
+    private_class_method :parse_check
 
     def self.list(inputs, out, json:)
       errors = inputs.errors.dup

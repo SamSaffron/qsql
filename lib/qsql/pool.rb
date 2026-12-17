@@ -6,6 +6,7 @@ module Qsql
     class CheckoutTimeout < Error; end
 
     Generation = Data.define(:slots, :idle)
+    Entry = Data.define(:db, :snapshot)
     # Detach even if the child never checks out a connection: pg's GC calls PQfinish, too.
     module ForkHook
       LOCK = Mutex.new
@@ -51,7 +52,21 @@ module Qsql
 
       def _fork = ForkHook.fork { super }
     end
-    private_constant :Generation, :ForkHook
+
+    # Reported by libpq with no round trip. Any drift across a lease retires the connection
+    # instead of leaking session state (e.g. from SELECT set_config(...)) to the next borrower.
+    SESSION_PARAMS = %w[
+      standard_conforming_strings
+      search_path
+      session_authorization
+      is_superuser
+      default_transaction_read_only
+      client_encoding
+      TimeZone
+      DateStyle
+      IntervalStyle
+    ].freeze
+    private_constant :Generation, :Entry, :ForkHook, :SESSION_PARAMS
 
     # checkout_timeout is in seconds and limits waiting for a slot, not connecting or running SQL.
     # The factory must return a fresh PG::Connection owned exclusively by the pool, and clean
@@ -88,26 +103,36 @@ module Qsql
       deadline = now + @checkout_timeout
       while true
         generation = @generation
-        slot = db = nil
+        slot = entry = nil
         begin
           slot = generation.slots.pop(timeout: [deadline - now, 0].max)
           if slot
-            db = @lock.synchronize { generation.idle.pop if generation.equal?(@generation) }
+            entry = @lock.synchronize { generation.idle.pop if generation.equal?(@generation) }
             if generation.equal?(@generation)
-              if db && !usable?(db.pg)
-                close(db.pg)
-                db = nil
+              if entry
+                # Session drift (including standard_conforming_strings) is checked at checkin.
+                bad = nil
+                begin
+                  if usable?(entry.db.pg)
+                    entry.db.sync_pooled_session!
+                  else
+                    bad = entry
+                    entry = nil
+                  end
+                rescue Exception
+                  bad = entry
+                  entry = nil
+                  raise
+                ensure
+                  retire_db(bad.db) if bad
+                end
               end
-              if db
-                db.sync_session!
-              else
-                db = connect
-              end
-              return yield db if generation.equal?(@generation) # A connect in progress may have been retired.
+              entry ||= connect
+              return yield entry.db if generation.equal?(@generation) # A connect in progress may have been retired.
             end
           end
         ensure
-          checkin(generation, db) if slot && pid == Process.pid
+          checkin(generation, entry) if slot && pid == Process.pid
         end
         break if generation.equal?(@generation) || now >= deadline
       end
@@ -140,8 +165,9 @@ module Qsql
         generation
       end
       retired.slots.close
-      retired.idle.each { |db| close(db.pg) }
-      retired.idle.clear
+      while (entry = retired.idle.pop)
+        retire_db(entry.db)
+      end
       nil
     end
 
@@ -162,7 +188,7 @@ module Qsql
     end
 
     def connect
-      pg = db = nil
+      pg = entry = nil
       ForkHook.open_connection do
         begin
           raw = @factory.call
@@ -171,8 +197,9 @@ module Qsql
           @lock.synchronize { @connections[pg] = true }
           usable?(pg) or raise PG::ConnectionBad, "the pool's factory returned a connection that isn't ready"
           db = Qsql.connect(pg, **@options)
+          entry = Entry.new(db, session_snapshot(pg))
         ensure
-          close(pg) if pg && !db
+          close(pg) if pg && !entry
         end
       end
     end
@@ -184,24 +211,64 @@ module Qsql
         pg.pipeline_status == PG::PQ_PIPELINE_OFF
     end
 
-    def checkin(generation, db)
-      if db && !usable?(db.pg)
-        close(db.pg)
-        db = nil
+    def session_snapshot(pg)
+      SESSION_PARAMS.map { |name| pg.parameter_status(name)&.freeze }.freeze
+    end
+
+    def session_intact?(pg, snapshot)
+      return false unless snapshot
+      params = SESSION_PARAMS
+      len = params.length
+      i = 0
+      while i < len
+        return false unless pg.parameter_status(params[i]) == snapshot[i]
+        i += 1
       end
+      true
+    end
+
+    def checkin(generation, entry)
       keep_idle = false
-      release_slot = @lock.synchronize do
-        next false unless generation.equal?(@generation)
-        if db && !@retired
-          generation.idle << db
-          keep_idle = true
+      release_slot = nil
+      retire_target = nil
+      begin
+        if entry
+          if usable?(entry.db.pg) && session_intact?(entry.db.pg, entry.snapshot)
+            release_slot = @lock.synchronize do
+              next false unless generation.equal?(@generation)
+              if !@retired
+                generation.idle << entry
+                keep_idle = true
+              end
+              true
+            end
+            retire_target = entry.db unless keep_idle
+          else
+            retire_target = entry.db
+          end
         end
-        true
+      rescue Exception
+        retire_target = entry.db if entry && !keep_idle
+        raise
+      ensure
+        begin
+          retire_db(retire_target) if retire_target
+        ensure
+          if release_slot.nil? ? @lock.synchronize { generation.equal?(@generation) } : release_slot
+            begin
+              generation.slots << true
+            rescue ClosedQueueError
+              # The retiring generation already owns and will close everything in its idle list.
+            end
+          end
+        end
       end
-      close(db.pg) if db && !keep_idle
-      generation.slots << true if release_slot
-    rescue ClosedQueueError
-      # The retiring generation already owns and will close everything in its idle list.
+    end
+
+    def retire_db(db)
+      db.retire!
+    ensure
+      close(db.pg)
     end
 
     def close(pg)

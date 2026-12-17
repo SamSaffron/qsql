@@ -8,7 +8,7 @@ SQL-first data access for Ruby and PostgreSQL. Put the SQL, its binds, and its r
 
 ## Quick start
 
-Add `gem "qsql"` to your Gemfile and run `bundle install`. Needs Ruby 3.3+ and `pg` built with libpq 14+; `qsql check` needs PostgreSQL 16+.
+Add `gem "qsql"` to your Gemfile and run `bundle install`. Needs Ruby 3.3+, PostgreSQL 16+, `pg` built with libpq 14+, and `standard_conforming_strings = on`.
 
 ```ruby
 require "qsql"
@@ -61,7 +61,7 @@ bundle exec qsql check --strict --json --static-sql app/queries  # live schema
 # Rails: QSQL_CHECK_STRICT=1 QSQL_CHECK_STATIC_SQL=1 bin/rake qsql:check:json
 ```
 
-`list` shows names, binds, parts and locations offline. `show` expands queries, variants (`'QueryName[part]'`) and plans; omit `--sql-only` for database types. `check` plans without executing statements. `--strict` requires complete, nonempty coverage. `--static-sql` includes `--lint` and requires literal SQL at recognized declarations. Use **trusted Ruby files**. Test permitted and excluded viewers separately. [Audit options and coverage](docs/operations.md#check-and-show).
+`list` shows names, binds, parts and locations offline. `show` expands queries, variants (`'QueryName[part]'`) and plans; omit `--sql-only` for database types. `check` plans single statements without executing them (run against a development or staging database). `--strict` requires complete, nonempty coverage. `--lint` rejects direct interpolation and dynamic string builders whose parts aren't literals before loading files; `--static-sql` includes `--lint` and requires literal SQL at recognized declarations. Pass **trusted `.rb` files** or directories: explicit paths are taken literally (no implicit `.rb`), non-`.rb` paths are refused, and syntax errors fail before any file loads. Test permitted and excluded viewers separately. [Audit options and coverage](docs/operations.md#check-and-show).
 
 ## Batch reads
 
@@ -69,7 +69,7 @@ Use `WHERE id = ANY(:ids)` and key results by ID instead of querying once per it
 
 ## Values and query structure
 
-A search helper should return a pattern, not a `WHERE` clause. For `name ILIKE :pattern`, pass `pattern: "%#{term}%"`. A `?` or `:id` in `term` can't add a bind. `%` and `_` remain wildcards. Never reuse rendered SQL as a template.
+A search helper should return a pattern, not a `WHERE` clause. For `name ILIKE :pattern`, pass `pattern: "%#{term}%"`. A `?` or `:id` in `term` can't add a bind. `%` and `_` remain wildcards. Never reuse rendered SQL as a template. For `json`/`jsonb` binds, pass a `Hash` or `Array`; a Ruby `String` encodes as a JSON string.
 
 To change structure, declare `.optional(:by_author, "AND author_id = :author_id")` at `/*by_author*/`. Select `.variant(:by_author)` and supply its binds. [Variants and fragments](docs/queries.md#optional-parts-and-shared-sql).
 

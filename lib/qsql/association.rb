@@ -10,8 +10,20 @@ module Qsql
     # Child binds, other than the array of keys, that are passed on from the parent's binds.
     attr_reader :forwarded, :child, :name, :key, :foreign_key, :bind, :pluck
 
-    def initialize(parent, name, child, key, foreign_key, bind, pluck)
-      @parent, @name, @child, @key, @foreign_key, @bind, @pluck = parent, name, child, key, foreign_key, bind, pluck
+    def initialize(parent, name, child, key, foreign_key, bind, pluck, site: parent.location)
+      @parent = parent
+      @name = Statement.parse_identifier(name)
+      unless @name && !Row.taken?(@name)
+        raise DefinitionError, "#{@parent.location}: #{name.inspect} cannot be an association name"
+      end
+      unless Statement === child
+        raise DefinitionError, "#{site}: association #{@name.inspect} child must be a qsql query or variant, got #{child.class}"
+      end
+      @child = child
+      @key = validate_option!(:key, key, site)
+      @foreign_key = validate_option!(:foreign_key, foreign_key, site)
+      @bind = bind.nil? ? nil : validate_option!(:bind, bind, site, Statement::BIND_IDENTIFIER)
+      @pluck = pluck.nil? ? nil : validate_option!(:pluck, pluck, site)
     end
 
     def compile_child!(db) = @child.compile!(db)
@@ -22,7 +34,7 @@ module Qsql
       fail!("association load plans need an unkeyed query; remove index_by or group_by") if @parent.keyed
       fail!("#{@child.label} is classified as a write (#{@child.write_reason}); use a read-only many query as the child") if @child.write?
       @child.query.arity == :many or fail!("#{@child.label} must be a many query")
-      key_index = parent.columns.index { |c| c.name == @key.to_s } or fail!("#{@parent.name} does not select #{@key}")
+      key_index = parent.columns.index { |c| c.name == @key.name } or fail!("#{@parent.name} does not select #{@key}")
       arrays = @child.params.select { |param| param.type.end_with?("[]") }
       @bind ||= arrays.first.name if arrays.size == 1
       if @child.query.empty_bind && @child.query.empty_bind != @bind
@@ -35,22 +47,28 @@ module Qsql
       forwarded = forwarded_params(parent)
       # Validation above is per parent variant. Only the loader is shared across variants.
       return self if @forwarded
+      child_coders = @child.param_map.coders.freeze
+      @child_coders = child_coders
+      forwarded_encoders = forwarded.map { |param| child_coders[@child.params.index(param)] }
       locals = forwarded.each_with_index.to_h { |param, i| [param.name, "bind#{i}"] }
       values = @child.params.map { |param| param.name == @bind ? "buckets.keys" : locals.fetch(param.name) }
+      pipeline_values = @child.params.each_with_index.map do |param, i|
+        expr = param.name == @bind ? "buckets.keys" : locals.fetch(param.name)
+        Statement.wire_encode_expr(expr, child_coders[i], "@child_coders", i)
+      end
       singleton_class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
         def load(db, rows, pipeline#{locals.values.map { |local| ", #{local}" }.join})
-          #{Statement.coercions(forwarded, locals, statement: "@child").join("\n          ")}
+          #{Statement.coercions(forwarded, locals, statement: "@child", encoders: forwarded_encoders).join("\n          ")}
           buckets = {}
           rows.each do |row|
             key = row.#{@key}
             row.#{@name} = key.nil? ? [] : (buckets[key] ||= [])
           end
           return if buckets.empty?
-          params = [#{values.join(', ')}]
           if pipeline
-            pipeline.__send__(:enqueue, @child, params) { |typed| stitch_result(typed, buckets) }
+            pipeline.__send__(:enqueue, @child, [#{pipeline_values.join(', ')}]) { |typed| stitch_result(typed, buckets) }
           else
-            result = db.exec(@child, params)
+            result = db.exec(@child, [#{values.join(', ')}])
             stitch_result(result, buckets)
           end
         ensure
@@ -145,6 +163,11 @@ module Qsql
 
     def stray(key)
       raise Error, "#{@parent.name}.has_many :#{@name}: #{@child.label} returned #{@foreign_key} #{key.inspect}, which no parent row has as its #{@key}"
+    end
+
+    def validate_option!(option, value, site, pattern = Statement::IDENTIFIER)
+      Statement.parse_identifier(value, pattern) or
+        raise DefinitionError, "#{site}: association #{@name.inspect} #{option} #{value.inspect} must match #{pattern.inspect}"
     end
 
     def fail!(message)

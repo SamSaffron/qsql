@@ -188,6 +188,7 @@ module Qsql
         raise ArgumentError, "qsql direct pools require a PostgreSQL database (#{config.name})" unless config.adapter == "postgresql"
 
         options = config.configuration_hash
+        validate_session_options!(options)
         params = options.slice(*LIBPQ_OPTIONS).compact
         params[:dbname] = options[:database] if options[:database]
         params[:user] = options[:username] if options[:username]
@@ -200,18 +201,145 @@ module Qsql
         Pool.new(size:, checkout_timeout: config.checkout_timeout, **@options, prepare:) { connect(config, params, options) }
       end
 
+      def normalize_variable_key(key)
+        key.to_s.strip.downcase
+      end
+
+      def validate_session_options!(options)
+        if (variables = options[:variables])
+          Hash === variables or raise ArgumentError, "database variables must be a Hash"
+          variables.each do |key, value|
+            name = normalize_variable_key(key)
+            raise ArgumentError, "database variable name must not be empty (got #{key.inspect})" if name.empty?
+            if name == "standard_conforming_strings" && !valid_standard_conforming_strings?(value)
+              raise ArgumentError, "qsql requires standard_conforming_strings=on; variables cannot set #{key.inspect} to #{value.inspect}"
+            end
+            if name == "search_path" && !value.nil? && value != :default && value != ":default"
+              validate_search_path!(value)
+            end
+          end
+        end
+        explicit_search_path = explicit_search_path_option(options)
+        if !explicit_search_path.nil? && explicit_search_path != :default && explicit_search_path != ":default"
+          validate_search_path!(explicit_search_path)
+        end
+      end
+
+      def explicit_search_path_option(options)
+        return options[:schema_search_path] if options.key?(:schema_search_path) && !options[:schema_search_path].nil?
+
+        options[:schema_order]
+      end
+
+      def valid_standard_conforming_strings?(value)
+        return true if value.nil? || value == true
+        return false unless String === value || Symbol === value
+
+        normalized = value.to_s.strip.downcase
+        normalized == "on" || normalized == "true"
+      end
+
+      def validate_search_path!(value)
+        case value
+        when Array
+          value.each do |schema|
+            unless (String === schema || Symbol === schema) && !schema.empty?
+              raise ArgumentError, "schema_search_path array elements must be non-empty Strings or Symbols (got #{schema.inspect})"
+            end
+          end
+        when Symbol
+          raise ArgumentError, "schema_search_path must not be empty" if value.empty?
+        when String
+          nil
+        else
+          raise ArgumentError, "schema_search_path must be a String, Symbol, or Array of schema names (got #{value.class})"
+        end
+      end
+
+      def format_search_path(pg, value)
+        case value
+        when Array
+          value.map { |schema| pg.escape_identifier(schema.to_s) }.join(", ")
+        when Symbol
+          pg.escape_identifier(value.to_s)
+        when String
+          value.instance_of?(String) ? value : String.new(value)
+        else
+          raise ArgumentError, "schema_search_path must be a String, Symbol, or Array of schema names (got #{value.class})"
+        end
+      end
+
+      # Verify session parameters from both libpq's ParameterStatus and the set_config round trip
+      # so search_path is checked on every PostgreSQL version (including PG < 18 where libpq does
+      # not report search_path).
+      #
+      # Behind PgBouncer transaction pooling, session-level set_config('search_path', ..., false)
+      # is only preserved across backend assignments when PostgreSQL reports search_path (PG 18+)
+      # AND PgBouncer is configured with `track_extra_parameters = search_path`. PgBouncer does
+      # not expose `track_extra_parameters` in ParameterStatus, so we fail closed whenever a
+      # non-session pooler cannot track search_path (statement mode, or PG < 18 where libpq does
+      # not report search_path) and require operators using transaction pooling with schema_search_path
+      # to enable `track_extra_parameters = search_path` (or configure search_path on the role/database).
+      def verify_session!(pg, expected_search_path, applied)
+        scs = pg.parameter_status("standard_conforming_strings")
+        applied_scs = applied["standard_conforming_strings"]
+        unless scs == "on" && applied_scs == "on"
+          actual = scs == "on" ? applied_scs : scs
+          raise Error, "qsql requires PostgreSQL standard_conforming_strings=on (got #{actual.inspect})"
+        end
+        return if expected_search_path.nil?
+
+        effective = applied["search_path"]
+        unless effective == expected_search_path
+          raise Error, "PostgreSQL search_path #{effective.inspect} does not match configured #{expected_search_path.inspect}"
+        end
+        reported = pg.parameter_status("search_path")
+        if reported && reported != expected_search_path
+          raise Error, "PostgreSQL search_path #{reported.inspect} does not match configured #{expected_search_path.inspect}"
+        end
+        if non_session_pooler?(pg)
+          pool_mode = pg.parameter_status("pgbouncer.pool_mode")
+          if pool_mode == "statement" || reported.nil?
+            raise Error, "configuring search_path over PgBouncer #{pool_mode || "transaction"} pooling requires PostgreSQL 18+ " \
+                         "(ParameterStatus reporting for search_path) and PgBouncer track_extra_parameters = search_path " \
+                         "(or configuring search_path on the PostgreSQL role/database)"
+          end
+        end
+      end
+
+      def non_session_pooler?(pg)
+        return false if @options[:pooler] == :direct
+        return false unless @options[:pooler] == :pgbouncer || pg.parameter_status("pgbouncer.version")
+
+        pg.parameter_status("pgbouncer.pool_mode") != "session"
+      end
+
       def connect(config, params, options)
+        validate_session_options!(options)
         pg = config.adapter_class.new_client(params)
         pg.set_client_encoding(options[:encoding]) if options[:encoding]
         # Apply explicit Rails session settings. Do not set a server-side
         # read-only default here: PgBouncer may share the backend with writers.
+        # Apply caller variables before security-relevant settings so variables
+        # cannot weaken standard_conforming_strings or override schema_search_path.
         settings = {
           "client_min_messages" => options[:min_messages] || "warning",
-          "standard_conforming_strings" => "on",
           "intervalstyle" => "iso_8601",
           "timezone" => ("UTC" if ActiveRecord.default_timezone == :utc),
-          "search_path" => options[:schema_search_path] || options[:schema_order],
-        }.merge((options[:variables] || {}).stringify_keys.transform_keys(&:downcase))
+        }
+        if (variables = options[:variables])
+          variables.each do |key, value|
+            settings[normalize_variable_key(key)] = value
+          end
+        end
+        settings["standard_conforming_strings"] = "on"
+        explicit_search_path = explicit_search_path_option(options)
+        settings["search_path"] = explicit_search_path unless explicit_search_path.nil?
+        expected_search_path = nil
+        if (search_path = settings["search_path"]) && search_path != :default && search_path != ":default"
+          expected_search_path = format_search_path(pg, search_path)
+          settings["search_path"] = expected_search_path
+        end
         resets = []
         keys = []
         values = []
@@ -224,12 +352,20 @@ module Qsql
           end
         end
         pg.exec(resets.join("; ")).clear unless resets.empty?
+        applied = {}
         unless keys.empty?
-          pg.exec_params(
-            "SELECT set_config(k, v, false) FROM unnest($1::text[], $2::text[]) AS s(k, v)",
+          result = pg.exec_params(
+            "SELECT k, set_config(k, v, false) FROM unnest($1::text[], $2::text[]) AS s(k, v)",
             [Types::ANY_ARRAY.encode(keys), Types::ANY_ARRAY.encode(values)]
-          ).clear
+          )
+          begin
+            result.type_map = DB::STRINGS
+            applied = result.values.to_h
+          ensure
+            result.clear
+          end
         end
+        verify_session!(pg, expected_search_path, applied)
         pg
       rescue Exception
         pg&.finish
@@ -237,7 +373,12 @@ module Qsql
       end
     end
 
+    # allowed_writes classifies SQL syntax only: volatile functions such as SELECT set_config(...)
+    # can still mutate session state or perform side effects. Enforce authorization with PostgreSQL
+    # roles/grants; Qsql::Pool retires connections whose reported session parameters drift.
     class DirectPolicy
+      attr_reader :rails_pool
+
       def initialize(source, allowed_writes, scoped:)
         @source, @allowed_writes, @scoped = source, allowed_writes, scoped
       end

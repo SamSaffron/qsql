@@ -8,6 +8,8 @@ module Qsql
 
     # The model's real columns, not Active Record attribute aliases or associations.
     # Keep the projection checked and complete before instantiate runs any find callbacks.
+    # Note: Qsql::Row carries column types, not database/pool/role/shard provenance; callers
+    # are responsible for passing only rows read from the model's current pool, role, and shard.
     def self.instantiate(model, row, columns: nil)
       shape = row.class.column_types if row.is_a?(Row)
       raise ArgumentError, "expected a qsql row from a one or many query" unless shape
@@ -214,6 +216,9 @@ module Qsql
         false
       end
 
+      # Converts already-read keyed rows in place using metadata prepared for the model's
+      # current pool. Individual rows do not carry pool/role/shard provenance, so callers
+      # must ensure rows were read from the same pool, role, and shard as the model.
       def transform_values!(rows)
         raise ArgumentError, "expected a keyed qsql result" unless Hash === rows
         return rows if rows.empty?
@@ -312,14 +317,24 @@ module Qsql
         false
       end
 
-      def call(...)
+      # Verifies that a Rails-leased db belongs to the model's current Active Record pool
+      # before running SQL. Standalone Qsql::DB handles carry no pool provenance, so callers
+      # passing a standalone db are responsible for matching the model's role and shard.
+      def call(db, ...)
         model, by_pool = @prepared || @statement.fail!("hydration metadata is not prepared; call Qsql::Rails.prepare_hydrations! at boot or prepare!(db) explicitly")
         pool = model.connection_pool
         parent, edges = by_pool[pool] || @statement.fail!("hydration metadata is not prepared for the current Active Record pool; prepare it under this role and shard at boot")
         if edges.any? { |edge| !edge.projection.model.connection_pool.equal?(pool) }
           @statement.fail!("hydration requires parent and child on the same prepared Active Record pool")
         end
-        rows = @source.call(...)
+        if DB === db && (policy = db.policy) && policy.respond_to?(:rails_pool)
+          db_pool = policy.rails_pool
+          unless same_pool?(db_pool, pool)
+            detail = db_pool ? "belongs to a different Active Record pool than #{model.name}" : "has no active Rails lease"
+            raise Error, "#{@statement.label}: hydration database #{detail}; pass a db leased for #{model.name}'s current role and shard"
+          end
+        end
+        rows = @source.call(db, ...)
         if @statement.query.arity == :many
           rows.map! { |row| hydrate_row(row, parent, edges) }
         elsif rows
@@ -328,6 +343,22 @@ module Qsql
       end
 
       private
+
+      def same_pool?(db_pool, pool)
+        return true if db_pool.equal?(pool)
+        return false unless db_pool
+
+        db_pool.role == pool.role &&
+          db_pool.shard == pool.shard &&
+          same_db_config?(db_pool.db_config, pool.db_config)
+      end
+
+      def same_db_config?(a, b)
+        return true if a == b
+        return false unless a.respond_to?(:configuration_hash) && b.respond_to?(:configuration_hash)
+
+        a.env_name == b.env_name && a.name == b.name && a.configuration_hash == b.configuration_hash
+      end
 
       def prepare_edge(parent, association, pool)
         name = association.name.to_sym

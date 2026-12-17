@@ -31,7 +31,7 @@ module Qsql
       {
         label:,
         body:,
-        sql: "/* #{label} */ #{body}",
+        sql: "/* #{Statement.sanitize_sql_comment(label)} */ #{body}",
         names:,
         writes: SQL.write_reason(body)
       }

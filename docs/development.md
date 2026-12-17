@@ -11,7 +11,7 @@ bundle exec rake test
 bin/pg stop
 ```
 
-The suite seeds `qsql_test` and creates and drops temporary schemas and databases. Use only a disposable cluster. For the PgBouncer integration tests, use PostgreSQL 18 with `QSQL_TEST_PGBOUNCER=required bundle exec rake test`. Install PgBouncer 1.26.1, or point `PGBOUNCER_BIN` at that binary.
+The suite seeds `qsql_test` and creates and drops temporary schemas and databases. Use only a disposable cluster. Set `QSQL_PG_ROOT` and `QSQL_PG_PORT` to override `bin/pg`'s default cluster directory (`tmp/pg`) and port (`55440`). For the PgBouncer integration tests, use PostgreSQL 18 with `QSQL_TEST_PGBOUNCER=required bundle exec rake test`. Install PgBouncer 1.26.1, or point `PGBOUNCER_BIN` at that binary.
 
 ## Benchmarks
 

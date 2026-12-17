@@ -214,6 +214,81 @@ class QsqlRailsHydrationTest < Minitest::Test
     assert hydrated.prepared?
   end
 
+  def test_hydration_checks_rails_pool_provenance_when_db_policy_exposes_rails_pool
+    parent = declare(:ProvenanceParent, :one, "SELECT * FROM #{@schema}.parents WHERE id = :id")
+    hydrated = Qsql::Rails.hydrate(parent, @parent).prepare!(@db)
+    @reading_pool = @owner.connects_to(database: { reading: @options }).fetch(0)
+    @owner.connected_to(role: :reading) { hydrated.prepare! }
+
+    policy_class = Struct.new(:rails_pool)
+    pool_stub = Struct.new(:db_config, :role, :shard)
+    events = []
+    listener = Qsql.subscribe { |event| events << event.label }
+
+    sibling_owner = @models.const_set(:SiblingBase, Class.new(ActiveRecord::Base))
+    sibling_owner.abstract_class = true
+    sibling_owner.establish_connection(@options)
+
+    other_db_owner = @models.const_set(:OtherDbBase, Class.new(ActiveRecord::Base))
+    other_db_owner.abstract_class = true
+    other_db_owner.establish_connection(@options.merge(schema_search_path: @schema))
+
+    begin
+      # Fast path: identical pool object.
+      writing_pool = @parent.connection_pool
+      @db.policy = policy_class.new(writing_pool)
+      assert_equal 1, hydrated.call(@db, id: 1).id
+
+      # Distinct pool object with identical db_config, role and shard is accepted.
+      refute_same writing_pool, sibling_owner.connection_pool
+      @db.policy = policy_class.new(sibling_owner.connection_pool)
+      assert_equal 1, hydrated.call(@db, id: 1).id
+
+      same_tuple_pool = pool_stub.new(writing_pool.db_config, writing_pool.role, writing_pool.shard)
+      @db.policy = policy_class.new(same_tuple_pool)
+      assert_equal 1, hydrated.call(@db, id: 1).id
+
+      # Different role is rejected before SQL.
+      @owner.connected_to(role: :reading) do
+        @db.policy = policy_class.new(writing_pool)
+        before = events.size
+        error = assert_raises(Qsql::Error) { hydrated.call(@db, id: 1) }
+        assert_includes error.message, "different Active Record pool"
+        assert_equal before, events.size, "provenance guard must fail before executing SQL"
+
+        @db.policy = policy_class.new(@reading_pool)
+        assert_equal 1, hydrated.call(@db, id: 1).id
+      end
+
+      # Different shard (even with identical db_config and role) is rejected before SQL.
+      other_shard_pool = pool_stub.new(@parent.connection_pool.db_config, @parent.connection_pool.role, :shard_two)
+      @db.policy = policy_class.new(other_shard_pool)
+      before = events.size
+      error = assert_raises(Qsql::Error) { hydrated.call(@db, id: 1) }
+      assert_includes error.message, "different Active Record pool"
+      assert_equal before, events.size
+
+      # Different db_config (even with identical role and shard) is rejected before SQL.
+      @db.policy = policy_class.new(other_db_owner.connection_pool)
+      before = events.size
+      error = assert_raises(Qsql::Error) { hydrated.call(@db, id: 1) }
+      assert_includes error.message, "different Active Record pool"
+      assert_equal before, events.size
+
+      # No active lease is rejected before SQL.
+      @db.policy = policy_class.new(nil)
+      before = events.size
+      error = assert_raises(Qsql::Error) { hydrated.call(@db, id: 1) }
+      assert_includes error.message, "no active Rails lease"
+      assert_equal before, events.size
+    ensure
+      @db.policy = nil
+      sibling_owner.remove_connection
+      other_db_owner.remove_connection
+      Qsql.unsubscribe(listener)
+    end
+  end
+
   private
 
   def declare(name, arity, sql)

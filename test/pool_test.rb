@@ -357,4 +357,287 @@ class PoolTest < Minitest::Test
     p.disconnect!
     assert_empty p.instance_variable_get(:@connections)
   end
+
+  def test_retires_connection_when_session_parameters_drift_during_lease
+    p = pool(size: 1, checkout_timeout: 0.5)
+    original_search_path = p.with { |db| db.pg.parameter_status("search_path") }
+
+    # search_path drift via set_config (PG 18+ reports search_path via parameter_status)
+    if original_search_path
+      drifted_path = original_search_path == "pg_catalog" ? "public" : "pg_catalog"
+      first = p.with do |db|
+        db.pg.exec_params("SELECT set_config('search_path', $1, false)", [drifted_path]).clear
+        assert_equal drifted_path, db.pg.parameter_status("search_path")
+        db
+      end
+      assert first.pg.finished?, "connection with drifted search_path must retire on checkin"
+      p.with do |second|
+        refute_same first, second
+        assert_equal original_search_path, second.pg.parameter_status("search_path")
+      end
+    end
+
+    # standard_conforming_strings drift via set_config
+    scs_drifted = p.with do |db|
+      db.pg.exec("SELECT set_config('standard_conforming_strings', 'off', false)").clear
+      db
+    end
+    assert scs_drifted.pg.finished?, "connection with standard_conforming_strings=off must retire on checkin"
+    p.with do |fresh|
+      refute_same scs_drifted, fresh
+      assert_equal "on", fresh.pg.parameter_status("standard_conforming_strings")
+    end
+
+    # default_transaction_read_only drift
+    ro_drifted = p.with do |db|
+      db.pg.exec("SELECT set_config('default_transaction_read_only', 'on', false)").clear
+      db
+    end
+    assert ro_drifted.pg.finished?, "connection with drifted default_transaction_read_only must retire on checkin"
+    p.with do |fresh|
+      refute_same ro_drifted, fresh
+      assert_equal "off", fresh.pg.parameter_status("default_transaction_read_only")
+    end
+
+    # client_encoding drift
+    original_encoding = p.with { |db| db.pg.parameter_status("client_encoding") }
+    alt_encoding = original_encoding == "LATIN1" ? "UTF8" : "LATIN1"
+    enc_drifted = p.with do |db|
+      db.pg.exec("SET client_encoding = '#{alt_encoding}'").clear
+      db
+    end
+    assert enc_drifted.pg.finished?, "connection with drifted client_encoding must retire on checkin"
+    p.with do |fresh|
+      refute_same enc_drifted, fresh
+      assert_equal original_encoding, fresh.pg.parameter_status("client_encoding")
+    end
+
+    # TimeZone drift
+    original_tz = p.with { |db| db.pg.parameter_status("TimeZone") }
+    alt_tz = original_tz == "UTC" ? "America/New_York" : "UTC"
+    tz_drifted = p.with do |db|
+      db.pg.exec("SET TimeZone = '#{alt_tz}'").clear
+      db
+    end
+    assert tz_drifted.pg.finished?, "connection with drifted TimeZone must retire on checkin"
+    p.with do |fresh|
+      refute_same tz_drifted, fresh
+      assert_equal original_tz, fresh.pg.parameter_status("TimeZone")
+    end
+
+    # DateStyle drift (changes how text date binds parse)
+    original_ds = p.with { |db| db.pg.parameter_status("DateStyle") }
+    alt_ds = original_ds.include?("DMY") ? "ISO, MDY" : "ISO, DMY"
+    ds_drifted = p.with do |db|
+      db.pg.exec("SET DateStyle = '#{alt_ds}'").clear
+      db
+    end
+    assert ds_drifted.pg.finished?, "connection with drifted DateStyle must retire on checkin"
+    p.with do |fresh|
+      refute_same ds_drifted, fresh
+      assert_equal original_ds, fresh.pg.parameter_status("DateStyle")
+    end
+
+    # IntervalStyle drift
+    original_is = p.with { |db| db.pg.parameter_status("IntervalStyle") }
+    alt_is = original_is == "iso_8601" ? "sql_standard" : "iso_8601"
+    is_drifted = p.with do |db|
+      db.pg.exec("SET IntervalStyle = '#{alt_is}'").clear
+      db
+    end
+    assert is_drifted.pg.finished?, "connection with drifted IntervalStyle must retire on checkin"
+    p.with do |fresh|
+      refute_same is_drifted, fresh
+      assert_equal original_is, fresh.pg.parameter_status("IntervalStyle")
+    end
+
+    # session_authorization / is_superuser drift (direct superuser sessions only)
+    can_test_roles = p.with { |db| !db.pooler && db.pg.parameter_status("is_superuser") == "on" }
+    if can_test_roles
+      role = "qsql_pool_drift_#{Process.pid}_#{object_id}"
+      admin = connect
+      begin
+        admin.exec("CREATE ROLE #{role} NOSUPERUSER").clear
+        role_drifted = p.with do |db|
+          db.pg.exec("SET ROLE #{role}").clear
+          assert_equal "off", db.pg.parameter_status("is_superuser")
+          db
+        end
+        assert role_drifted.pg.finished?, "connection with drifted is_superuser must retire on checkin"
+        p.with do |fresh|
+          refute_same role_drifted, fresh
+          assert_equal "on", fresh.pg.parameter_status("is_superuser")
+        end
+
+        auth_drifted = p.with do |db|
+          db.pg.exec("SET SESSION AUTHORIZATION #{role}").clear
+          assert_equal role, db.pg.parameter_status("session_authorization")
+          db
+        end
+        assert auth_drifted.pg.finished?, "connection with drifted session_authorization must retire on checkin"
+        p.with do |fresh|
+          refute_same auth_drifted, fresh
+          refute_equal role, fresh.pg.parameter_status("session_authorization")
+        end
+      ensure
+        p.disconnect!
+        admin&.exec("DROP ROLE IF EXISTS #{role}")&.clear
+        admin&.finish
+      end
+    end
+  end
+
+  def test_set_local_inside_transaction_does_not_retire_connection
+    p = pool(size: 1, checkout_timeout: 0.5)
+    first = p.transaction do |db|
+      db.pg.exec("SELECT set_config('search_path', 'pg_catalog', true)").clear
+      db.pg.exec("SELECT set_config('TimeZone', 'Pacific/Auckland', true)").clear
+      db.pg.exec("SELECT set_config('DateStyle', 'SQL, DMY', true)").clear
+      db.pg.exec("SELECT set_config('IntervalStyle', 'sql_standard', true)").clear
+      db
+    end
+    refute first.pg.finished?
+    assert_same first, p.with { |db| db }
+  end
+
+  def test_warm_pool_checkout_skips_parameter_status_already_checked_at_checkin
+    p = pool(size: 1, checkout_timeout: 0.5)
+    first = p.with { |db| db }
+
+    status_calls = []
+    orig_status = first.pg.method(:parameter_status)
+    first.pg.define_singleton_method(:parameter_status) do |name|
+      status_calls << name
+      orig_status.call(name)
+    end
+
+    at_yield = nil
+    p.with do |db|
+      assert_same first, db
+      at_yield = status_calls.dup
+    end
+    assert_empty at_yield, "warm pool checkout must not re-query parameter_status before yielding"
+    assert_equal %w[
+      standard_conforming_strings search_path session_authorization is_superuser
+      default_transaction_read_only client_encoding TimeZone DateStyle IntervalStyle
+    ], status_calls
+  end
+
+  def test_sync_session_error_on_checkout_retires_connection_without_leaking_slot
+    p = pool(size: 1, checkout_timeout: 0.2)
+    first = p.with { |db| db }
+    first.define_singleton_method(:sync_pooled_session!) { raise Qsql::Error, "simulated session failure" }
+
+    error = assert_raises(Qsql::Error) { p.with { flunk "must not yield after sync_pooled_session! fails" } }
+    assert_equal "simulated session failure", error.message
+    assert first.pg.finished?, "connection must be retired when sync_pooled_session! raises"
+    assert_empty p.instance_variable_get(:@connections)
+
+    p.with do |second|
+      refute_same first, second
+      assert_equal [["1"]], second.catalog("SELECT 1")
+    end
+  end
+
+  def test_slot_is_released_when_usable_session_intact_or_retire_db_raises
+    # 1. usable? raises at checkin -> retires connection and releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    leaked = nil
+    error = assert_raises(RuntimeError) do
+      p.with do |db|
+        leaked = db
+        db.pg.define_singleton_method(:status) { raise "usable boom at checkin" }
+      end
+    end
+    assert_equal "usable boom at checkin", error.message
+    assert leaked.pg.finished?
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    p.disconnect!
+
+    # 2. session_intact? raises at checkin -> retires connection and releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    leaked = nil
+    error = assert_raises(RuntimeError) do
+      p.with do |db|
+        leaked = db
+        db.pg.define_singleton_method(:parameter_status) { |_name| raise "snapshot boom at checkin" }
+      end
+    end
+    assert_equal "snapshot boom at checkin", error.message
+    assert leaked.pg.finished?
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    p.disconnect!
+
+    # 3. retire_db raises at checkin (e.g. after session drift) -> still releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    leaked = nil
+    error = assert_raises(RuntimeError) do
+      p.with do |db|
+        leaked = db
+        alt_is = db.pg.parameter_status("IntervalStyle") == "iso_8601" ? "sql_standard" : "iso_8601"
+        db.pg.exec("SET IntervalStyle = '#{alt_is}'").clear
+        db.define_singleton_method(:retire!) { raise "retire boom at checkin" }
+      end
+    end
+    assert_equal "retire boom at checkin", error.message
+    assert leaked.pg.finished?, "retire_db ensure must still close pg"
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    p.disconnect!
+
+    # 4. usable? raises at checkout -> retires connection and releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    first = p.with { |db| db }
+    first.pg.define_singleton_method(:status) { raise "usable boom at checkout" }
+    error = assert_raises(RuntimeError) { p.with { flunk "must not yield" } }
+    assert_equal "usable boom at checkout", error.message
+    assert first.pg.finished?
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    p.disconnect!
+
+    # 5. retire_db raises at checkout when !usable? -> still releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    first = p.with { |db| db }
+    first.pg.finish
+    first.define_singleton_method(:retire!) { raise "retire boom on unusable checkout" }
+    error = assert_raises(RuntimeError) { p.with { flunk "must not yield" } }
+    assert_equal "retire boom on unusable checkout", error.message
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    p.disconnect!
+
+    # 6. retire_db raises at checkout when sync_pooled_session! raises -> still releases slot.
+    p = pool(size: 1, checkout_timeout: 0.2)
+    first = p.with { |db| db }
+    first.define_singleton_method(:sync_pooled_session!) { raise Qsql::Error, "sync boom" }
+    first.define_singleton_method(:retire!) { raise "retire boom on sync checkout" }
+    error = assert_raises(RuntimeError) { p.with { flunk "must not yield" } }
+    assert_equal "retire boom on sync checkout", error.message
+    assert first.pg.finished?
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+  end
+
+  def test_factory_connection_with_standard_conforming_strings_off_retires_without_leaking_slot
+    opens = 0
+    bad_pg = nil
+    p = pool(size: 1, checkout_timeout: 0.2) do
+      opens += 1
+      pg = connect
+      if opens == 1
+        pg.exec("SET standard_conforming_strings = off").clear
+        bad_pg = pg
+      end
+      pg
+    end
+
+    assert_raises(Qsql::Error) { p.with { flunk "must refuse standard_conforming_strings=off" } }
+    assert bad_pg.finished?, "rejected connection must be closed"
+    assert_empty p.instance_variable_get(:@connections)
+    assert_equal [["1"]], p.with { |db| db.catalog("SELECT 1") }
+    assert_equal 2, opens
+  end
 end

@@ -51,14 +51,14 @@ class ResultIdentityTest < QsqlTest
     q = queries { const_set(:Read, one('SELECT mood FROM items')) }::Read
     assert_equal oid(@left), oid(@right)
     assert_equal 'ok', q.call(@left).mood
-    @right.catalog('CREATE SCHEMA wrong; ALTER TYPE mood SET SCHEMA wrong')
+    @right.pg.exec('CREATE SCHEMA wrong; ALTER TYPE mood SET SCHEMA wrong').clear
     error = assert_raises(Qsql::PipelineError) { @right.pipeline { |p| p.call(q) } }
     assert_kind_of Qsql::SchemaMismatch, error.cause
     assert_match(/wrong\.mood.*public\.mood/, error.message)
-    @right.catalog('ALTER TYPE wrong.mood SET SCHEMA public; ALTER TYPE mood RENAME TO other')
+    @right.pg.exec('ALTER TYPE wrong.mood SET SCHEMA public; ALTER TYPE mood RENAME TO other').clear
     @right.reset_session!
     assert_match(/public\.other/, assert_raises(Qsql::SchemaMismatch) { q.call(@right) }.message)
-    @right.catalog("ALTER TYPE other RENAME TO mood; ALTER TYPE mood ADD VALUE 'fine'")
+    @right.pg.exec("ALTER TYPE other RENAME TO mood; ALTER TYPE mood ADD VALUE 'fine'").clear
     @right.reset_session!
     assert_raises(Qsql::SchemaMismatch) { q.call(@right) }
   end
@@ -76,8 +76,8 @@ class ResultIdentityTest < QsqlTest
   end
 
   def test_unexpected_local_type_in_builtin_only_pipeline_fails_without_catalog_sql
-    @left.catalog('CREATE TABLE different (n int); INSERT INTO different VALUES (1)')
-    @right.catalog("CREATE TABLE different (n mood); INSERT INTO different VALUES ('ok')")
+    @left.pg.exec('CREATE TABLE different (n int); INSERT INTO different VALUES (1)').clear
+    @right.pg.exec("CREATE TABLE different (n mood); INSERT INTO different VALUES ('ok')").clear
     q = queries { const_set(:Read, value('SELECT n FROM different')) }::Read
     assert_equal 1, q.call(@left)
     @right.result_types.define_singleton_method(:refresh) { raise 'builtin pipeline attempted catalog SQL' }
@@ -181,7 +181,7 @@ class ResultIdentityTest < QsqlTest
       end
       Qsql.source = Qsql::Pool.new(size: 1, checkout_timeout: 1) { flunk 'hydration checked out a standalone connection' }
       assert_equal 'ok', Qsql::Rails.instantiate(model, row).mood
-      @right.catalog('CREATE SCHEMA wrong; ALTER TYPE mood SET SCHEMA wrong')
+      @right.pg.exec('CREATE SCHEMA wrong; ALTER TYPE mood SET SCHEMA wrong').clear
       model.with_connection(&:reset!)
       assert_raises(ArgumentError) { Qsql::Rails.instantiate(model, row) }
     end
@@ -225,7 +225,7 @@ class ResultIdentityTest < QsqlTest
   def oid(db) = db.catalog("SELECT 'mood'::regtype::oid").first.first.to_i
 
   def recreate_enum
-    @right.catalog(<<~SQL)
+    @right.pg.exec(<<~SQL).clear
       DROP TABLE items; DROP TYPE mood; CREATE TYPE mood AS ENUM ('ok', 'sad');
       CREATE TABLE items (id int PRIMARY KEY, mood mood); INSERT INTO items VALUES (1, 'ok')
     SQL

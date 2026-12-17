@@ -36,15 +36,15 @@ class AssociationPlanTest < QsqlTest
     end
     plan = q::Parents.with(:scores, :items)
     assert_same q::Parents, plan.statement
-    assert_equal [:scores, :items], plan.associations.map(&:name)
-    assert_same q::Scores, plan.associations.first.child
+    assert_equal [:items, :scores], plan.associations.map(&:name)
+    assert_same q::Items, plan.associations.first.child
     binds = { key: '2', rows: '3', found: '4', pipeline: '5' }
     batches = []
     labels = []
     sync = Qsql.subscribe(:pipeline) { |e| batches << [e.statement_count, e.sync_count] }
     sql = Qsql.subscribe { |e| labels << e.label }
     parents = plan.call(db, **binds)
-    assert_equal [q::Parents.name, q::Scores.name, q::Items.name], labels
+    assert_equal [q::Parents.name, q::Items.name, q::Scores.name], labels
     assert_equal [[2, 1]], batches
     assert_equal [2, 1, nil, 2], parents.map(&:id)
     expected = [[16, 15], [16, 15], [], [16, 15]]

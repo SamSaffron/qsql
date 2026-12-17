@@ -1,15 +1,21 @@
 # frozen_string_literal: true
 
 module Qsql
+  # Instrumentation events are delivered to trusted subscribers only: they expose the raw
+  # PG::Connection (:connection) and full SQL text (:sql). Raw PG::Connection access bypasses
+  # qsql write policies and prepared-statement tracking.
   Event = Struct.new(:label, :sql, :prepared, :rows, :duration, :connection, :error, keyword_init: true)
   # Log-facing metadata only: never retain an exception, its message, result or cause.
   ErrorSummary = Data.define(:class_name, :sqlstate)
+  # Trusted subscribers only: exposes the raw PG::Connection (:connection).
   PipelineEvent = Struct.new(:statement_count, :sync_count, :connection, keyword_init: true)
 
   class << self
     attr_reader :subscribers, :pipeline_subscribers
 
-    # Notifications run synchronously. A subscription returns its unsubscribe handle.
+    # Notifications run synchronously on the calling thread and pass the raw PG::Connection
+    # (and SQL text for :statement events) to listeners; treat subscribers as trusted code.
+    # A subscription returns its unsubscribe handle.
     def subscribe(event = :statement, &listener)
       raise ArgumentError, "pass a block to Qsql.subscribe" unless listener
       slot = case event

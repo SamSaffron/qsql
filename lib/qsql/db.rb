@@ -13,7 +13,30 @@ module Qsql
     Pooler = Data.define(:version, :pool_mode, :max_prepared_statements)
     RESET_COMMANDS = { discard_all: "DISCARD ALL", deallocate_all: "DEALLOCATE ALL" }.freeze
 
+    # Raw pg access (`db.pg`) bypasses qsql's write policy, prepared-statement tracking, and
+    # session checks; enforce database permissions with PostgreSQL roles and grants. Volatile
+    # functions called inside read queries (such as set_config, nextval, or advisory locks) are
+    # likewise outside SQL write classification.
     attr_reader :pg, :result_types, :max_prepared, :pooler_setting
+
+    # True when sql is valid UTF-8/US-ASCII without NUL bytes, has no unterminated tokens,
+    # and contains no top-level semicolon other than optional trailing semicolons.
+    def self.single_statement?(sql)
+      seen_semi = false
+      SQL.each_token(sql) do |kind, start, stop|
+        return false if kind == :unterminated
+        next if kind == :space || kind == :line || kind == :block
+
+        if kind == :punct && stop - start == 1 && sql.getbyte(start) == 59 # ';'
+          seen_semi = true
+        elsif seen_semi
+          return false
+        end
+      end
+      true
+    rescue DefinitionError
+      false
+    end
 
     # prepare: false never creates named prepared statements: every call is parsed and planned again.
     # max_prepared: cap the named statements with protocol Close; otherwise keep names until reset.
@@ -93,9 +116,27 @@ module Qsql
     end
 
     # libpq's startup PID/cancel key identifies the frontend, not a PgBouncer backend.
-    # Sources check it on lease, never on each query.
+    # Sources check it on lease, never on each query. Also verifies standard_conforming_strings
+    # from libpq's cached parameter status (no network round trip).
     def sync_session!
+      if @state[:frontend_pid] != @pg.backend_pid
+        session_reset!
+      else
+        check_standard_conforming_strings!
+      end
+    end
+
+    # Internal: Qsql::Pool verifies standard_conforming_strings in its checkin snapshot,
+    # so warm pool checkouts only need to detect a replaced frontend.
+    def sync_pooled_session!
       session_reset! if @state[:frontend_pid] != @pg.backend_pid
+    end
+
+    # Verifies libpq's cached standard_conforming_strings status (no network round trip).
+    def check_standard_conforming_strings!
+      value = @pg.parameter_status("standard_conforming_strings")
+      return if value == "on"
+      raise Error, "qsql requires standard_conforming_strings = on (got #{value.inspect}); enable standard_conforming_strings on the PostgreSQL session"
     end
 
     def retire!
@@ -134,9 +175,28 @@ module Qsql
 
     # Run a compiled statement. The caller owns the result and must clear it.
     def exec(statement, params, subscribers = Qsql.subscribers)
+      raise compile_required_error(statement) unless Statement === statement && statement.compiled?
+      check_write!(statement) if statement.write?
       if subscribers && Instrumentation.listening?(subscribers)
         return instrumented_exec(statement, params, subscribers)
       end
+      exec_statement(statement, params)
+    end
+
+    def fatal_connection_error?(error)
+      error.is_a?(PG::ConnectionBad) || error.is_a?(PG::ProtocolViolation) || @pg.finished? || @pg.status == PG::CONNECTION_BAD ||
+        %w[FATAL PANIC].include?(error.result&.error_field(PG::Result::PG_DIAG_SEVERITY_NONLOCALIZED))
+    end
+
+    # Don't forget a pooler alias just because the physical server reported 26000.
+    def forget_missing(key, error)
+      if !tracked_prepares? && error.result&.error_field(PG::Result::PG_DIAG_SOURCE_FUNCTION) == "FetchPreparedStatement" &&
+          !error.result.error_field(PG::Result::PG_DIAG_CONTEXT)
+        @prepared.delete(key)
+      end
+    end
+
+    private def exec_statement(statement, params)
       key = statement.key
       result =
         if @prepare && !statement.custom_plan?
@@ -172,19 +232,6 @@ module Qsql
       raise translated, cause: error
     end
 
-    def fatal_connection_error?(error)
-      error.is_a?(PG::ConnectionBad) || error.is_a?(PG::ProtocolViolation) || @pg.finished? || @pg.status == PG::CONNECTION_BAD ||
-        %w[FATAL PANIC].include?(error.result&.error_field(PG::Result::PG_DIAG_SEVERITY_NONLOCALIZED))
-    end
-
-    # Don't forget a pooler alias just because the physical server reported 26000.
-    def forget_missing(key, error)
-      if !tracked_prepares? && error.result&.error_field(PG::Result::PG_DIAG_SOURCE_FUNCTION) == "FetchPreparedStatement" &&
-          !error.result.error_field(PG::Result::PG_DIAG_CONTEXT)
-        @prepared.delete(key)
-      end
-    end
-
     private def missing_prepared?(statement)
       return false if @prepared.key?(statement.key)
       @pg.describe_prepared(statement.pg_name).clear
@@ -197,7 +244,7 @@ module Qsql
     private def instrumented_exec(statement, params, subscribers)
       # Keep timing, allocation and callbacks off the no-subscriber path.
       started = Instrumentation.now
-      result = exec(statement, params, nil)
+      result = exec_statement(statement, params)
       Instrumentation.publish(subscribers, statement, @prepare && !statement.custom_plan?, @pg, started, result)
       result
     rescue StandardError => error
@@ -268,50 +315,61 @@ module Qsql
       raise translated, cause: error
     end
 
-    # Parse and describe in one round trip, so both reach the same backend behind a pooler.
+    # Internal: parse and describe in one round trip, so both reach the same backend behind a pooler.
     # Uses the unnamed statement: nothing stays prepared. The caller clears the result.
     def describe(sql)
+      check_standard_conforming_strings!
       results = []
       result = described = nil
-      @pg.enter_pipeline_mode
-      @pg.send_prepare("", sql)
-      @pg.send_describe_prepared("")
-      @pg.pipeline_sync
-      loop do
-        unless (result = @pg.get_result)
-          raise PG::ConnectionBad, @pg.error_message if @pg.status == PG::CONNECTION_BAD
-          next
+      begin
+        @pg.enter_pipeline_mode
+        @pg.send_prepare("", sql)
+        @pg.send_describe_prepared("")
+        @pg.pipeline_sync
+        loop do
+          unless (result = @pg.get_result)
+            raise PG::ConnectionBad, @pg.error_message if @pg.status == PG::CONNECTION_BAD
+            next
+          end
+          break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
+          results << result
+          result = nil
         end
-        break result.clear if result.result_status == PG::PGRES_PIPELINE_SYNC
-        results << result
-        result = nil
+        @pg.exit_pipeline_mode
+        failed = results.find { |item| item.result_status == PG::PGRES_FATAL_ERROR }
+        described = results.pop unless failed
+        results.each { |item| item.clear unless item.equal?(failed) }
+        failed&.check # raises, and the error keeps its result for the checker to read
+        described
+      rescue PG::Error => error
+        if fatal_connection_error?(error) || @pg.pipeline_status != PG::PQ_PIPELINE_OFF
+          results.each { |item| item.clear unless item.equal?(error.result) || item.cleared? }
+          result.clear if result && !result.equal?(error.result) && !result.cleared?
+          retire!
+        end
+        raise
+      rescue Exception
+        results.each { |item| item.clear unless item.cleared? }
+        result.clear if result && !result.cleared?
+        described.clear if described && !described.cleared?
+        retire! if @pg.pipeline_status != PG::PQ_PIPELINE_OFF || @pg.status == PG::CONNECTION_BAD
+        raise
       end
-      @pg.exit_pipeline_mode
-      failed = results.find { |item| item.result_status == PG::PGRES_FATAL_ERROR }
-      described = results.pop unless failed
-      results.each { |item| item.clear unless item.equal?(failed) }
-      failed&.check # raises, and the error keeps its result for the checker to read
-      described
-    rescue PG::Error => error
-      if fatal_connection_error?(error) || @pg.pipeline_status != PG::PQ_PIPELINE_OFF
-        results.each { |item| item.clear unless item.equal?(error.result) || item.cleared? }
-        result.clear if result && !result.equal?(error.result) && !result.cleared?
-        retire!
-      end
-      raise
-    rescue Exception
-      results.each { |item| item.clear unless item.cleared? }
-      result.clear if result && !result.cleared?
-      described.clear if described && !described.cleared?
-      retire! if @pg.pipeline_status != PG::PQ_PIPELINE_OFF || @pg.status == PG::CONNECTION_BAD
-      raise
     end
 
-    # A catalog query for internal use: every value comes back as a String, whatever type map the
-    # application put on the connection.
+    # Internal: catalog/planner query where every value comes back as a String, whatever type map
+    # the application put on the connection. Uses the extended protocol (PostgreSQL enforces a single
+    # command) except for EXPLAIN (GENERIC_PLAN) with $n placeholders, which requires the simple
+    # protocol and is rejected unless the SQL is a single valid statement.
     def catalog(sql, params = [])
-      # Without params this is the simple protocol, which EXPLAIN (GENERIC_PLAN) needs for its $1.
-      result = params.empty? ? @pg.exec(sql) : @pg.exec_params(sql, params)
+      result =
+        if params.empty? && explain_generic_plan?(sql)
+          check_standard_conforming_strings!
+          raise Error, "DB#catalog does not allow multi-statement SQL" unless DB.single_statement?(sql)
+          SQL.positional_param?(sql) ? @pg.exec(sql) : @pg.exec_params(sql, params)
+        else
+          @pg.exec_params(sql, params)
+        end
       session_reset! if result.cmd_status == "DISCARD ALL" || result.cmd_status == "DEALLOCATE ALL"
       result.type_map = STRINGS
       result.values
@@ -321,7 +379,23 @@ module Qsql
 
     private
 
+    def compile_required_error(statement)
+      name = if Statement === statement && statement.query && statement.parts
+        begin
+          statement.label
+        rescue DefinitionError
+          statement.inspect
+        end
+      else
+        statement.inspect
+      end
+      Error.new("#{name}: compile the statement before calling db.exec")
+    end
+
+    def explain_generic_plan?(sql) = String === sql && sql.start_with?(Schema::EXPLAIN_PREFIX)
+
     def detect_session
+      check_standard_conforming_strings!
       @state[:frontend_pid] = @pg.backend_pid
       version = @pg.parameter_status("pgbouncer.version") unless @pooler_setting == :direct
       @state[:pooler] = if version || @pooler_setting == :pgbouncer
@@ -344,6 +418,7 @@ module Qsql
     # The first call on this connection prepares the statement and checks that this database returns
     # the columns the statement was compiled for. So does the first call after it was evicted.
     def first_exec(statement, params, parsed: false)
+      check_standard_conforming_strings!
       named = @prepare && !statement.custom_plan?
       if named
         unless parsed
@@ -381,6 +456,7 @@ module Qsql
     def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{Integer === oid ? types.name(oid) : oid}" }.join(', ')})"
 
     def prepare(statement)
+      check_standard_conforming_strings!
       @pg.prepare(statement.pg_name, statement.sql).clear
     rescue PG::Error => error
       if tracked_prepares? && !fatal_connection_error?(error)
@@ -390,8 +466,12 @@ module Qsql
         rescue PG::Error
           retire!
         end
-      elsif error.is_a?(PG::DuplicatePstatement) && @pg.transaction_status == PG::PQTRANS_IDLE
-        # Direct session: the name is a digest of the SQL, so an existing name is safe to bind.
+      elsif !tracked_prepares? && error.is_a?(PG::DuplicatePstatement) &&
+          @pg.transaction_status == PG::PQTRANS_IDLE && @pg.respond_to?(:close_prepared)
+        # Never adopt an existing prepared statement by text comparison (it may have been
+        # parsed under a different search_path); close it and Parse fresh.
+        close_prepared(statement.key)
+        @pg.prepare(statement.pg_name, statement.sql).clear
         return
       end
       raise

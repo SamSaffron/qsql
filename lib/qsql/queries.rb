@@ -29,10 +29,9 @@ module Qsql
     def fragment(name, sql)
       location = caller_locations(1, 1).first
       site = qsql_source_location(location)
-      unless (Symbol === name || String === name) && name.to_s.match?(/\A\w+\z/)
+      frag = Statement.parse_identifier(name, Statement::WORD_IDENTIFIER) or
         raise DefinitionError, "#{site}: fragment name #{name.inspect} must match /\\A\\w+\\z/"
-      end
-      key = name.to_s
+      key = frag.name
       unless String === sql
         raise DefinitionError, "#{site}: fragment {#{key}} SQL must be a String"
       end

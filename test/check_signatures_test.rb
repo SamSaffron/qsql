@@ -65,7 +65,7 @@ class CheckSignaturesTest < QsqlTest
     end
     target_name = create_database("target", template: source_name)
     source, target = [source_name, target_name].map { |name| connect(options.merge(dbname: name)) }
-    target.catalog(<<~SQL)
+    target.pg.exec(<<~SQL).clear
       DROP TYPE check_mood;
       CREATE TYPE check_mood AS ENUM ('ok', 'sad');
       ALTER DOMAIN check_id DROP CONSTRAINT positive;

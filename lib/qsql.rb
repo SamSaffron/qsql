@@ -72,14 +72,74 @@ module Qsql
     # instead: an Integer, nil or a string of digits is accepted and anything else raises.
     def int(name, value)
       return value if Integer === value || value.nil?
-      return value.to_i if String === value && value.match?(/\A-?\d+\z/)
+      if String === value
+        str = value.instance_of?(String) ? value : String.new(value)
+        return str.to_i if str.encoding.ascii_compatible? && str.ascii_only? && str.match?(/\A-?\d+\z/)
+      end
       raise InvalidBind, "bind :#{name} expects an integer, got #{value.class}"
     end
 
+    # Integer array binds are 1-D only; nested arrays (e.g. [[1, 2]]) raise InvalidBind because
+    # elements are validated as scalar integers.
     def ints(name, values)
       return values if values.nil?
+      if values.instance_of?(Array)
+        return values if values.all?(Integer)
+        return values.map { |value| int(name, value) }
+      end
       Array === values or raise InvalidBind, "bind :#{name} expects an array of integers, got #{values.class}"
-      values.all?(Integer) ? values : values.map { |value| int(name, value) }
+      copy = Array.new(values)
+      copy.all?(Integer) ? copy : copy.map { |value| int(name, value) }
+    end
+
+    # Pipeline path: encode bind values into frozen plain wire Strings (or nil) at enqueue time so
+    # mutating caller objects (Strings, Hashes, nested Arrays, custom objects) before send cannot
+    # change what is transmitted.
+    def wire_string(value)
+      return nil if value.nil?
+      raw = String === value ? value : value.to_s
+      if raw.instance_of?(String)
+        return raw if raw.frozen?
+        copy = raw.dup
+      else
+        copy = String.new(raw)
+      end
+      copy.force_encoding(Encoding::UTF_8) if copy.encoding == Encoding::US_ASCII
+      copy.freeze
+    end
+
+    def wire_encode_utf8(coder, value)
+      return nil if value.nil?
+      encoded = coder.encode(value, Encoding::UTF_8)
+      return nil if encoded.nil?
+      if encoded.instance_of?(String)
+        return encoded if encoded.frozen?
+        copy = encoded.equal?(value) ? encoded.dup : encoded
+      else
+        copy = String.new(encoded)
+      end
+      copy.force_encoding(Encoding::UTF_8) if copy.encoding == Encoding::US_ASCII
+      copy.freeze
+    end
+
+    def wire_encode_simple(coder, value)
+      return nil if value.nil?
+      encoded = coder.encode(value)
+      return nil if encoded.nil?
+      converted = false
+      unless String === encoded
+        encoded = String.try_convert(encoded) or
+          raise TypeError, "no implicit conversion of #{encoded.class} into String"
+        converted = true
+      end
+      if encoded.instance_of?(String)
+        return encoded if encoded.frozen?
+        copy = (converted || encoded.equal?(value)) ? encoded.dup : encoded
+      else
+        copy = String.new(encoded)
+      end
+      copy.force_encoding(Encoding::UTF_8) if copy.encoding == Encoding::US_ASCII
+      copy.freeze
     end
 
     # Compile every query and every variant named so far. Call once at boot. Other variants compile

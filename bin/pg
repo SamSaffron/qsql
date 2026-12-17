@@ -2,9 +2,10 @@
 # A throwaway PostgreSQL for tests and benchmarks, on a private socket under tmp/.
 #   eval "$(bin/pg start)"   start it and export PGHOST, PGPORT, PGDATABASE
 #   bin/pg stop
+# QSQL_PG_ROOT and QSQL_PG_PORT select another cluster (default tmp/pg on 55440).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-root="$PWD/tmp/pg"; data="$root/data"; port="${QSQL_PG_PORT:-55440}"
+root="${QSQL_PG_ROOT:-$PWD/tmp/pg}"; case "$root" in /*) ;; *) root="$PWD/$root" ;; esac; data="$root/data"; port="${QSQL_PG_PORT:-55440}"
 case "${1:-}" in
   start)
     mkdir -p "$root"; chmod 700 "$root"

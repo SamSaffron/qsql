@@ -4,6 +4,8 @@ require "json"
 
 module Qsql
   # Static verification: parse and describe statements, and plan optimizable SQL without executing it.
+  # Runs against a development/staging database and only passes already-described single plannable
+  # statements to EXPLAIN (GENERIC_PLAN).
   module Check
     Result = Struct.new(:name, :location, :status, :message, :sqlstate, :arity, :plan, :params, :columns, :cost, :sql, :keyed, :skip_if_empty, :writes, :coverage, :planned) do
       def to_h = super.merge(params: params&.map(&:to_h), columns: columns&.map(&:to_h)).compact
@@ -53,6 +55,7 @@ module Qsql
         end
         statement.plans.each { |plan| plan.compile!(db) }
       end
+      raise DefinitionError, "multi-statement SQL is not supported" unless DB.single_statement?(statement.sql)
       unless plannable?(statement.sql)
         result.planned = false
         result.message = "described, not planned (utility statement)"
@@ -115,11 +118,35 @@ module Qsql
     end
     private_class_method :verify_described_signature!
 
-    # Only prefix optimizable statements with EXPLAIN. Utility commands can be
-    # described but must never be executed to discover their effect.
+    PLANNABLE_HEADS = %w[select values table with insert update delete merge].to_set.freeze
+    private_constant :PLANNABLE_HEADS
+
+    # Only prefix single optimizable statements with EXPLAIN. Utility commands and
+    # multi-statement SQL must never be passed to EXPLAIN or executed to discover their effect.
     def self.plannable?(sql)
-      body = sql.gsub(SQL::TOKEN) { $~[:line] || $~[:block] ? " " : $& }
-      body.match?(/\A[\s;(]*(?:SELECT|VALUES|TABLE|WITH|INSERT|UPDATE|DELETE|MERGE)\b/i)
+      head = nil
+      seen_semi = false
+      SQL.each_token(sql) do |kind, start, stop|
+        return false if kind == :unterminated
+        next if kind == :space || kind == :line || kind == :block
+
+        if kind == :punct && stop - start == 1 && sql.getbyte(start) == 59 # ';'
+          return false unless head
+          seen_semi = true
+          next
+        end
+        return false if seen_semi
+        next if head
+
+        next if kind == :punct && stop - start == 1 && sql.getbyte(start) == 40 # '('
+        return false unless kind == :word
+        word = sql.byteslice(start, stop - start).downcase(:ascii)
+        return false unless PLANNABLE_HEADS.include?(word)
+        head = word
+      end
+      !head.nil?
+    rescue DefinitionError
+      false
     end
 
     def self.seq_scans(node)
