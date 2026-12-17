@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
-- Require PostgreSQL 16+ (previously only `qsql check` did). qsql's write classification assumes PostgreSQL 16's numeric-literal lexing; on 14/15, SQL like `LIMIT 1FOR UPDATE` takes row locks that qsql classifies as reads.
+Security hardening. Several changes reject input or configurations that 0.3.0 accepted.
+
 - Add `qsql check --static-sql` (`QSQL_CHECK_STATIC_SQL=1`) to require literal SQL at recognized query, fragment and optional-part declarations.
+- Require PostgreSQL 16+ (previously only `qsql check` did). qsql's write classification assumes PostgreSQL 16's numeric-literal lexing; on 14/15, SQL like `LIMIT 1FOR UPDATE` takes row locks that qsql classifies as reads.
+- Build row classes without evaluating generated source, so PostgreSQL type names, query names and file paths never reach Ruby evaluation.
 - Require `standard_conforming_strings = on` on connections, leases, and cold statement preparation, and retire `Qsql::Pool` connections at checkin when any of 9 libpq-reported session parameters (`standard_conforming_strings`, `search_path`, `session_authorization`, `is_superuser`, `default_transaction_read_only`, `client_encoding`, `TimeZone`, `DateStyle`, `IntervalStyle`) changed during a lease. On the default Rails source, a failed session check outside an Active Record transaction retires the raw connection so Active Record replaces it.
 - Harden direct Rails pool session setup: quote array `schema_search_path` entries per schema, prevent `variables:` from overriding `search_path` or disabling `standard_conforming_strings`, verify the effective `search_path` on connect, and fail closed when configuring `search_path` over statement pooling or PgBouncer on PostgreSQL < 18.
 - Align the SQL lexer with PostgreSQL's `scan.l`, reject invalid UTF-8 and NUL bytes in declared SQL with `Qsql::DefinitionError`, classify unterminated literals and comments as writes, reject `DISCARD ALL` and `DEALLOCATE` as declared queries (use `db.reset_session!`), and sanitize query labels in leading `/* label */` comments.
