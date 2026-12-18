@@ -24,7 +24,7 @@ module Qsql
     def self.run(db, inputs, table:, max_variants:, json:, out:)
       errors = inputs.errors.dup
       matches = []
-      oid, relation = resolve(db, table, errors)
+      oid, relation = db ? resolve(db, table, errors) : [nil, table]
       if oid
         if inputs.queries.empty? && errors.empty?
           errors << Check::Result.new("coverage", nil, :fail, "no queries found; check the query paths")

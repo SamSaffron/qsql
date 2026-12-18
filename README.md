@@ -63,6 +63,8 @@ bundle exec qsql check --strict --json --static-sql app/queries  # live schema
 
 `list` shows names, binds, parts and locations offline. `show` expands queries, variants (`'QueryName[part]'`) and plans; omit `--sql-only` for database types. `check` plans single statements without executing them (run against a development or staging database). `--strict` requires complete, nonempty coverage. `--lint` rejects direct interpolation and dynamic string builders whose parts aren't literals before loading files; `--static-sql` includes `--lint` and requires literal SQL at recognized declarations. Pass **trusted `.rb` files** or directories: explicit paths are taken literally (no implicit `.rb`), non-`.rb` paths are refused, and syntax errors fail before any file loads. Test permitted and excluded viewers separately. [Audit options and coverage](docs/operations.md#check-and-show).
 
+For query constants next to a service or model, `qsql list --scan app/models/topic.rb` parses the file **without running it**. Use `--scan` with `show`, `check` or `affected` too. [Supported declarations and limits](docs/operations.md#scan-without-loading-application-code).
+
 ## Batch reads
 
 Use `WHERE id = ANY(:ids)` and key results by ID instead of querying once per item. `.skip_if_empty(:ids)` is only for an empty array that guarantees no rows **and no required side effects**. For related rows, declare `.has_many` and call a named `.with(:children)` plan; it loads children once for all parents. [Association and array examples](docs/queries.md#batch-by-key).
@@ -71,7 +73,16 @@ Use `WHERE id = ANY(:ids)` and key results by ID instead of querying once per it
 
 A search helper should return a pattern, not a `WHERE` clause. For `name ILIKE :pattern`, pass `pattern: "%#{term}%"`. A `?` or `:id` in `term` can't add a bind. `%` and `_` remain wildcards. Never reuse rendered SQL as a template. For `json`/`jsonb` binds, pass a `Hash` or `Array`; a Ruby `String` encodes as a JSON string.
 
-To change structure, declare `.optional(:by_author, "AND author_id = :author_id")` at `/*by_author*/`. Select `.variant(:by_author)` and supply its binds. [Variants and fragments](docs/queries.md#optional-parts-and-shared-sql).
+To change structure, declare `.optional(:by_author, "AND author_id = :author_id")` at `/*by_author*/`. Select `.variant(:by_author)` and supply its binds. When different branches add filters, keep each choice and its binds together:
+
+```ruby
+q = Forum::LatestTopics.build(viewer: viewer.id, limit: 30)
+q.use(:in_category, category_id:) if category_id
+q.use(:by_author, author_id:) if author_id
+rows = q.call(db)
+```
+
+This uses the same named variant and the same connection as an explicit `.variant(...).call(db, ...)`. [Variants, fragments and building a call](docs/queries.md#optional-parts-and-shared-sql).
 
 ## Pipelines
 

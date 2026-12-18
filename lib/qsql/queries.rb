@@ -39,7 +39,7 @@ module Qsql
       if (previous = locations[key])
         raise DefinitionError, "#{site}: fragment {#{key}} already declared at #{previous}; use a different name"
       end
-      expanded = expand(sql.strip, location)
+      expanded = expand(sql, location, strip: true)
       locations[key] = site
       @q_fragments[key] = expanded
     end
@@ -56,8 +56,8 @@ module Qsql
       query
     end
 
-    def expand(sql, location)
-      SQL.expand(sql, @q_fragments ||= {})
+    def expand(sql, location, strip: false)
+      SQL.expand(sql, @q_fragments ||= {}, strip:)
     rescue DefinitionError => e
       raise DefinitionError, "#{qsql_source_location(location)}: #{e.message}"
     end

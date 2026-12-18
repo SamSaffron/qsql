@@ -9,12 +9,13 @@ module Qsql
   module CLI
     USAGE = <<~TEXT
       usage: qsql check [options] PATH...        verify every query against the database
-             qsql list [--json] PATH...         list query declarations without a database
+             qsql list [--scan] [--json] PATH... list query declarations without a database
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
              qsql affected --table NAME [options] PATH...  find statements referencing a table
              qsql callers NAME [options] PATH... find static Ruby callers of a query or variant (no load)
 
-      PATH is a Ruby file or a directory of query files. callers parses files; other commands load them without your app.
+      PATH is a Ruby file or directory. callers only parses files. Other commands load trusted
+      declarations by default; --scan reads literal query modules without running the host Ruby.
       Only declarations in PATH are audit roots. Required files may supply association children;
       pass those files too to check their independent queries and variants.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
@@ -25,11 +26,13 @@ module Qsql
     class Inputs
       attr_reader :queries, :errors
 
-      def initialize(files, errors)
+      def initialize(files, errors, scanned: nil)
         @files, @errors = files, errors
-        @queries = files.empty? ? [] : Qsql.queries.select { |query| include_file?(query.source_path) }
+        @scanned = !scanned.nil?
+        @queries = scanned || (files.empty? ? [] : Qsql.queries.select { |query| include_file?(query.source_path) })
       end
 
+      def scanned? = @scanned
       def all_failed? = @files.empty? && !errors.empty?
 
       def include_file?(path)
@@ -43,6 +46,7 @@ module Qsql
         o.banner = USAGE
         o.on("--table NAME", "table or view for affected (optionally schema-qualified)") { |name| options[:table] = name }
         o.on("--database URL") { |url| options[:database] = url }
+        o.on("--scan", "parse literal query declarations in all paths instead of loading Ruby") { options[:scan] = true }
         o.on("--sql-only", "show SQL and bind positions without connecting or typechecking") { options[:sql_only] = true }
         o.on("--json", "machine readable output") { options[:json] = true }
         o.on("--strict", "fail if no queries or not all variants checked (QSQL_CHECK_STRICT=1)") { options[:strict] = true }
@@ -55,6 +59,7 @@ module Qsql
       name = paths.shift if %w[show callers].include?(command)
       return out.puts(parser.help) || 2 if !%w[check list show affected callers].include?(command) || paths.empty? || (command == "show" && !name)
 
+      scan = options.delete(:scan) unless command == "callers"
       if command == "affected"
         raise OptionParser::MissingArgument, "--table" if options[:table].to_s.empty?
         if (invalid = (options.keys - %i[database table json max_variants]).first)
@@ -80,7 +85,7 @@ module Qsql
         end
       end
 
-      inputs = load_files(paths)
+      inputs = scan ? scan_files(paths) : load_files(paths)
       return list(inputs, out, json: options[:json]) if command == "list"
       if command == "show" && !inputs.errors.empty?
         if options[:json]
@@ -95,9 +100,11 @@ module Qsql
       target = resolve(name, inputs) if command == "show"
       return show(nil, name, out, target, json: options[:json]) if options[:sql_only]
 
-      url = options[:database] || ENV["DATABASE_URL"]
-      pg = url ? PG.connect(url) : PG.connect
-      db = Qsql.connect(pg)
+      unless scan && inputs.all_failed?
+        url = options[:database] || ENV["DATABASE_URL"]
+        pg = url ? PG.connect(url) : PG.connect
+        db = Qsql.connect(pg)
+      end
       if command == "affected"
         require "qsql/affected"
         return Affected.run(db, inputs, table: options[:table], max_variants: options[:max_variants], json: options[:json], out:)
@@ -176,9 +183,18 @@ module Qsql
     def self.input_files(paths)
       paths.flat_map do |path|
         File.directory?(path) ? Dir[File.join(path, "**/*.rb")].select { |file| File.file?(file) }.sort : [path]
-      end.uniq
+      end
     end
     private_class_method :input_files
+
+    # Keep the parse-only path separate: no require of inputs, registry or
+    # fallback to constants in a process embedding the CLI.
+    def self.scan_files(paths)
+      require "qsql/scan"
+      queries, errors = Scan.read(input_files(paths))
+      Inputs.new(Set.new, errors, scanned: queries)
+    end
+    private_class_method :scan_files
 
     # A file that does not load is reported like a query that does not compile.
     # Validate and parse-check all inputs before requiring the first file.
@@ -261,7 +277,7 @@ module Qsql
         statements, gaps = checked.partition { |result| !result.coverage }
         counts = statements.map(&:status).tally.map { |status, n| "#{n} #{status}" }
         summary = ["#{statements.size} statements", counts.join(", ")].reject(&:empty?).join(": ")
-        summary << "; #{broken.size} load errors" unless broken.empty?
+        summary << "; #{broken.size} #{inputs.scanned? ? 'scan' : 'load'} errors" unless broken.empty?
         summary << "; #{gaps.size} coverage gaps" unless gaps.empty?
         out.puts summary
       end
@@ -270,6 +286,11 @@ module Qsql
 
     def self.resolve(name, inputs = nil)
       base, parts = name.match(/\A([^\[\]]+)(?:\[([^\[\]]+)\])?\z/)&.captures
+      if inputs&.scanned?
+        target = inputs.queries.find { |query| query.name == base.delete_prefix("::") } if base
+        raise DefinitionError, "no scanned query named #{name}; check the namespace and query paths" unless target
+        return parts ? target.variant(*parts.split(",", -1).map { |part| part.strip.to_sym }) : target
+      end
       found = loaded_constant(base) if base
       if found && (!inputs || in_scope?(found.first, base, inputs))
         target = found.first

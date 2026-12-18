@@ -365,8 +365,11 @@ module Qsql
 
     # One part can replace several markers, e.g. a JOIN and its WHERE predicate.
     def optional(name, sql)
+      declare_optional(name, sql, caller_locations(1, 1).first)
+    end
+
+    private def declare_optional(name, sql, location)
       definable!
-      location = caller_locations(1, 1).first
       site = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
       part = Statement.parse_identifier(name, WORD_IDENTIFIER) or
         raise DefinitionError, "#{site}: optional part name #{name.inspect} must match /\\A\\w+\\z/"
@@ -390,10 +393,19 @@ module Qsql
           raise DefinitionError, "#{site}: optional part #{part.inspect} SQL for /*#{marker_sym}*/ must be a String"
         end
         SQL.marker?(@template, marker_sym) or raise DefinitionError, missing_marker_message(marker_sym)
-        [marker_sym, @owner.send(:expand, text.strip, location)]
+        [marker_sym, @owner.send(:expand, text, location, strip: true)]
       end
       locations[part] = site
+      @invocation_inputs = nil
       self
+    end
+
+    # Collect optional parts together with their binds, without taking a connection.
+    def build(**binds)
+      inputs = @invocation_inputs || LOCK.synchronize do
+        @invocation_inputs ||= Invocation::Inputs.new(@template, @optionals)
+      end
+      Invocation.new(self, inputs, binds)
     end
 
     # The statement with these optional parts switched on. Pick parts per request; the statement

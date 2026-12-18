@@ -82,6 +82,38 @@ Declare every replacement up front, including multi-marker changes; an optional 
 
 Declaration names accept a `Symbol` or plain ASCII `String` matching the relevant identifier rule: `/\A[a-z_][a-z0-9_]*\z/` for `index_by`, `group_by`, and `has_many` (`name`, `key:`, `foreign_key:`, `pluck:`); `/\A[a-z_]\w*\z/` for `skip_if_empty` and `has_many` `bind:`; and `/\A\w+\z/` for `fragment`, `optional`, and marker names. Runtime selectors (`variant(...)` and `.with(...)`) require declared `Symbol` names and keep bounded lookup caches.
 
+### Build a call across helpers
+
+Use `.variant(...).call(db, ...)` when you already know the selection. If several branches or helpers choose parts, start from the **base query** and pass them one invocation. Using [the forum definitions](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb):
+
+```ruby
+def latest(db, viewer:, category_id: nil, author_id: nil)
+  q = Forum::LatestTopics.build(viewer:, limit: 30)
+  q.use(:in_category, category_id:) if category_id
+  q.use(:by_author, author_id:) if author_id
+  q.call(db)
+end
+```
+
+With both filters this calls `Forum::LatestTopics.variant(:by_author, :in_category)` with all four keywords. With neither, it calls the base query. Keep required visibility checks in the base SQL. No SQL text or connection is passed to the builder.
+
+- `.build` takes only base binds. `.use` takes a declared symbol and only binds from that part's SQL; it returns the same invocation. An invalid addition leaves the previous selection intact. Keep bind tokens whole across markers.
+- Repeating a part is fine. Two helpers supplying `since:` must pass the **same object** (`equal?`), not two equal strings or times. Compute it once, or let just one helper supply it. Missing binds are checked when you resolve or call.
+- The first successful resolution seals the selection. Further `.use` raises. Calling again executes again. The keyword hash is frozen, **not** the values it references. Build a fresh invocation per use; don't share one across requests, threads or reloads.
+
+For a pipeline or association plan, resolve without database I/O and pass the statement and keywords separately:
+
+```ruby
+q = Forum::LatestTopics.build(viewer: 7, limit: 30).use(:by_author, author_id: 6)
+statement, binds = q.resolve
+handle = db.pipeline { |p| p.call(statement, **binds) }
+rows = handle.value
+# Or, instead of the pipeline, load the tags too:
+# rows = statement.with(:tags).call(db, **binds)
+```
+
+The pipeline still snapshots values at enqueue. Write permissions still apply to the exact selected variant.
+
 ## Writes and transactions
 
 Use `exec` for affected-row counts and `one`, `value`, or `many` with `RETURNING` for typed results. For bulk writes, return a correlation key; don't match returned rows to inputs by position. Use `ON CONFLICT` for unique-key upserts. `MERGE` is an option for more general conditional DML on PostgreSQL 15+ (`RETURNING` needs 17+); it has different concurrency semantics.

@@ -351,8 +351,10 @@ module Qsql
     end
 
     # Replace {name} with its fragment.
-    def self.expand(sql, fragments)
+    def self.expand(sql, fragments, strip: false)
       validate_sql!(sql)
+      # Validate first: String#strip also removes NULs and can raise on invalid UTF-8.
+      sql = sql.strip if strip
       out = String.new(capacity: sql.bytesize, encoding: output_encoding(sql))
       cursor = 0
       scan_tokens(sql) do |kind, start, stop|

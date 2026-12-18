@@ -521,7 +521,7 @@ class SourceLintTest < Minitest::Test
   def test_reports_syntax_errors_and_missing_or_unreadable_inputs_as_failures
     Dir.mktmpdir do |dir|
       syntax_err = File.join(dir, "broken.rb")
-      File.write(syntax_err, "module Broken\n  def oops(\nend\n")
+      File.write(syntax_err, "module Broken\n  def oops\n    )\n  end\nend\n")
       missing = File.join(dir, "missing.rb")
       bad_sql = File.join(dir, "bad.rb")
       File.write(bad_sql, "module Bad; extend Qsql::Queries; Q = one(\"SELECT \#{x}\"); end\n")

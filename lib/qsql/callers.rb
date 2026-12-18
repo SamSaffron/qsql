@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
-require "prism"
+require "qsql/constant_path"
 require "set"
 
 module Qsql
@@ -58,6 +58,10 @@ module Qsql
           errors << { file: display || file.delete_prefix(prefix), message: e.message }
         end
       end
+      # Helpers can precede the build or live in another scanned file.
+      if variant && matches.none? { |m| m[:kind] == "build" }
+        matches.reject! { |m| m[:kind] == "use" }
+      end
       callers = matches.uniq { |m| m.values_at(:file, :line, :column, :kind, :certainty, :variant, :reason) }.sort_by { |m| [m[:file], m[:line], m[:column]] }
       certain = callers.count { |m| m[:certainty] == "certain" }
       {
@@ -107,7 +111,16 @@ module Qsql
           return with_pipeline_vars(param ? @pipeline_vars + [param] : @pipeline_vars) { visit(call.block.body) }
         end
         args = call.arguments&.arguments || []
-        if call.name == :call && call.receiver
+        if call.name == :build && build_base?(call.receiver)
+          reason = "variant selection and execution unknown at .build" if @target_variant
+          record(call, { certainty: reason ? "uncertain" : "certain", reason: }, "build")
+          return visit_rest(call.receiver, args, call.block)
+        elsif call.name == :use && @target_variant && (reason = use_reason(call.receiver))
+          part = unwrap(args.first)
+          if Prism::SymbolNode === part && @target_variant.include?(part.unescaped)
+            record(call, { certainty: "uncertain", variant: [part.unescaped], reason: }, "use")
+          end
+        elsif call.name == :call && call.receiver
           if pipeline_receiver?(call.receiver) && (hit = args.first && match_expr(args.first))
             return record(call, hit, "pipeline") && visit_rest(args.first, args[1..], call.block)
           elsif (hit = match_expr(call.receiver))
@@ -163,6 +176,24 @@ module Qsql
           (defined?(Prism::ItLocalVariableReadNode) && Prism::ItLocalVariableReadNode === n && @pipeline_vars.include?(:it))
       end
 
+      def build_base?(receiver)
+        node = unwrap(receiver)
+        return if Prism::CallNode === node && node.name != :const_get
+        hit = extract_expr(node)
+        hit && !hit[:dynamic]
+      end
+
+      def use_reason(receiver)
+        node = unwrap(receiver)
+        node = unwrap(node.receiver) while Prism::CallNode === node && node.name == :use
+        if Prism::CallNode === node && node.name == :build && build_base?(node.receiver)
+          "matching part; final variant and execution unknown"
+        elsif Prism::LocalVariableReadNode === node || Prism::InstanceVariableReadNode === node ||
+              (Prism::CallNode === node && node.variable_call?)
+          "matching part; .use receiver unknown"
+        end
+      end
+
       def match_expr(node)
         raw = extract_expr(unwrap(node))
         return unless raw
@@ -181,7 +212,7 @@ module Qsql
         when Prism::ConstantReadNode, Prism::ConstantPathNode
           if (abs, parts = raw_const(node)) && parts
             { variant: [], dynamic_variant: false } if const_matches?(abs, parts)
-          elsif Prism::ConstantPathNode === node && node.parent && node.name == @leaf
+          elsif Prism::ConstantPathNode === node && node.parent && ConstantPath.leaf(node) == @leaf
             { variant: [], dynamic_variant: false, dynamic: true, reason: "dynamic namespace receiver for ::#{@leaf}" }
           end
         when Prism::CallNode
@@ -215,16 +246,7 @@ module Qsql
         parts == target
       end
 
-      def raw_const(node)
-        case node
-        when Prism::ConstantReadNode then [false, [node.name]]
-        when Prism::ConstantPathNode
-          return [true, [node.name]] if node.parent.nil?
-          return [true, @nesting.last + [node.name]] if Prism::SelfNode === node.parent && @nesting.last&.all?(Symbol)
-          abs, parts = raw_const(node.parent)
-          [abs, parts + [node.name]] if parts
-        end
-      end
+      def raw_const(node) = ConstantPath.read(node, @nesting.last)
 
       def declaration_path(node)
         absolute, parts = raw_const(node)
@@ -256,7 +278,7 @@ module Qsql
       end
 
       def record(node, hit, kind)
-        loc = node.location
+        loc = kind == "use" ? node.message_loc : node.location
         @matches << {
           file: @file, line: loc.start_line, column: loc.start_column + 1, location: "#{@file}:#{loc.start_line}",
           certainty: hit[:certainty], kind:, variant: hit[:variant]&.any? ? hit[:variant] : nil,

@@ -357,12 +357,16 @@ class SqlLexerTest < QsqlTest
       "SELECT 1".encode(Encoding::UTF_16LE),
       "SELECT \x80".dup.force_encoding(Encoding::US_ASCII),
       "SELECT 1\0; DROP TABLE users",
+      "\0AND false\0",
       nil,
       123
     ]
 
+    owner = queries { const_set(:Read, value("SELECT 1 AS n /*part*/")) }
     bad_inputs.each do |sql|
       label = sql.is_a?(String) ? sql.encoding.to_s : sql.class.to_s
+      assert_raises(Qsql::DefinitionError, "fragment on #{label}") { owner.fragment(:f, sql) }
+      assert_raises(Qsql::DefinitionError, "optional on #{label}") { owner::Read.optional(:part, sql) }
       assert_raises(Qsql::DefinitionError, "expand on #{label}") { Qsql::SQL.expand(sql, {}) }
       assert_raises(Qsql::DefinitionError, "marker? on #{label}") { Qsql::SQL.marker?(sql, :m) }
       assert_raises(Qsql::DefinitionError, "markers on #{label}") { Qsql::SQL.markers(sql) }

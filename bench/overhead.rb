@@ -13,6 +13,8 @@ module OverheadBench
   FILTER = "SELECT id FROM generate_series(1, 1) AS id WHERE id = ANY(:ids)"
   Filtered = many(FILTER)
   Skipped = many(FILTER).skip_if_empty(:ids)
+  Page = many("SELECT id FROM generate_series(1, 10) AS id WHERE id = ANY(:ids) /*min*/ /*max*/ ORDER BY id LIMIT :limit")
+    .optional(:min, "AND id >= :min").optional(:max, "AND id < :max").skip_if_empty(:ids)
   WireQuery = value("SELECT 1 AS n")
 
   class Stub
@@ -71,6 +73,18 @@ module OverheadBench
       }, count: 500_000, scale: 1e9, unit: "ns",
         note: "Both cases reuse the same PG result; no wire I/O, bind encoding, row materialization, or subscriber lookup is timed.")
 
+      ids = [1, 2, 3, 4]
+      selections = {
+        "Explicit variant" => -> { Page.variant(:max, :min).call(db, ids:, limit: 5, min: 2, max: 4) },
+        "Build and use two parts" => -> { Page.build(ids:, limit: 5).use(:min, min: 2).use(:max, max: 4).call(db) }
+      }
+      raise "wrong selected rows" unless selections.values.all? { |run| run.call.map(&:id) == [2, 3] }
+      ids = [].freeze
+      raise "did not skip empty selection" unless selections.values.all? { |run| run.call == [] }
+      selection_table, selection_samples = measure("Warm optional part selection", selections,
+        count: 100_000, scale: 1e9, unit: "ns",
+        note: "Same two-part statement and four binds. Verified with rows first; skip_if_empty avoids database I/O during timing.")
+
       roundtrip = ->(statement) { statement.call(db, ids: []) }
       all = -> { All.call(db, count: 1_000) }
       row_index = -> { all.call.each_with_object({}) { |row, hash| hash[row.id] = row } }
@@ -91,7 +105,8 @@ module OverheadBench
         note: "Real SQL over PostgreSQL. The keyed readers build the Hash without an intermediate row array; the empty-array shortcut sends no SQL.")
 
       { title: "Dispatch and result shaping", metadata: { qsql_diagnostics: Qsql.diagnostics },
-        tables: [dispatch_table, shape_table], samples: { dispatch: dispatch_samples, shaping: shape_samples } }
+        tables: [dispatch_table, selection_table, shape_table],
+        samples: { dispatch: dispatch_samples, selection: selection_samples, shaping: shape_samples } }
     ensure
       result&.clear
     end

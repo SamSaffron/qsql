@@ -17,7 +17,49 @@ qsql check --strict --json --static-sql examples/forum.rb
 
 Both checks use Prism (bundled with Ruby 3.3+) before loading files or connecting, so a failing lint run (including syntax or missing-file errors) never loads any files. They inspect top-level declarations and method bodies (`def self.x`, `class << self`, `module_function`), and track `extend Qsql::Queries` and declared queries across files linted together (without following `require`). Indirect DSLs, arbitrary helpers, local variables, and dynamic receivers can still go unchecked; neither is taint analysis.
 
-Only requested files supply audit roots; include dependencies to check them independently. `check`, `show`, `list`, and `affected` load **trusted `.rb` files** (or directories), not sandboxed code. Explicit paths are taken literally (no implicit `.rb`), non-`.rb` or non-regular explicit paths are refused, and missing files or syntax errors fail before any file loads. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
+Only requested files supply audit roots; include dependencies to check them independently. By default `check`, `show`, `list`, and `affected` load **trusted `.rb` files** (or directories), not sandboxed code. Explicit paths are taken literally (no implicit `.rb`), non-`.rb` or non-regular explicit paths are refused, and missing files or syntax errors fail before any file loads. Pass any namespace setup file first. Offline output doesn't validate SQL; schema checks don't prove authorization. Test permitted and excluded viewers. [Forum example](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb) · [Test](https://github.com/SamSaffron/qsql/blob/main/test/qsql_test.rb).
+
+### Scan without loading application code
+
+A query can live just above the method that uses it. For example, in `lib/statistics.rb`:
+
+```ruby
+class Statistics
+  module SQL
+    extend ::Qsql::Queries
+
+    Visitors = value <<~SQL
+      SELECT count(DISTINCT user_id) AS visitors
+      FROM user_visits
+      WHERE visited_at >= :since /*before*/
+    SQL
+    Visitors.optional :before, "AND visited_at < :until_date"
+  end
+
+  def self.visitors(db, since:, until_date: nil)
+    q = SQL::Visitors.build(since:)
+    q.use(:before, until_date:) if until_date
+    q.call(db)
+  end
+end
+```
+
+```sh
+qsql list --scan lib/statistics.rb
+qsql show --scan --sql-only 'Statistics::SQL::Visitors[before]' lib/statistics.rb
+qsql check --scan --strict lib/statistics.rb
+qsql affected --scan --table user_visits lib/statistics.rb
+```
+
+`--scan` applies to **every** input path. Prism reads the Ruby without running it, following `require`, looking up application constants or registering queries. `list` and `show --sql-only` work offline. Typed `show`, `check` and `affected` still use PostgreSQL. Use a development or staging database and review the SQL you submit.
+
+- Start a named module with `extend ::Qsql::Queries` (`Qsql::Queries` also works when unambiguous). Nest it directly in named classes or modules, not inside a condition or block. `SQL` is just a name. A top-level `module Reports::TopUploads` is fine; avoid relative qualified declarations inside another namespace.
+- Assign constants directly with `many`, `one`, `tuples`, `column`, `value` or `exec`. Use literal strings or heredocs without interpolation. Separate `Visitors.optional :part, ...` calls accept literal symbols and either literal SQL or a hash of symbol markers to literal SQL. `Visitors.custom_plan` is also supported. Use trusted query files for fragments, chained calls, keying, associations and other Ruby in the declaration module.
+- Duplicate files, duplicate names, reopened query modules, detected external patches and unsupported declarations fail the scan. No partial set is checked. `--strict` checks overall coverage, not whether each file contains a query. Scanning can't follow aliases, indirect calls or runtime changes. Compare with the application's real declarations in tests.
+
+This is a CLI option, not a Rails loader. The application still needs to load the owner normally. It doesn't add files to Rails boot, reload or `qsql:check`.
+
+`qsql callers 'Statistics::SQL::Visitors[before]' app lib` already parses without loading. For the base name a `build` match identifies the construction site, not execution. For a variant it is uncertain. Matching literal `.use(:before)` sites are also uncertain when a matching build is present; the search doesn't trace invocation objects through helpers.
 
 ### Table impact
 

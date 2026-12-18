@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require "prism"
 require "set"
 require "qsql/check"
+require "qsql/constant_path"
 
 module Qsql
   # A deliberately narrow AST check, not a taint analysis. Recognize direct SQL
@@ -33,17 +33,7 @@ module Qsql
 
       def implicit_or_self?(call) = call.receiver.nil? || Prism::SelfNode === unwrap(call.receiver)
 
-      def raw_const(node, ns = nil)
-        case node
-        when Prism::ConstantReadNode then [false, [node.name]]
-        when Prism::ConstantPathNode
-          return [true, [node.name]] if node.parent.nil?
-          return [true, ns + [node.name]] if ns && Prism::SelfNode === node.parent && ns.all?(Symbol)
-
-          abs, parts = raw_const(node.parent, ns)
-          [abs, parts + [node.name]] if parts
-        end
-      end
+      def raw_const(node, ns = nil) = ConstantPath.read(node, ns)
 
       def declaration_path(node, ns)
         abs, parts = raw_const(node, ns)
@@ -393,20 +383,26 @@ module Qsql
         end
       end
 
+      # Ruby 3.3's bundled Prism used `consequent` for both kinds of branch.
+      def next_branch(node)
+        return node.subsequent if node.respond_to?(:subsequent)
+        node.respond_to?(:else_clause) ? node.else_clause : node.consequent
+      end
+
       def branch_values(node)
         case node
         when Prism::IfNode
-          sub = node.subsequent
+          sub = next_branch(node)
           [last_stmt(node.statements), *(Prism::IfNode === sub ? branch_values(sub) : [last_stmt(sub&.statements)])]
-        when Prism::UnlessNode then [last_stmt(node.statements), last_stmt(node.else_clause&.statements)]
-        when Prism::CaseNode then node.conditions.map { |c| last_stmt(c.statements) } << last_stmt(node.else_clause&.statements)
+        when Prism::UnlessNode then [last_stmt(node.statements), last_stmt(next_branch(node)&.statements)]
+        when Prism::CaseNode then node.conditions.map { |c| last_stmt(c.statements) } << last_stmt(next_branch(node)&.statements)
         when Prism::CaseMatchNode
           vals = node.conditions.map { |c| last_stmt(c.statements) }
-          node.else_clause ? vals << last_stmt(node.else_clause.statements) : vals
+          (other = next_branch(node)) ? vals << last_stmt(other.statements) : vals
         when Prism::AndNode, Prism::OrNode then [node.left, node.right]
         when Prism::BeginNode
           vals, r = [last_stmt((node.else_clause || node).statements)], node.rescue_clause
-          (vals << last_stmt(r.statements); r = r.subsequent) while r
+          (vals << last_stmt(r.statements); r = next_branch(r)) while r
           vals
         when Prism::RescueModifierNode then [node.expression, node.rescue_expression]
         end

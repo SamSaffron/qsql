@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Build a call across helpers with `Query.build`, `.use(:part, **binds)` and `.call(db)`. `.resolve` returns the existing statement and its keywords for a pipeline or association plan.
+- Add `--scan` to `qsql list`, `show`, `check` and `affected` for literal query modules in application files, without loading the host Ruby. `qsql callers` recognizes `.build` and reports possible `.use` sites for variant searches.
+- Reject invalid encodings and NULs in fragment and optional SQL before trimming whitespace.
+
 ## 0.4.0
 
 Security hardening. Several changes reject input or configurations that 0.3.0 accepted.

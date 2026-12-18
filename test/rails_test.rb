@@ -602,6 +602,13 @@ class QsqlRailsTest < Minitest::Test
       assert lock.write?
       Qsql.with do |db|
         assert_equal 1, lock.call(db, label: "primary")
+        built = ItemQueries::Lock.build.use(:lock).use(:filter, label: "primary")
+        assert_same lock, built.resolve.first
+        assert_equal 1, built.call(db)
+        denied = ItemQueries::Lock.build.use(:lock)
+        assert_raises(ActiveRecord::ReadOnlyError) { denied.call(db) }
+        statement, binds = denied.resolve
+        assert_raises(ActiveRecord::ReadOnlyError) { db.pipeline { |p| p.call(statement, **binds) } }
         error = assert_raises(ActiveRecord::ReadOnlyError) { ItemQueries::Lock.variant(:lock).call(db) }
         assert_includes error.message, 'add "ItemQueries::Lock[lock]"'
       end

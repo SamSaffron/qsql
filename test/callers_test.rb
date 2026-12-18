@@ -88,6 +88,80 @@ class CallersTest < Minitest::Test
     end
   end
 
+  def test_build_is_a_base_reference_not_an_execution
+    with_files("app.rb" => <<~'RUBY') do |dir|
+      module Forum
+        q = LatestTopics.build(viewer: LatestTopics.call(db))
+        q.use(:in_category, category_id: LatestTopics.variant(:in_category).call(db))
+        q.resolve
+        q.call(db)
+        LatestTopics.build.call(db)
+      end
+    RUBY
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal [[2, "build"], [2, "call"], [3, "call"], [6, "build"]], rows.map { |c| c.values_at("line", "kind") }
+      assert rows.all? { |c| c["certainty"] == "certain" }
+
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics[in_category]", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal [
+        [2, "build", "uncertain", nil],
+        [3, "use", "uncertain", ["in_category"]],
+        [3, "call", "certain", ["in_category"]],
+        [6, "build", "uncertain", nil]
+      ], rows.map { |c| c.values_at("line", "kind", "certainty", "variant") }
+      assert_includes rows.first["reason"], "selection"
+    end
+  end
+
+  def test_helper_use_requires_matching_build_in_scanned_inputs
+    with_files("helper.rb" => <<~'RUBY', "service.rb" => "Forum::LatestTopics.build\n") do |dir|
+      def filter(q, part)
+        q.use(:in_category)
+        q.use(:other)
+        q.use(part)
+        q.use("in_category")
+        use(:in_category)
+        Other.build.use(:in_category)
+        Forum::LatestTopics.variant(:in_category, :by_author).call(db)
+      end
+    RUBY
+      target = "Forum::LatestTopics[in_category,by_author]"
+      code, out = run_cli("callers", "--json", target, File.join(dir, "helper.rb"))
+      assert_equal 0, code, out
+      assert_equal ["call"], JSON.parse(out)["callers"].map { |c| c["kind"] }
+
+      code, out = run_cli("callers", "--json", target, dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal [[2, "use"], [8, "call"], [1, "build"]], rows.map { |c| c.values_at("line", "kind") }
+      assert_equal "uncertain", rows.first["certainty"]
+      assert_includes rows.first["reason"], "receiver unknown"
+    end
+  end
+
+  def test_chained_use_distinguishes_a_named_build_from_helper_receivers
+    with_files("chain.rb" => <<~'RUBY') do |dir|
+      Forum::LatestTopics.build.use(:other)
+        .use(:by_author).call(db)
+      Other.build.use(:by_author)
+      def filter(q) = q.use(:other).use(:by_author)
+    RUBY
+      code, out = run_cli("callers", "--json", "Forum::LatestTopics[by_author]", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal %w[build use use], rows.map { |c| c["kind"] }.sort
+      assert rows.all? { |c| c["certainty"] == "uncertain" }
+      uses = rows.select { |c| c["kind"] == "use" }
+      assert_equal [2, 4], uses.map { |c| c["line"] }
+      assert_includes uses.first["reason"], "final variant"
+      assert_includes uses.last["reason"], "receiver unknown"
+    end
+  end
+
   def test_pipelines_and_dynamic_or_uncertain_calls
     with_files("svc.rb" => <<~'RUBY') do |dir|
       def batch(db, helper_pipe, mod, name, meth, extra)
