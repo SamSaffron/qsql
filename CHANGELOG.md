@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Encode `timestamp` and `timestamp[]` binds in UTC without mutating `Time` values or losing a `DateTime`'s offset and fractional seconds. Frozen times work in direct calls and pipelines.
+- Decode IPv6 addresses with dotted IPv4 suffixes on affected `pg` versions, and support `json` 3 with older `pg` JSON codecs. These fixes are local to qsql's type maps.
 - Add `qsql migrate inspect` to inventory MiniSql calls without loading the app. `qsql migrate check` tests the mechanical port of static statements against PostgreSQL and keeps the caller warnings alongside each result.
 - Reuse a named read or fixed variant in other queries with `subquery :visible, Access::Topics, binds: { viewer: :owner }`. Check imported bind types independently and expose imports in `--scan`, `show --json` and `callers`.
 - Hydrate Active Record models with built-in `json`, `jsonb`, `inet` and `inet[]` columns. Preserve JSON `null` vs SQL `NULL` for Rails while keeping ordinary row readers unchanged.

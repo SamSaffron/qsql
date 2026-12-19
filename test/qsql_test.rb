@@ -56,6 +56,47 @@ class ReadingTest < QsqlTest
     assert_equal Time.utc(2026, 1, 1, 0, 2), Forum::UserById.call(db, id: 2).created_at
   end
 
+  def test_timestamp_binds_use_utc_without_changing_the_callers_time
+    q = queries { const_set(:Stamp, value("SELECT :stamp::timestamp")) }
+    stamp = Time.new(2026, 3, 4, 1, 2, 3.123456r, "+05:30")
+    expected = Time.utc(2026, 3, 3, 19, 32, 3, 123456)
+    assert_equal expected, q::Stamp.call(db, stamp:)
+    assert_equal 19_800, stamp.utc_offset
+    assert_equal expected, q::Stamp.call(db, stamp: stamp.freeze)
+    assert_equal expected, q::Stamp.call(db, stamp: stamp.to_datetime)
+  end
+
+  def test_pipeline_timestamp_array_keeps_frozen_times_and_nulls
+    q = queries { const_set(:Stamps, value("SELECT :stamps::timestamp[]")) }
+    stamp = Time.new(2026, 3, 4, 23, 0, 0, "-04:00").freeze
+    handle = db.pipeline { |p| p.call(q::Stamps, stamps: [stamp, nil, stamp.to_datetime]) }
+    expected = Time.utc(2026, 3, 5, 3)
+    assert_equal [expected, nil, expected], handle.value
+  end
+
+  def test_inet_decodes_embedded_ipv4_in_scalars_and_arrays
+    q = queries do
+      const_set(:Addresses, one(<<~SQL))
+        SELECT '::ffff:192.0.2.1'::inet AS addr, '::ffff:192.0.2.0/120'::cidr AS network,
+               ARRAY['::192.0.2.1/120', NULL, '192.0.2.3/24', '2001:db8::1']::inet[] AS addresses
+      SQL
+    end
+    row = q::Addresses.call(db)
+    assert_equal IPAddr.new("::ffff:192.0.2.1"), row.addr
+    assert_equal IPAddr.new("::ffff:192.0.2.0/120"), row.network
+    assert_equal 120, row.network.prefix
+    assert_equal [IPAddr.new("::192.0.2.0/120"), nil, IPAddr.new("192.0.2.0/24"), IPAddr.new("2001:db8::1")], row.addresses
+    assert_equal [120, nil, 24, 128], row.addresses.map { |ip| ip&.prefix }
+  end
+
+  def test_json_and_jsonb_binds_round_trip_scalars_and_objects
+    q = queries { const_set(:Json, one("SELECT :a::json AS a, :b::jsonb AS b")) }
+    binds = { a: "scalar", b: { "items" => [nil, false, 2] } }
+    assert_equal binds, q::Json.call(db, **binds).to_h
+    handle = db.pipeline { |p| p.call(q::Json, **binds) }
+    assert_equal binds, handle.value.to_h
+  end
+
   def test_rows_convert_to_hashes_and_pattern_match
     user = Forum::UserById.call(db, id: 3)
     assert_equal({ id: 3, username: "user3", name: nil, trust_level: 3, created_at: Time.utc(2026, 1, 1, 0, 3) }, user.to_h)

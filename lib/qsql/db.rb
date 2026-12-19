@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "date"
+
 module Qsql
   class TransactionRolledBack < Error; end
 
@@ -593,13 +595,59 @@ module Qsql
     BINARY = %w[bool int2 int4 int8 oid float4 float8 text varchar bpchar name bytea timestamp date].freeze
     ANY_ARRAY = PG::TextEncoder::Array.new.freeze
 
+    # pg's TimestampUtc calls Time#utc, which mutates an offset Time and fails
+    # if it is frozen. Plain Ruby DateTime has no #utc and would lose its offset.
+    class TimestampEncoder < PG::TextEncoder::TimestampUtc
+      def encode(value)
+        case value
+        when Time then value = value.getutc unless value.utc?
+        when DateTime then value = value.to_time.getutc
+        end
+        super(value)
+      end
+    end
+
+    # Some pg versions reject PostgreSQL's dotted IPv4 suffix on IPv6 addresses.
+    # Keep the native decoder for ordinary addresses, even on those versions.
+    class InetDecoder < PG::SimpleDecoder
+      NATIVE = PG::TextDecoder::Inet.new.freeze
+
+      def decode(text, *)
+        NATIVE.decode(text)
+      rescue TypeError
+        IPAddr.new(text)
+      end
+    end
+
+    # pg < 1.7 passes the removed quirks_mode option to json 3.
+    class JsonEncoder < PG::SimpleEncoder
+      def encode(value) = JSON.generate(value)
+    end
+
+    class JsonDecoder < PG::SimpleDecoder
+      def decode(text, *) = JSON.parse(text)
+    end
+
     attr_reader :results
 
     def initialize(pg)
       registry = PG::BasicTypeRegistry.new.register_default_types
       # Like mini_sql: a timestamp without time zone holds UTC.
-      registry.register_type(0, "timestamp", PG::TextEncoder::TimestampUtc, PG::TextDecoder::TimestampUtc)
+      registry.register_type(0, "timestamp", TimestampEncoder, PG::TextDecoder::TimestampUtc)
       registry.register_type(1, "timestamp", PG::BinaryEncoder::TimestampUtc, PG::BinaryDecoder::TimestampUtc)
+      # Probe once when building qsql's own maps, never change the application's.
+      begin
+        InetDecoder::NATIVE.decode("::ffff:192.0.2.1")
+      rescue TypeError
+        registry.register_type(0, "inet", nil, InetDecoder)
+        registry.alias_type(0, "cidr", "inet")
+      end
+      begin
+        PG::TextDecoder::JSON.new.decode("null")
+      rescue ArgumentError
+        registry.register_type(0, "json", JsonEncoder, JsonDecoder)
+        registry.alias_type(0, "jsonb", "json")
+      end
       maps = PG::BasicTypeRegistry::CoderMapsBundle.new(pg, registry: registry)
       @encoders = maps.map_for(0, :encoder)
       @binary = maps.map_for(1, :decoder)

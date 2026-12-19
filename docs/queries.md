@@ -16,6 +16,8 @@ Keep the handle inside the lease. Nested standalone leases on the same thread or
 
 Pass only the keywords that the selected statement uses. Integer validation follows PostgreSQL's `pg` encoder (`int2`, `int4`, `int8`, `oid`, `oid[]`, and any other integer-encoded type): non-integer values and strings like `"12abc"` raise `ArgumentError` (with `Qsql::InvalidBind` as cause), naming the bind, query, and definition without echoing the supplied value. Missing and unknown keywords get query-aware errors outside production by default. For that extra context in production, set `Qsql.diagnostics = true`, `QSQL_DIAGNOSTICS=1`, or Rails `config.qsql.diagnostics` **before compiling**. With diagnostics off, Ruby reports its normal keyword errors.
 
+For `timestamp without time zone`, qsql converts `Time` and `DateTime` binds to UTC without changing the caller's value. PostgreSQL rounds to microseconds. Prefer an exclusive upper bound (`created_at < :next_day`) or use `end_date.to_time.getutc.floor(6)` to match an inclusive Rails `end_of_day`.
+
 For `json` and `jsonb` binds, pass a `Hash` or `Array` (or `nil`); binding a Ruby `String` such as `'{"a":1}'` stores a JSON string because `pg`'s JSON encoder serializes strings. Named binds follow PostgreSQL lexical rules: `arr[:hi]` is parsed as a bind subscript (`arr[$1]`), so for an array slice with an omitted lower bound and a column upper bound write `arr[:"hi"]` or `arr[1:hi]`. Declared SQL must be valid UTF-8 (or ASCII-only in an ASCII-compatible encoding) with no NUL bytes, and compilation fails closed if PostgreSQL describes a different parameter count than qsql's binds.
 
 ## Batch by key

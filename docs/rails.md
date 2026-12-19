@@ -75,7 +75,7 @@ These columns hydrate only with Active Record's own attribute type; a custom, se
 - Rows read both SQL `NULL` and JSON `null` as `nil`. qsql records which nils were JSON `null`, so Rails gets the finder's raw `"null"`. A `NOT NULL` JSON column still rejects SQL `NULL`, such as from an outer join or `NULL::jsonb`.
 - JSON `*_before_type_cast` is equivalent compact JSON, not PostgreSQL's text. For inet it is PostgreSQL's text, without non-default `inet[]` bounds and without host bits beyond the prefix: as with Rails' own cast, a decoded inet has none (`192.168.1.5/24` reads as `192.168.1.0/24`).
 - JSON numbers and booleans pass through. A non-finite number inside a `json` array or object (such as `[1e400]`) can't become JSON text and raises `ArgumentError`; read such rows with a finder.
-- `cidr`, `json[]`, `jsonb[]` and domains are not supported. The row still has to decode with your `pg` gem. For IPv4-mapped IPv6 addresses such as `::ffff:1.2.3.4`, use a recent `pg` (tested with 1.7.1; 1.6.3 can fail before hydration).
+- `cidr`, `json[]`, `jsonb[]` and domains are not supported for hydration. IPv4-mapped IPv6 addresses such as `::ffff:1.2.3.4` work in `inet` and `inet[]` even on versions of `pg` that cannot decode them directly.
 
 Each value costs one `JSON.generate` (objects, arrays and strings) or one short address string. Rows decode these columns eagerly and Rails parses its own copy again on first read, so a finder that reads few of them can be cheaper. Other column types use the same code as before.
 
