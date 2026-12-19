@@ -225,6 +225,117 @@ class CallersTest < Minitest::Test
     end
   end
 
+  def test_facade_is_opt_in_and_matches_static_paths_and_variants_only
+    with_files("app.rb" => <<~'RUBY') do |dir|
+      module App
+        DB.call(Forum::Topics, **binds)
+        ::App::DB.call(Forum::Topics.variant(:mine), owner: DB.call(Forum::Topics))
+        App::DB.call(Forum::Topics.variant(*parts))
+        ::DB.call(Forum::Topics)
+        Other::DB.call(Forum::Topics)
+        source::DB.call(Forum::Topics)
+        App.const_get(name).call(Forum::Topics)
+        DB.call(choose ? Forum::Topics : Other)
+      end
+    RUBY
+      code, out = run_cli("callers", "--json", "Forum::Topics", dir)
+      assert_equal 0, code, out
+      assert_equal 0, JSON.parse(out).dig("summary", "certain")
+
+      args = ["callers", "--json", "--facade", "::App::DB"]
+      code, out = run_cli(*args, "Forum::Topics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal [
+        [2, "certain", "call"], [3, "certain", "call"], [3, "certain", "call"],
+        [4, "uncertain", "call"], [5, "uncertain", "pipeline"], [6, "uncertain", "pipeline"],
+        [7, "uncertain", "pipeline"], [8, "uncertain", "pipeline"], [9, "uncertain", "reference"]
+      ], rows.map { |c| c.values_at("line", "certainty", "kind") }
+      code, out = run_cli(*args, "Forum::Topics[mine]", dir)
+      assert_equal 0, code, out
+      assert_equal [[3, ["mine"], nil], [4, nil, "dynamic variant arguments"]],
+                   JSON.parse(out)["callers"].map { |c| c.values_at("line", "variant", "reason") }
+    end
+  end
+
+  def test_multiline_facade_hits_point_to_the_query_not_a_bare_receiver
+    with_files("app.rb" => <<~'RUBY') do |dir|
+      DB
+        .call(Forum::Topics, viewer:)
+        .count(&:visible?)
+      DB.call(
+        Forum::Topics,
+        viewer:,
+      )
+    RUBY
+      code, out = run_cli("callers", "--facade", "DB", "--json", "Forum::Topics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal [[2, ".call(Forum::Topics, viewer:)"], [5, "Forum::Topics,"]],
+                   rows.map { |c| c.values_at("line", "source") }
+    end
+  end
+
+  def test_facade_pipeline_tracks_block_bindings_not_just_parameter_names
+    with_files("app.rb" => <<~'RUBY') do |dir|
+      def batch(db)
+        DB.pipeline { |p| [p.call(Topics, **binds), p.call(Topics.variant(:mine))] }
+        ::DB.pipeline do |p|
+          items.each { p.call(Topics) }
+          items.each { |p| p.call(Topics) }
+          ->(p) { p.call(Topics) }
+        end
+        db.pipeline { _1.call(Topics) }
+        Other.pipeline { |p| p.call(Topics) }
+        lookup(name).pipeline { |p| p.call(Topics) }
+        p.call(Topics)
+      end
+    RUBY
+      code, out = run_cli("callers", "--facade", "DB", "--json", "Topics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert rows.all? { |c| c["kind"] == "pipeline" }
+      assert_equal [2, 2, 4, 8], rows.select { |c| c["certainty"] == "certain" }.map { |c| c["line"] }
+      assert_equal [5, 6, 9, 10, 11], rows.select { |c| c["certainty"] == "uncertain" }.map { |c| c["line"] }
+    end
+  end
+
+  def test_facade_invocations_distinguish_execution_from_construction
+    with_files("app.rb" => <<~'RUBY') do |dir|
+      q = Topics.build(owner:)
+      q.use(:mine) if mine?
+      result = DB.call(q)
+      DB.call(Topics.build.use(:mine))
+      q = Topics.build
+      q = Other.build
+      DB.call(q)
+      DB.call(unrelated)
+      DB.call(Other.build)
+    RUBY
+      args = ["callers", "--facade", "DB", "--json"]
+      code, out = run_cli(*args, "Topics", dir)
+      assert_equal 0, code, out
+      assert_equal [
+        [1, "build", "certain"], [3, "call", "uncertain"], [4, "call", "certain"],
+        [4, "build", "certain"], [5, "build", "certain"]
+      ], JSON.parse(out)["callers"].map { |c| c.values_at("line", "kind", "certainty") }
+      code, out = run_cli(*args, "Topics[mine]", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"]
+      assert_equal %w[build use call call build use build], rows.map { |c| c["kind"] }
+      assert rows.all? { |c| c["certainty"] == "uncertain" }
+    end
+  end
+
+  def test_facade_requires_a_constant_and_is_only_for_callers
+    code, out = run_cli("callers", "--facade", "DB.call", "Topics", "examples/forum.rb")
+    assert_equal 1, code
+    assert_includes out, "invalid facade constant"
+    code, out = run_cli("check", "--facade", "DB", "examples/forum.rb")
+    assert_equal 2, code
+    assert_includes out, "--facade is only for callers"
+  end
+
   def test_offline_never_loads_scanned_files_and_formats_text
     with_files("danger.rb" => <<~'RUBY') do |dir|
       File.write(File.join(__dir__, "executed"), "boom")

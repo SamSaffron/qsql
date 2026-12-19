@@ -62,7 +62,19 @@ qsql affected --scan --table user_visits lib/statistics.rb
 
 This is a CLI option, not a Rails loader. The application still needs to load the owner normally. It doesn't add files to Rails boot, reload or `qsql:check`.
 
-`qsql callers 'Statistics::SQL::Visitors[before]' app lib` already parses without loading. For the base name a `build` match identifies the construction site, not execution. For a variant it is uncertain. Matching literal `.use(:before)` sites are also uncertain when a matching build is present; the search doesn't trace invocation objects through helpers.
+### Find Ruby callers
+
+`qsql callers 'Statistics::SQL::Visitors[before]' app lib` parses Ruby without loading it. For the base name a `build` match identifies the construction site, not execution. For a variant it is uncertain. Matching literal `.use(:before)` sites are also uncertain when a matching build is present; the search doesn't trace invocation objects through helpers.
+
+If your application executes queries through a constant such as `DB`, name it explicitly:
+
+```sh
+qsql callers Statistics::SQL::Visitors --facade DB --json app lib
+```
+
+- `DB.call(Statistics::SQL::Visitors, **binds)` counts as a `call`. Without `--facade`, passing a query to an unknown `.call` is only a possible pipeline. Namespaced facades such as `App::DB` work too. Constant matching is lexical, not runtime lookup.
+- `DB.pipeline { |p| [p.call(Statistics::SQL::Visitors, **binds)] }` counts as a `pipeline`, as does a normal `db.pipeline` block. With `--facade`, blocks on other constants or computed receivers such as `lookup(name)` are uncertain.
+- `DB.call(Query.build(...))` shows both construction and a call, but the final variant is uncertain. For `q = Query.build(...)` followed by `DB.call(q)`, the call is only a possible match. Keep them in the same statement list with only `q.use(...)` statements (including `if`/`unless` modifiers) between them for this heuristic to apply. Aliases, helper returns and dynamic selections may be missed; inspect the source.
 
 ### Table impact
 

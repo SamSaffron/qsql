@@ -17,8 +17,8 @@ module Qsql
     SENDS = Set[:send, :public_send, :__send__].freeze
     private_constant :NON_CALL, :SENDS
 
-    def self.run(name, paths, json: false, out: $stdout)
-      report = search(name, paths)
+    def self.run(name, paths, facade: nil, json: false, out: $stdout)
+      report = search(name, paths, facade:)
       out.puts json ? JSON.pretty_generate(report) : text(report)
       report[:errors].empty? ? 0 : 1
     end
@@ -33,7 +33,11 @@ module Qsql
       [base, base.split("::").map(&:to_sym).freeze, parts.uniq.sort.freeze]
     end
 
-    def self.search(name, paths)
+    def self.search(name, paths, facade: nil)
+      if facade
+        raise DefinitionError, "invalid facade constant #{facade.inspect}" unless facade.match?(/\A(?:::)?[A-Z]\w*(?:::[A-Z]\w*)*\z/)
+        facade = facade.delete_prefix("::").split("::").map(&:to_sym)
+      end
       query, const_parts, variant = parse_target(name)
       errors, seen, matches, scanned, prefix = [], Set.new, [], 0, "#{Dir.pwd}/"
       Array(paths).each do |raw|
@@ -51,7 +55,7 @@ module Qsql
           scanned += 1
           utf8 = source.dup.force_encoding(Encoding::UTF_8)
           utf8 = utf8.encode(Encoding::UTF_8, Encoding::BINARY, invalid: :replace, undef: :replace) unless utf8.valid_encoding?
-          visitor = Visitor.new(const_parts, variant, display, utf8.lines)
+          visitor = Visitor.new(const_parts, variant, display, utf8.lines, facade)
           visitor.visit(parsed.value)
           matches.concat(visitor.matches)
         rescue SystemCallError, IOError => e
@@ -87,7 +91,8 @@ module Qsql
     class Visitor < Prism::Visitor
       attr_reader :matches
 
-      def initialize(const_parts, target_variant, file, lines)
+      def initialize(const_parts, target_variant, file, lines, facade)
+        @facade = facade
         @const_parts, @target_variant, @file, @lines = const_parts, target_variant, file, lines
         @namespace, @leaf, @matches, @nesting, @pipeline_vars = const_parts[0...-1], const_parts.last, [], [], []
       end
@@ -96,6 +101,29 @@ module Qsql
       alias_method :visit_class_node, :visit_module_node
       def visit_singleton_class_node(node) = (visit(node.expression); push_scope(nil) { visit(node.body) })
       def visit_def_node(node) = with_pipeline_vars([]) { super }
+
+      # Prism's local read depth counts intervening blocks, including blocks
+      # that shadow a pipeline parameter with a different binding of the same name.
+      def visit_block_node(node) = with_pipeline_vars(@pipeline_vars + [nil]) { super }
+      def visit_lambda_node(node) = with_pipeline_vars(@pipeline_vars + [nil]) { super }
+
+      # Only suggest a local invocation across adjacent statements in one body.
+      # Don't follow aliases, helpers, assignments in branches or captured locals.
+      def visit_statements_node(node)
+        return super unless @facade
+        local = nil
+        node.body.each do |stmt|
+          expr = Prism::LocalVariableWriteNode === stmt ? stmt.value : stmt
+          if local && Prism::CallNode === expr && expr.name == :call && facade_receiver?(expr.receiver) &&
+             local_read?(unwrap(expr.arguments&.arguments&.first), local)
+            record(expr, { certainty: "uncertain", reason: "possible local invocation; final variant unknown" }, "call")
+          end
+          visit(stmt)
+          next if local && local_use?(stmt, local)
+          local = Prism::LocalVariableWriteNode === stmt && matching_build?(invocation_base(expr)) ? stmt.name : nil
+        end
+      end
+
       def visit_constant_read_node(node) = record_ref(node, match_expr(node))
       def visit_constant_path_node(node)
         return if record_ref(node, match_expr(node))
@@ -107,8 +135,8 @@ module Qsql
         if call.name == :pipeline && Prism::BlockNode === call.block
           visit(call.receiver) if call.receiver
           visit(call.arguments) if call.arguments
-          param = pipeline_param(call.block.parameters)
-          return with_pipeline_vars(param ? @pipeline_vars + [param] : @pipeline_vars) { visit(call.block.body) }
+          param = pipeline_param(call.block.parameters) if pipeline_source?(call.receiver)
+          return with_pipeline_vars(@pipeline_vars + [param]) { visit(call.block.body) }
         end
         args = call.arguments&.arguments || []
         if call.name == :subquery && (call.receiver.nil? || Prism::SelfNode === call.receiver) &&
@@ -125,14 +153,22 @@ module Qsql
             record(call, { certainty: "uncertain", variant: [part.unescaped], reason: }, "use")
           end
         elsif call.name == :call && call.receiver
-          if pipeline_receiver?(call.receiver) && (hit = args.first && match_expr(args.first))
-            return record(call, hit, "pipeline") && visit_rest(args.first, args[1..], call.block)
-          elsif (hit = match_expr(call.receiver))
+          if (hit = match_expr(call.receiver))
             return record(call, hit, hit[:dynamic] ? "dynamic" : "call") && visit_rest(call.receiver, args, call.block)
           elsif (hit = args.first && match_expr(args.first))
-            record(call, hit.merge(certainty: "uncertain", reason: hit[:reason] || "passed to .call on unknown receiver (possible pipeline)"), "pipeline")
-            visit(call.receiver)
+            if facade_receiver?(call.receiver)
+              # Point at the query even when the first line just says `DB.call(`.
+              record(args.first, hit, "call")
+            elsif pipeline_receiver?(call.receiver)
+              record(call, hit, "pipeline")
+            else
+              record(call, hit.merge(certainty: "uncertain", reason: hit[:reason] || "passed to .call on unknown receiver (possible pipeline)"), "pipeline")
+              visit(call.receiver)
+            end
             return visit_rest(args.first, args[1..], call.block)
+          elsif facade_receiver?(call.receiver) && matching_build?(invocation_base(args.first))
+            reason = "final variant unknown at invocation" if @target_variant
+            record(call, { certainty: reason ? "uncertain" : "certain", reason: }, "call")
           end
         elsif SENDS.include?(call.name) && call.receiver && (hit = match_expr(call.receiver))
           meth = args.first && static_name(args.first)
@@ -166,6 +202,15 @@ module Qsql
         @pipeline_vars = saved
       end
 
+      # With an explicit facade, don't assume another constant or a computed
+      # receiver is the facade. Keep ordinary connection.pipeline blocks.
+      def pipeline_source?(receiver)
+        return true unless @facade
+        node = unwrap(receiver)
+        facade_receiver?(node) || Prism::LocalVariableReadNode === node || Prism::InstanceVariableReadNode === node ||
+          (Prism::CallNode === node && node.variable_call?)
+      end
+
       def pipeline_param(params)
         case params
         when Prism::BlockParametersNode then (f = params.parameters&.requireds&.first; f.name if Prism::RequiredParameterNode === f)
@@ -176,8 +221,33 @@ module Qsql
 
       def pipeline_receiver?(node)
         n = unwrap(node)
-        (Prism::LocalVariableReadNode === n && @pipeline_vars.include?(n.name)) ||
-          (defined?(Prism::ItLocalVariableReadNode) && Prism::ItLocalVariableReadNode === n && @pipeline_vars.include?(:it))
+        (Prism::LocalVariableReadNode === n && @pipeline_vars[-1 - n.depth] == n.name) ||
+          (defined?(Prism::ItLocalVariableReadNode) && Prism::ItLocalVariableReadNode === n && @pipeline_vars.last == :it)
+      end
+
+      def facade_receiver?(receiver)
+        return unless @facade
+        abs, parts = raw_const(unwrap(receiver))
+        parts && const_matches?(abs, parts, target: @facade)
+      end
+
+      def local_read?(node, name) = Prism::LocalVariableReadNode === node && node.name == name
+
+      def local_use?(stmt, name)
+        if (Prism::IfNode === stmt || Prism::UnlessNode === stmt) && !stmt.end_keyword_loc
+          stmt = stmt.statements.body.first
+        end
+        Prism::CallNode === stmt && stmt.name == :use && local_read?(stmt.receiver, name)
+      end
+
+      def invocation_base(node)
+        node = unwrap(node)
+        node = unwrap(node.receiver) while Prism::CallNode === node && node.name == :use
+        node
+      end
+
+      def matching_build?(node)
+        Prism::CallNode === node && node.name == :build && build_base?(node.receiver)
       end
 
       def build_base?(receiver)
@@ -188,9 +258,8 @@ module Qsql
       end
 
       def use_reason(receiver)
-        node = unwrap(receiver)
-        node = unwrap(node.receiver) while Prism::CallNode === node && node.name == :use
-        if Prism::CallNode === node && node.name == :build && build_base?(node.receiver)
+        node = invocation_base(receiver)
+        if matching_build?(node)
           "matching part; final variant and execution unknown"
         elsif Prism::LocalVariableReadNode === node || Prism::InstanceVariableReadNode === node ||
               (Prism::CallNode === node && node.variable_call?)

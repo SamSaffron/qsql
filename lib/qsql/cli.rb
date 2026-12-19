@@ -48,6 +48,7 @@ module Qsql
       parser = OptionParser.new do |o|
         o.banner = USAGE
         o.on("--table NAME", "table or view for affected (optionally schema-qualified)") { |name| options[:table] = name }
+        o.on("--facade CONSTANT", "callers: recognize CONSTANT.call(Query, ...) as execution") { |name| options[:facade] = name }
         o.on("--database URL") { |url| options[:database] = url }
         o.on("--scan", "parse literal query declarations in all paths instead of loading Ruby") { options[:scan] = true }
         o.on("--sql-only", "show SQL and bind positions without connecting or typechecking") { options[:sql_only] = true }
@@ -59,6 +60,9 @@ module Qsql
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
+      if options.key?(:facade) && command != "callers"
+        raise OptionParser::InvalidOption, "--facade is only for callers"
+      end
       return migrate(paths, options, parser, out) if command == "migrate"
       name = paths.shift if %w[show callers].include?(command)
       return out.puts(parser.help) || 2 if !%w[check list show affected callers].include?(command) || paths.empty? || (command == "show" && !name)
@@ -73,11 +77,11 @@ module Qsql
       elsif options.key?(:table)
         raise OptionParser::InvalidOption, "--table is only for affected"
       elsif command == "callers"
-        if (invalid = options.keys - [:json]).any?
+        if (invalid = options.keys - %i[json facade]).any?
           raise OptionParser::InvalidOption, "--#{invalid.first.to_s.tr("_", "-")} is not supported for callers"
         end
         require "qsql/callers"
-        return Callers.run(name, paths, json: options[:json], out: out)
+        return Callers.run(name, paths, out:, **options)
       elsif command == "check"
         raise OptionParser::InvalidOption, "--sql-only is only for show" if options[:sql_only]
         options = check_options(options)

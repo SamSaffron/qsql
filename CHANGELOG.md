@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `qsql callers NAME --facade DB PATH` recognizes `DB.call(Query, ...)` and `DB.pipeline` without loading the application. Pipeline calls through shadowed block parameters are no longer reported as certain.
 - `--scan` accepts literal `.skip_if_empty(:ids)` on `many` queries, including chains with `.index_by` or `.group_by`. `check --scan` now validates the array bind just as it does when loading Ruby.
 - `--scan` accepts `.row` blocks containing only instance method definitions on `many` and `one` queries, without installing or executing the methods.
 - Flag supplied MiniSql parameters inside quoted SQL as `quoted_bind` instead of unused arguments in `qsql migrate inspect` and `check`. qsql leaves these literals unchanged.
