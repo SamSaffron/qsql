@@ -111,7 +111,11 @@ module Qsql
           return with_pipeline_vars(param ? @pipeline_vars + [param] : @pipeline_vars) { visit(call.block.body) }
         end
         args = call.arguments&.arguments || []
-        if call.name == :build && build_base?(call.receiver)
+        if call.name == :subquery && (call.receiver.nil? || Prism::SelfNode === call.receiver) &&
+           args.size >= 2 && (hit = match_expr(args[1]))
+          record(call, hit, "subquery")
+          return visit_rest(args[1], [args.first, *args.drop(2)], call.block)
+        elsif call.name == :build && build_base?(call.receiver)
           reason = "variant selection and execution unknown at .build" if @target_variant
           record(call, { certainty: reason ? "uncertain" : "certain", reason: }, "build")
           return visit_rest(call.receiver, args, call.block)

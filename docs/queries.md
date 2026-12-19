@@ -82,6 +82,58 @@ Declare every replacement up front, including multi-marker changes; an optional 
 
 Declaration names accept a `Symbol` or plain ASCII `String` matching the relevant identifier rule: `/\A[a-z_][a-z0-9_]*\z/` for `index_by`, `group_by`, and `has_many` (`name`, `key:`, `foreign_key:`, `pluck:`); `/\A[a-z_]\w*\z/` for `skip_if_empty` and `has_many` `bind:`; and `/\A\w+\z/` for `fragment`, `optional`, and marker names. Runtime selectors (`variant(...)` and `.with(...)`) require declared `Symbol` names and keep bounded lookup caches.
 
+### Reuse a named read as a subquery
+
+Use `fragment` for a local snippet. Use `subquery` for a complete read that should also work on its own. For example, a feed may show only categories visible to **both** the owner and the viewer. Import the same rule twice rather than copying the SQL or fetching category IDs into Ruby:
+
+```ruby
+module Access
+  extend ::Qsql::Queries
+
+  Categories = column <<~SQL
+    SELECT c.id FROM categories c
+    WHERE NOT c.restricted OR EXISTS (
+      SELECT 1 FROM category_visibilities cv
+      WHERE cv.category_id = c.id AND cv.user_id = :viewer
+    )
+  SQL
+end
+
+module Feed
+  extend ::Qsql::Queries
+
+  subquery :as_owner, ::Access::Categories, binds: { viewer: :owner }
+  subquery :as_viewer, ::Access::Categories
+  Topics = column <<~SQL
+    SELECT t.id FROM topics t
+    WHERE t.visible AND t.deleted_at IS NULL
+      AND t.category_id IN {as_owner}
+      AND t.category_id IN {as_viewer}
+      /*selected*/
+  SQL
+  Topics.optional :selected, "AND t.id = ANY(:ids)"
+end
+
+module ReadState
+  extend ::Qsql::Queries
+
+  subquery :visible, ::Feed::Topics.variant(:selected)
+  Mark = column <<~SQL
+    UPDATE topic_users tu SET last_read_post_number = :position
+    WHERE tu.user_id = :owner AND tu.topic_id IN {visible}
+    RETURNING tu.topic_id
+  SQL
+end
+```
+
+`Feed::Topics.call(db, owner: 1, viewer: 2)` and `ReadState::Mark.call(db, owner: 1, viewer: 2, ids: [1, 5], position: 3)` each execute **one** statement. Compile at boot to move the separate schema checks off the request path. The update is still a write, even though it returns a column. Check that the caller can perform the action as well as see the rows.
+
+- Declare the source first, including its optional parts. Importing seals its definition. Use a named, standalone, non-locking read without a trailing semicolon. A variant fixes that selection at declaration time. A parent's optional parts can't replace markers inside it. Imports can themselves appear in optional parts; **keep mandatory permissions in the base SQL**.
+- qsql wraps each import in parentheses, so even a `UNION` stays one operand of an outer `INTERSECT`. Use `IN {ids}`, `EXISTS {visible}`, `JOIN {rows} AS r ON …` or `WITH rows AS {rows}`. An extra pair of parentheses is fine. Only the SQL is inlined, not Ruby result shaping, associations, `.skip_if_empty`, or the source's plan choice. `one`/`value` do not imply `LIMIT 1`. Imports are limited to 32 levels and 1 MiB of expanded SQL.
+- **An import is not a security boundary.** A consumer's `WITH category_visibilities AS (...)` can silently change what `FROM category_visibilities` reads, even when the bind and column types still check. `qsql check` warns for simple matches between a CTE name and an unqualified `FROM`/`JOIN`/`TABLE` name in an import. This is a heuristic, not SQL scope resolution; it can miss quoted identifiers or flag unrelated nested scopes. Schema-qualify permission tables where the schema is fixed (e.g. `FROM public.category_visibilities`), or reserve distinct CTE names in a multi-schema app. Compare standalone and composed results for denied as well as allowed callers. Write classification doesn't inspect the effects of functions.
+- Matching bind names share one keyword and position. Use `binds: { source: :destination }` to rename, not supply values. Two distinct inputs of one import cannot collapse into one. The PostgreSQL type of each imported bind must match the standalone type. Outer SQL is numbered once, after expansion. `subquery` and `fragment` share names within the importing module.
+- `qsql show --sql-only --json ReadState::Mark PATH` includes the expanded SQL and direct imports (statement, definition location and bind mapping). `qsql callers 'Feed::Topics[selected]' PATH` identifies the import. `qsql check` also checks imported statements, but include their source files to check **all** variants. See [parse-only imports](operations.md#scan-without-loading-application-code). Reload the source and consumers together after edits.
+
 ### Build a call across helpers
 
 Use `.variant(...).call(db, ...)` when you already know the selection. If several branches or helpers choose parts, start from the **base query** and pass them one invocation. Using [the forum definitions](https://github.com/SamSaffron/qsql/blob/main/examples/forum.rb):

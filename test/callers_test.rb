@@ -88,6 +88,25 @@ class CallersTest < Minitest::Test
     end
   end
 
+  def test_static_subquery_imports_are_distinct_from_calls
+    with_files("report.rb" => <<~'RUBY') do |dir|
+      module Report
+        extend ::Qsql::Queries
+        subquery :visible, ::Feed::Visible
+        subquery :recent, ::Feed::Visible.variant(:recent), binds: { viewer: :owner }
+        Related = many "SELECT id FROM topics WHERE id IN ({visible})"
+      end
+    RUBY
+      code, out = run_cli("callers", "--json", "Feed::Visible", dir)
+      assert_equal 0, code, out
+      assert_equal [[3, "subquery", nil], [4, "subquery", ["recent"]]],
+                   JSON.parse(out)["callers"].map { |c| c.values_at("line", "kind", "variant") }
+      code, out = run_cli("callers", "--json", "Feed::Visible[recent]", dir)
+      assert_equal 0, code, out
+      assert_equal [4], JSON.parse(out)["callers"].map { |c| c["line"] }
+    end
+  end
+
   def test_build_is_a_base_reference_not_an_execution
     with_files("app.rb" => <<~'RUBY') do |dir|
       module Forum

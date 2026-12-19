@@ -50,7 +50,7 @@ ApplicationRecord.connected_to(role: :reading) do
 end
 ```
 
-Use `Qsql.source.transaction` for Rails-managed transactions and callbacks. Opt-in direct pools use separate connections **and do not share Rails transactions or fixtures**. See the [Rails guide](docs/rails.md) for leases, write grants, and typed rows as Active Record records.
+Use `Qsql.source.transaction` for Rails-managed transactions and callbacks. Opt-in direct pools use separate connections **and do not share Rails transactions or fixtures**. The [Rails guide](docs/rails.md) covers leases, write grants and hydrating complete rows as persisted Active Record records, including [JSON, JSONB and inet columns](docs/rails.md#json-jsonb-and-inet-columns).
 
 ## Check
 
@@ -64,6 +64,10 @@ bundle exec qsql check --strict --json --static-sql app/queries  # live schema
 `list` shows names, binds, parts and locations offline. `show` expands queries, variants (`'QueryName[part]'`) and plans; omit `--sql-only` for database types. `check` plans single statements without executing them (run against a development or staging database). `--strict` requires complete, nonempty coverage. `--lint` rejects direct interpolation and dynamic string builders whose parts aren't literals before loading files; `--static-sql` includes `--lint` and requires literal SQL at recognized declarations. Pass **trusted `.rb` files** or directories: explicit paths are taken literally (no implicit `.rb`), non-`.rb` paths are refused, and syntax errors fail before any file loads. Test permitted and excluded viewers separately. [Audit options and coverage](docs/operations.md#check-and-show).
 
 For query constants next to a service or model, `qsql list --scan app/models/topic.rb` parses the file **without running it**. Use `--scan` with `show`, `check` or `affected` too. [Supported declarations and limits](docs/operations.md#scan-without-loading-application-code).
+
+## Migrating from MiniSql
+
+Start with `qsql migrate inspect --json app lib`. It parses Ruby offline, suggests a result shape for each `DB` call, and flags risks such as shared argument hashes and retries that depend on a `PG` exception. For a trusted file, `qsql migrate check app/models/topic_user.rb` also plans static candidates against a development database without running them. **A successful plan isn't proof of parity:** `IN (:ids)` can typecheck as an integer even when the caller passes an array. [Migration guide](docs/migration.md).
 
 ## Batch reads
 
@@ -83,6 +87,8 @@ rows = q.call(db)
 ```
 
 This uses the same named variant and the same connection as an explicit `.variant(...).call(db, ...)`. [Variants, fragments and building a call](docs/queries.md#optional-parts-and-shared-sql).
+
+To reuse a permission check inside another read or write, import a named read: `subquery :visible, ::Access::Categories, binds: { viewer: :owner }`. Use `WHERE category_id IN {visible}` in the consumer. It's one statement, not a separate lookup. [Shared scopes, variants and bind contracts](docs/queries.md#reuse-a-named-read-as-a-subquery).
 
 ## Pipelines
 
@@ -107,6 +113,7 @@ In the [published benchmark](https://github.com/SamSaffron/qsql/blob/main/bench/
 
 | If you need to… | Read |
 |---|---|
+| Inventory MiniSql calls, check candidates and verify a port | [Migration](docs/migration.md) |
 | Batch nullable keys, write with `RETURNING`, or control prepares | [Query patterns](docs/queries.md) |
 | Pick a Rails source, keep transaction semantics, or hydrate records | [Rails](docs/rails.md) |
 | Audit SQL, instrument calls, or configure PgBouncer | [Checking and operations](docs/operations.md) |

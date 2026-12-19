@@ -13,9 +13,12 @@ module Qsql
              qsql show NAME [options] PATH...    inspect a query, Query[part,...], load plan or hydration
              qsql affected --table NAME [options] PATH...  find statements referencing a table
              qsql callers NAME [options] PATH... find static Ruby callers of a query or variant (no load)
+             qsql migrate inspect [--json] PATH... inventory MiniSql DB calls to port (no load)
+             qsql migrate check [options] PATH...  plan static DB calls against PostgreSQL (no load)
 
-      PATH is a Ruby file or directory. callers only parses files. Other commands load trusted
-      declarations by default; --scan reads literal query modules without running the host Ruby.
+      PATH is a Ruby file or directory. callers and migrate parse Ruby without loading it.
+      Other commands load trusted declarations by default; --scan reads literal query modules
+      without running the host Ruby.
       Only declarations in PATH are audit roots. Required files may supply association children;
       pass those files too to check their independent queries and variants.
       The database comes from --database, DATABASE_URL, or the usual PG* variables.
@@ -56,6 +59,7 @@ module Qsql
         o.on("--max-variants N", Integer, "check every combination of optional parts up to this many per query (QSQL_MAX_VARIANTS, default 4096)") { |n| options[:max_variants] = n }
       end
       command, *paths = parser.parse(argv)
+      return migrate(paths, options, parser, out) if command == "migrate"
       name = paths.shift if %w[show callers].include?(command)
       return out.puts(parser.help) || 2 if !%w[check list show affected callers].include?(command) || paths.empty? || (command == "show" && !name)
 
@@ -131,6 +135,23 @@ module Qsql
     ensure
       pg&.close
     end
+
+    def self.migrate(args, options, parser, out)
+      subcommand, *paths = args
+      return out.puts(parser.help) || 2 unless %w[inspect check].include?(subcommand) && !paths.empty?
+      allowed = subcommand == "inspect" ? [:json] : %i[json database seq_scan_rows]
+      if (invalid = (options.keys - allowed).first)
+        raise OptionParser::InvalidOption, "--#{invalid.to_s.tr('_', '-')} is not supported by migrate #{subcommand}"
+      end
+      if subcommand == "inspect"
+        require "qsql/migrate"
+        Migrate.run(paths, out:, **options)
+      else
+        require "qsql/migration_check"
+        MigrationCheck.run(paths, out:, seq_scan_rows: CHECK_DEFAULTS[:seq_scan_rows], **options)
+      end
+    end
+    private_class_method :migrate
 
     def self.check_options(options = {})
       max = options.fetch(:max_variants) { ENV.fetch("QSQL_MAX_VARIANTS", CHECK_DEFAULTS[:max_variants]) }

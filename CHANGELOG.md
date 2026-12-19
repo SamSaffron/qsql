@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `qsql migrate inspect` to inventory MiniSql calls without loading the app. `qsql migrate check` tests the mechanical port of static statements against PostgreSQL and keeps the caller warnings alongside each result.
+- Reuse a named read or fixed variant in other queries with `subquery :visible, Access::Topics, binds: { viewer: :owner }`. Check imported bind types independently and expose imports in `--scan`, `show --json` and `callers`.
+- Hydrate Active Record models with built-in `json`, `jsonb`, `inet` and `inet[]` columns. Preserve JSON `null` vs SQL `NULL` for Rails while keeping ordinary row readers unchanged.
 - Build a call across helpers with `Query.build`, `.use(:part, **binds)` and `.call(db)`. `.resolve` returns the existing statement and its keywords for a pipeline or association plan.
 - Add `--scan` to `qsql list`, `show`, `check` and `affected` for literal query modules in application files, without loading the host Ruby. `qsql callers` recognizes `.build` and reports possible `.use` sites for variant searches.
 - Reject invalid encodings and NULs in fragment and optional SQL before trimming whitespace.

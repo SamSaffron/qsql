@@ -1474,16 +1474,20 @@ class QsqlRailsTest < Minitest::Test
         INSERT INTO members VALUES (42, '00000000-0000-0000-0000-000000000042', '2026-03-01 08:30:00.000001', ARRAY['en', NULL]);
         CREATE TABLE payloads (id bigint PRIMARY KEY, document jsonb);
         INSERT INTO payloads VALUES (42, 'null'::jsonb);
+        CREATE TABLE subnets (id bigint PRIMARY KEY, range cidr);
+        INSERT INTO subnets VALUES (42, '10.0.0.0/8');
       SQL
       class Member < ActiveRecord::Base; end
       class Payload < ActiveRecord::Base; end
+      class Subnet < ActiveRecord::Base; end
       module HydrationQueries
         extend Qsql::Queries
         MemberRow = one("SELECT * FROM members")
         PayloadRow = one("SELECT * FROM payloads")
+        SubnetRow = one("SELECT * FROM subnets")
       end
-      member, payload = Qsql.with do |db|
-        [HydrationQueries::MemberRow.call(db), HydrationQueries::PayloadRow.call(db)]
+      member, payload, subnet = Qsql.with do |db|
+        [HydrationQueries::MemberRow.call(db), HydrationQueries::PayloadRow.call(db), HydrationQueries::SubnetRow.call(db)]
       end
       record = Qsql::Rails.instantiate(Member, member)
       assert_equal [42, "00000000-0000-0000-0000-000000000042"], record.id
@@ -1494,7 +1498,119 @@ class QsqlRailsTest < Minitest::Test
       assert record.languages_changed?
       record.save!
       assert_equal ["en", nil, "fr"], record.reload.languages
-      assert_match(/does not support jsonb/, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Payload, payload) }.message)
+      document = Qsql::Rails.instantiate(Payload, payload)
+      assert_equal Payload.first.attributes, document.attributes
+      assert_equal ["null", "null"], [document.document_before_type_cast, Payload.first.document_before_type_cast]
+      assert_match(/does not support cidr/, assert_raises(ArgumentError) { Qsql::Rails.instantiate(Subnet, subnet) }.message)
+    RUBY
+  end
+
+  def test_discourse_shaped_json_jsonb_and_inet_models_hydrate_at_boot_like_finders
+    @pg.exec(<<~SQL).clear
+      SET search_path = #{@schema};
+      CREATE TABLE users (
+        id serial PRIMARY KEY, username text NOT NULL, ip_address inet, registration_ip_address inet,
+        created_at timestamp(6) NOT NULL DEFAULT now(), updated_at timestamp(6) NOT NULL DEFAULT now()
+      );
+      CREATE TABLE reviewables (
+        id bigserial PRIMARY KEY, type text NOT NULL, status integer NOT NULL DEFAULT 0, payload json,
+        created_by_id integer NOT NULL, version integer NOT NULL DEFAULT 0,
+        created_at timestamp(6) NOT NULL DEFAULT now(), updated_at timestamp(6) NOT NULL DEFAULT now()
+      );
+      CREATE TABLE chat_messages (
+        id bigserial PRIMARY KEY, user_id integer NOT NULL, message text, blocks jsonb,
+        created_at timestamp(6) NOT NULL DEFAULT now(), updated_at timestamp(6) NOT NULL DEFAULT now()
+      );
+      INSERT INTO users (username, ip_address, registration_ip_address) VALUES
+        ('sam', '192.168.1.5/24', '2001:db8::1'), ('bot', NULL, '::ffff:10.0.0.1/120');
+      INSERT INTO reviewables (type, payload, created_by_id) VALUES
+        ('ReviewableUser', '{"username": "sam", "scrubbed_by": null, "flags": [true, 1.50]}', 1),
+        ('ReviewableQueuedPost', '"raw text"', 2), ('ReviewableQueuedPost', 'null', 2), ('ReviewableUser', NULL, 1);
+      INSERT INTO chat_messages (user_id, message, blocks) VALUES
+        (1, 'hi', '[{"type": "actions", "elements": [{"type": "button", "text": "ok"}]}]'),
+        (1, 'plain', NULL), (2, 'json null', 'null');
+      RESET search_path;
+    SQL
+    # Loaded before qsql prepares hydration at boot, as eager loading would.
+    File.write(File.join(@root, "config/initializers/discourse_models.rb"), <<~RUBY)
+      class User < ActiveRecord::Base
+        has_many :chat_messages, class_name: "ChatMessage"
+      end
+      class ChatMessage < ActiveRecord::Base
+        belongs_to :user
+      end
+      class Reviewable < ActiveRecord::Base
+        enum :status, { pending: 0, approved: 1 }
+        belongs_to :created_by, class_name: "User"
+      end
+      class ReviewableUser < Reviewable; end
+      class ReviewableQueuedPost < Reviewable; end
+    RUBY
+    File.write(File.join(@root, "app/queries/discourse_queries.rb"), <<~RUBY)
+      module DiscourseQueries
+        extend Qsql::Queries
+
+        Messages = many("SELECT * FROM chat_messages WHERE user_id = ANY(:user_ids) ORDER BY id")
+        Users = many("SELECT id AS user_id, username, ip_address, registration_ip_address, created_at, updated_at " \\
+                     "FROM users WHERE id = ANY(:ids) ORDER BY id")
+        Users.has_many(:chat_messages, Messages, key: :user_id, foreign_key: :user_id)
+        UserRecords = Qsql::Rails.hydrate(Users.with(:chat_messages), "User", columns: { id: :user_id })
+        Reviewables = many("SELECT * FROM reviewables ORDER BY id")
+        ReviewableRecords = Qsql::Rails.hydrate(Reviewables, "Reviewable")
+        Pending = many("SELECT * FROM reviewables WHERE status = 0").index_by(:id)
+        PendingRecords = Qsql::Rails.project(Pending, "Reviewable")
+        OneMessage = one("SELECT * FROM chat_messages WHERE id = :id")
+      end
+    RUBY
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
+      canonical = ->(value) do
+        case value
+        when IPAddr then [:ip, value.family, value.to_s, value.prefix]
+        when Array then value.map { |item| canonical.(item) }
+        when Hash then value.map { |key, item| [key, canonical.(item)] }
+        else [value.class, value]
+        end
+      end
+      assert DiscourseQueries::UserRecords.prepared?
+      assert DiscourseQueries::ReviewableRecords.prepared?
+      assert DiscourseQueries::PendingRecords.prepared?
+      pool = User.connection_pool
+      refute pool.active_connection?
+      sql = []
+      users, reviewables, pending, message = ActiveSupport::Notifications.subscribed(->(*, payload) { sql << payload[:sql] }, "sql.active_record") do
+        pool.define_singleton_method(:checkout) { |*| raise "hydration checked out a Rails connection" }
+        Qsql.with do |db|
+          [DiscourseQueries::UserRecords.call(db, ids: [1, 2]), DiscourseQueries::ReviewableRecords.call(db),
+           DiscourseQueries::PendingRecords.transform_values!(DiscourseQueries::Pending.call(db)),
+           Qsql::Rails.instantiate(ChatMessage, DiscourseQueries::OneMessage.call(db, id: 3))]
+        end
+      ensure
+        pool.singleton_class.remove_method(:checkout)
+      end
+      assert_empty sql
+
+      assert_equal canonical.(User.order(:id).map(&:attributes)), canonical.(users.map(&:attributes))
+      assert_equal canonical.(ChatMessage.where(user_id: 1).order(:id).map(&:attributes)), canonical.(users.first.chat_messages.map(&:attributes))
+      assert_equal canonical.(Reviewable.order(:id).map(&:attributes)), canonical.(reviewables.map(&:attributes))
+      assert_equal %w[ReviewableUser ReviewableQueuedPost ReviewableQueuedPost ReviewableUser], reviewables.map { |record| record.class.name }
+      assert_equal canonical.(Reviewable.order(:id).to_h { |record| [record.id, record.attributes] }), canonical.(pending.transform_values(&:attributes))
+      assert_equal canonical.(ChatMessage.find(3).attributes), canonical.(message.attributes)
+      assert_equal ["192.168.1.0", 24, "::ffff:10.0.0.0", 120], [users[0].ip_address.to_s, users[0].ip_address.prefix,
+                                                                  users[1].registration_ip_address.to_s, users[1].registration_ip_address.prefix]
+      assert_equal ["raw text", "null", nil], [reviewables[1].payload, reviewables[2].payload_before_type_cast, reviewables[3].payload_before_type_cast]
+      assert_equal "null", message.blocks_before_type_cast
+      refute (users + reviewables + pending.values + users.first.chat_messages).any?(&:changed?)
+
+      reviewables.first.payload["scrubbed_by"] = "admin"
+      users.first.chat_messages.first.blocks.first["elements"] << { "type" => "button", "text" => "more" }
+      users.first.registration_ip_address = "2001:db8::/32"
+      assert_equal %w[payload], reviewables.first.changed
+      assert_equal %w[blocks], users.first.chat_messages.first.changed
+      assert_equal %w[registration_ip_address], users.first.changed
+      [reviewables.first, users.first.chat_messages.first, users.first].each(&:save!)
+      assert_equal "admin", Reviewable.find(1).payload["scrubbed_by"]
+      assert_equal 2, ChatMessage.find(1).blocks.first["elements"].size
+      assert_equal ["2001:db8::", 32], User.find(1).registration_ip_address.then { |ip| [ip.to_s, ip.prefix] }
     RUBY
   end
 
@@ -2336,7 +2452,8 @@ class QsqlRailsTest < Minitest::Test
         created_pg = pg
         orig_status = pg.method(:parameter_status)
         pg.define_singleton_method(:parameter_status) do |name|
-          return nil if name == "search_path"
+          # Simulate direct PostgreSQL here, even if the suite itself runs via PgBouncer.
+          return nil if %w[search_path pgbouncer.version pgbouncer.pool_mode].include?(name)
           orig_status.call(name)
         end
         if spoof_mismatch

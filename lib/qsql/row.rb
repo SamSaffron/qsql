@@ -3,6 +3,11 @@
 module Qsql
   # Base of every generated row class. Rows are plain objects: one ivar and one reader per column.
   class Row
+    # json and jsonb. pg decodes both JSON null and SQL NULL to nil.
+    JSON_OIDS = [114, 3802].freeze
+    JSON_TYPES = %w[json jsonb].freeze
+    private_constant :JSON_OIDS, :JSON_TYPES
+
     # These indexes are per generated class, never per decoded row. OIDs describe
     # the compilation database; only column_types can be compared across shards.
     def self.column_names = @column_names
@@ -43,6 +48,26 @@ module Qsql
     end
     private_class_method :validate_shape
 
+    # Ruby that decodes tuple +t+ into a new row assigned to +target+ (row or rows[i]).
+    # pg decodes JSON null and SQL NULL to nil. Only for a nil json/jsonb value, ask
+    # libpq which it was and record a JSON null on the row by column index. Readers
+    # are unchanged; classes without json columns get the plain constructor call.
+    def self.new_row(count, json, t, target, indent = "")
+      args = Array.new(count) { |i| json.include?(i) ? "(j#{i} = result.getvalue(#{t}, #{i}))" : "result.getvalue(#{t}, #{i})" }
+      return "#{target} = new(#{args.join(', ')})" if json.empty?
+
+      marks = json.map { |i| "row.__send__(:qsql_json_null!, #{i}) if j#{i}.nil? && !result.getisnull(#{t}, #{i})" }
+      ["row = new(#{args.join(', ')})", *marks, *("#{target} = row" unless target == "row")].join("\n#{indent}")
+    end
+    private_class_method :new_row
+
+    def self.load_one_source(count, json, indent = "")
+      return "new(#{Array.new(count) { |i| "result.getvalue(0, #{i})" }.join(', ')}) unless result.ntuples.zero?" if json.empty?
+
+      ["return if result.ntuples.zero?", new_row(count, json, "0", "row", indent), "row"].join("\n#{indent}")
+    end
+    private_class_method :load_one_source
+
     # Human-readable representation of a row class for `qsql show` only (never evaluated).
     def self.source(query, columns)
       names, assoc_names, keyed_mode, keyed_column = validate_shape(query, columns)
@@ -51,7 +76,7 @@ module Qsql
         "  # #{names[i].ljust(width)}  #{c.type}#{', nullable' if c.nullable}"
       end
       locals = names.each_index.map { |i| "c#{i}" }
-      values = ->(row) { names.each_index.map { |i| "result.getvalue(#{row}, #{i})" }.join(", ") }
+      json = columns.each_index.select { |i| JSON_TYPES.include?(columns[i].type) }
       associations = assoc_names.flat_map do |name|
         message = "#{query.name}##{name} is not loaded; call it through .with(:#{name})"
         ["  attr_writer :#{name}",
@@ -75,24 +100,24 @@ module Qsql
             rows = Array.new(count)
             i = 0
             while i < count
-              rows[i] = new(#{values.('i')})
+              #{new_row(names.size, json, 'i', 'rows[i]', '      ')}
               i += 1
             end
             rows
           end
 
           def self.load_one(result)
-            new(#{values.('0')}) unless result.ntuples.zero?
+            #{load_one_source(names.size, json, '    ')}
           end
 
-        #{keyed_source(query, keyed_mode, keyed_column, values)}
+        #{keyed_source(query, keyed_mode, keyed_column, names.size, json)}
         #{[*associations, "  def to_h = { #{names.map { |n| "#{n}: @#{n}" }.join(', ')} }"].join("\n")}
           def deconstruct_keys(_) = to_h
         end
       RUBY
     end
 
-    def self.keyed_source(query, mode, column, values)
+    def self.keyed_source(query, mode, column, size, json)
       return unless mode
       key = "row.#{column}"
       put = mode == :index ? "rows[#{key}] = row" : "(rows[#{key}] ||= []) << row"
@@ -107,7 +132,7 @@ module Qsql
           count = result.ntuples
           i = 0
           while i < count
-            row = new(#{values.('i')})
+            #{new_row(size, json, 'i', 'row', '    ')}
             #{put}
             i += 1
           end
@@ -132,7 +157,7 @@ module Qsql
       row_class.attr_writer(*assoc_names.map(&:to_sym)) unless assoc_names.empty?
 
       locals = names.each_index.map { |i| "c#{i}" }
-      values = ->(row) { names.each_index.map { |i| "result.getvalue(#{row}, #{i})" }.join(", ") }
+      json = oids.each_index.select { |i| JSON_OIDS.include?(oids[i]) }
       keyed_method = if keyed_mode
         put = keyed_mode == :index ? "rows[row.#{keyed_column}] = row" : "(rows[row.#{keyed_column}] ||= []) << row"
         check = keyed_mode == :index ? "raise_duplicate_key(:#{keyed_column}, count, rows.size) if rows.size != count" : ""
@@ -142,7 +167,7 @@ module Qsql
             count = result.ntuples
             i = 0
             while i < count
-              row = new(#{values.('i')})
+              #{new_row(names.size, json, 'i', 'row')}
               #{put}
               i += 1
             end
@@ -165,14 +190,14 @@ module Qsql
           rows = Array.new(count)
           i = 0
           while i < count
-            rows[i] = new(#{values.('i')})
+            #{new_row(names.size, json, 'i', 'rows[i]')}
             i += 1
           end
           rows
         end
 
         def self.load_one(result)
-          new(#{values.('0')}) unless result.ntuples.zero?
+          #{load_one_source(names.size, json)}
         end
 
         #{keyed_method}
@@ -187,6 +212,16 @@ module Qsql
     def deconstruct_keys(_) = to_h
 
     private
+
+    # Generated loaders call this only for a json/jsonb value that is JSON null, not SQL NULL.
+    # Column and association ivars are lowercase identifiers; the capital letter keeps
+    # this bitmask (by column index) from ever sharing an ivar with a selected column.
+    def qsql_json_null!(index)
+      @QsqlJsonNulls = (@QsqlJsonNulls || 0) | (1 << index)
+    end
+
+    # Qsql::Rails passes JSON null to Active Record as "null", as a finder would.
+    def qsql_json_null?(index) = @QsqlJsonNulls ? @QsqlJsonNulls[index] == 1 : false
 
     def method_missing(name, *args, &block)
       type = self.class

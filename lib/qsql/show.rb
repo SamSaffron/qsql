@@ -50,6 +50,15 @@ module Qsql
     end
     private_class_method :inspect_target
 
+    def self.subqueries(statement)
+      imports = statement.query.subqueries_for(statement.parts)
+      return if imports.empty?
+
+      imports.map do |ref|
+        { name: ref.name, statement: ref.statement.label, location: ref.statement.query.location, binds: ref.binds }
+      end
+    end
+
     def self.inspect_statement(db, statement)
       return inspect_sql_only_statement(statement) unless db
 
@@ -59,6 +68,7 @@ module Qsql
         status: result.status.to_s,
         query: query_name(statement),
         parts: statement.parts,
+        subqueries: subqueries(statement),
         binds: result.params&.each_with_index&.map { |p, i| { name: p.name, position: i + 1 } },
         row_source: (statement.query.row_source unless result.status == :fail)
       ).compact
@@ -77,6 +87,7 @@ module Qsql
         status: err ? "fail" : "ok",
         query: query_name(statement),
         parts: statement.parts.map(&:to_s),
+        subqueries: subqueries(statement),
         location: query.location,
         arity: query.arity.to_s,
         plan: statement.custom_plan? ? "custom" : "prepared",

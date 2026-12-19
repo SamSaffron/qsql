@@ -136,4 +136,116 @@ class ScanTest < Minitest::Test
     assert_match(/:5\z/, err.location)
     assert_match(/already declared at .*host0.rb:4/, err.message)
   end
+
+  def test_subqueries_import_earlier_local_or_absolute_scanned_queries_in_any_file_order
+    before = Qsql.queries
+    reader = <<~'RUBY'
+      raise "never run"
+      module App
+        module SQL
+          extend ::Qsql::Queries
+          Visible = column('SELECT id FROM tags WHERE viewer = :viewer /*extra*/')
+          Visible.optional :extra, 'AND extra = :val'
+          subquery :visible_ids, Visible
+          subquery :second, Visible.variant(:extra), binds: { viewer: :owner }
+          subquery :again, ::App::SQL::Visible
+          subquery(:unread, ::Feed::Host::SQL::Unread.variant(:mine), binds: { user_id: :owner })
+          Search = many('SELECT id FROM tags WHERE id IN ({visible_ids}) AND id IN {second} /*more*/')
+          Search.optional :more, 'AND id IN ({again}) AND id IN {unread}'
+        end
+      end
+    RUBY
+    feed = <<~'RUBY'
+      module Feed
+        class Host < MissingParent
+          module SQL
+            extend ::Qsql::Queries
+            Unread = column('SELECT topic_id FROM unread /*mine*/')
+            Unread.optional :mine, 'WHERE user_id = :user_id'
+          end
+        end
+      end
+    RUBY
+    [[reader, feed], [feed, reader]].each do |sources|
+      queries, errors = scan(*sources)
+      assert_empty errors
+      local = %w[App::SQL::Visible App::SQL::Search]
+      assert_equal sources.first.equal?(reader) ? [*local, "Feed::Host::SQL::Unread"] : ["Feed::Host::SQL::Unread", *local], queries.map(&:name)
+      search = queries.find { |query| query.name == "App::SQL::Search" }
+      imports = search.subqueries_for([:more]).map { |ref| [ref.name, ref.statement.label, ref.binds] }
+      assert_equal [["visible_ids", "App::SQL::Visible", { viewer: :viewer }], ["second", "App::SQL::Visible[extra]", { viewer: :owner, val: :val }],
+                    ["again", "App::SQL::Visible", { viewer: :viewer }], ["unread", "Feed::Host::SQL::Unread[mine]", { user_id: :owner }]], imports
+      assert_equal imports.first(2), search.subqueries_for([]).map { |ref| [ref.name, ref.statement.label, ref.binds] }
+      assert_includes search.sql_for([]), "AND id IN (SELECT id FROM tags WHERE viewer = :owner AND extra = :val)"
+      assert_includes search.sql_for([:more]), "AND id IN (SELECT topic_id FROM unread WHERE user_id = :owner)"
+    end
+    refute Object.const_defined?(:App, false)
+    refute Object.const_defined?(:Feed, false)
+    assert_equal before, Qsql.queries
+  end
+
+  def test_subqueries_reject_dynamic_ambiguous_unknown_or_unsafe_imports
+    prefix = "module SQL\n extend Qsql::Queries\n Rows = many('SELECT :id::int AS id /*p*/'); Rows.optional(:p, 'AND TRUE'); Writes = exec('DELETE FROM t')\n"
+    [
+      'subquery name, Rows', 'subquery "rows", Rows', 'subquery :"r#{x}", Rows', 'subquery :r', 'subquery(*args)', 'subquery :r, *sources',
+      'subquery :r, Rows, :p', 'subquery :r, Rows, &blk', 'subquery(:r, Rows) {}', 'self.subquery :r, Rows', 'SQL.subquery :r, Rows',
+      'subquery :r, Rows if flag', 'subquery :r, rows', 'subquery :r, helper(Rows)', 'subquery :r, (flag ? Rows : Rows)',
+      # Only .variant itself, with literal declared parts.
+      'subquery :r, Rows.variant(*parts)', 'subquery :r, Rows.variant(part)', 'subquery :r, Rows.variant("p")', 'subquery :r, Rows.variant(:"#{x}")',
+      'subquery :r, Rows.variant(:p).variant(:p)', 'subquery :r, Rows&.variant(:p)', 'subquery :r, Rows::variant(:p)', 'subquery :r, Rows.variant(:p) {}',
+      'subquery :r, Rows.variant(:p, &blk)', 'subquery :r, Rows.send(:variant, :p)', 'subquery :r, Rows.public_send(:variant, :p)',
+      'subquery :r, Rows.with', 'subquery :r, Rows.build', 'subquery :r, variant(:p)', 'subquery :r, Rows.variant(:system)', 'subquery :r, Rows.variant(:p, :q)',
+      # Only an earlier query in this module or an absolute query declared by a scanned module.
+      'subquery :r, Later', 'subquery :r, ::SQL::Later', 'subquery :r, self::Later', 'subquery :r, Missing', 'subquery :r, SQL::Rows',
+      'subquery :r, ::Rows', 'subquery :r, ::Missing::Rows', 'subquery :r, ::SQL::Rows::Inner', 'subquery :r, rows::Rows', 'subquery :r, Writes',
+      # Literal, unique and valid bind renames and names.
+      'subquery :r, Rows, binds: opts', 'subquery(:r, Rows, binds:)', 'subquery :r, Rows, binds: { id: owner }', 'subquery :r, Rows, binds: { "id" => :owner }',
+      'subquery :r, Rows, binds: { id: "owner" }', 'subquery :r, Rows, binds: { id: :a, id: :b }', 'subquery :r, Rows, binds: { **more }',
+      'subquery :r, Rows, **opts', 'subquery :r, Rows, other: {}', 'subquery :r, Rows, { binds: {} }', 'subquery :r, Rows, binds: {}, other: 1',
+      'subquery :r, Rows, binds: { missing: :owner }', 'subquery :r, Rows, binds: { id: :"x) OR (TRUE" }', 'subquery :r, Rows, binds: { id: :class }',
+      'subquery :"x*/", Rows', 'subquery :r, Rows; subquery :r, Rows'
+    ].each do |statement|
+      assert_match(/:4\z/, failure("#{prefix} #{statement}\n Later = one('SELECT 1')\nend").location, statement)
+    end
+    assert_empty scan("#{prefix} subquery :r, Rows, binds: {}\n subquery :s, self::Rows.variant\nend").last
+    %w[optional(:late,'x') custom_plan].each do |call|
+      err = failure("#{prefix} subquery :r, Rows\n Rows.#{call}\nend")
+      assert_match(/:5\z/, err.location)
+      assert_match(/already used as a subquery/, err.message)
+    end
+  end
+
+  def chain(size)
+    Array.new(size) do |i|
+      import = " subquery :n, ::Chain#{i + 1}::Q\n" if i + 1 < size
+      "module Chain#{i}\n extend ::Qsql::Queries\n Q = column('SELECT 1 AS id')\n#{import}end"
+    end
+  end
+
+  def test_subquery_cycles_long_chains_patches_and_reopened_targets_fail_closed
+    mod = ->(name, import) { "module #{name}\n extend ::Qsql::Queries\n Q = column('SELECT 1 AS id')\n subquery :i, #{import}\nend" }
+    a, b, c = mod.("A", "::B::Q"), mod.("B", "::C::Q"), mod.("C", "::A::Q")
+    assert_match(/cyclic subquery imports: A -> B -> C -> A\z/, failure(a, b, c).message)
+    assert_match(/cyclic subquery imports: C -> A -> B -> C\z/, failure(c, b, a).message)
+    assert_match(/cyclic subquery imports: A -> B -> A\z/, failure(a, mod.("B", "::A::Q")).message)
+    assert_empty scan(a, b, c).first
+    assert_empty scan(mod.("A", "::A::Q")).last
+
+    # The limit is on the chain, so input order cannot change the outcome or overflow the stack.
+    assert_empty scan(*chain(64)).last
+    assert_empty scan(*chain(64).reverse).last
+    [chain(65), chain(65).reverse, chain(300)].each do |sources|
+      assert_match(/chain through more than 64 modules/, failure(*sources).message)
+    end
+
+    feed = "module Feed\n extend ::Qsql::Queries\n Unread = column('SELECT 1 AS id')\nend"
+    reader = "module Reader\n extend ::Qsql::Queries\n subquery :unread, ::Feed::Unread\n Rows = column('SELECT id FROM ({unread}) s')\nend"
+    assert_empty scan(reader, feed).last
+    ["Feed::Unread.optional(:x, 'AND FALSE')", "Feed::Unread.custom_plan", "module Feed; end", "::Feed.subquery(:copy, ::Feed::Unread)",
+     "module Other; Feed.subquery :copy, Reader::Rows; end", "Feed::Unread = nil", feed,
+     "module Plain; Unread = 1; end; module Feed2; extend ::Qsql::Queries; subquery :p, ::Plain::Unread; end"].each do |extra|
+      failure(feed, reader, extra)
+      failure(extra, reader, feed)
+    end
+  end
 end

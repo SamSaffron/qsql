@@ -90,6 +90,44 @@ class ScanCliTest < QsqlTest
     Object.send(:remove_const, :ScanParity) if Object.const_defined?(:ScanParity, false)
   end
 
+  def test_subquery_imports_across_files_match_runtime_declarations_in_any_order
+    before = Qsql.queries
+    Dir.mktmpdir do |dir|
+      feed, reader = File.join(dir, "a_feed.rb"), File.join(dir, "b_reader.rb")
+      File.write(feed, <<~'RUBY')
+        module ScanImportFeed
+          extend ::Qsql::Queries
+          Visible = column("SELECT t.id FROM topics t WHERE t.visible AND t.id > :min /*mine*/")
+          Visible.optional :mine, "AND t.user_id = :viewer"
+        end
+      RUBY
+      File.write(reader, <<~'RUBY')
+        module ScanImportReader
+          extend ::Qsql::Queries
+          subquery :visible, ::ScanImportFeed::Visible.variant(:mine), binds: { viewer: :owner }
+          Count = value("SELECT COUNT(*) AS n FROM topics WHERE id IN ({visible}) /*others*/")
+          Count.optional :others, "AND user_id <> :owner"
+        end
+      RUBY
+      scanned = json(0, "check", "--scan", "--strict", "--static-sql", dir)
+      assert_equal %w[ScanImportFeed::Visible ScanImportFeed::Visible[mine] ScanImportReader::Count ScanImportReader::Count[others]],
+                   scanned.map { |r| r["name"] }
+      assert_equal scanned.sort_by { |r| r["name"] }, json(0, "check", "--scan", "--strict", reader, feed).sort_by { |r| r["name"] }
+      shown = json(0, "show", "--scan", "--sql-only", "ScanImportReader::Count[others]", reader, feed)
+      assert_equal [{ "name" => "visible", "statement" => "ScanImportFeed::Visible[mine]", "location" => scanned[0]["location"],
+                      "binds" => { "min" => "min", "viewer" => "owner" } }], shown["subqueries"]
+      assert_equal scanned, json(0, "check", "--strict", dir)
+      assert_equal json(0, "list", dir), json(0, "list", "--scan", dir)
+      scanned.each do |r|
+        args = ["show", "--sql-only", r["name"], dir]
+        assert_equal json(0, *args), json(0, "--scan", *args)
+      end
+    end
+  ensure
+    Qsql.replace_queries(before)
+    %i[ScanImportFeed ScanImportReader].each { |name| Object.send(:remove_const, name) if Object.const_defined?(name, false) }
+  end
+
   def test_scan_errors_discard_all_declarations_before_connecting
     Dir.mktmpdir do |dir|
       good = File.join(dir, "a.rb")

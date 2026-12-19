@@ -66,7 +66,18 @@ The owner defaults to `ActiveRecord::Base`. This joins its existing transaction;
 
 ## Use typed rows as Rails records
 
-Use `Qsql::Rails.instantiate(Model, row, columns: { id: :row_id })` when a single checked read must feed a model operation such as `update!`. Select every model column, including all primary keys, the lock version, and the STI column when present, with original database types. Explicit aliases map model names to row readers; extra query columns are ignored. Missing or incompatible columns, or `NULL` in a required field, raise before instantiation. This checks shape, **not** row provenance or authorization. Keep the normal Rails finder for unsupported types such as JSON/JSONB.
+Use `Qsql::Rails.instantiate(Model, row, columns: { id: :row_id })` when a single checked read must feed a model operation such as `update!`. Select every model column, including all primary keys, the lock version, and the STI column when present, with original database types. Explicit aliases map model names to row readers; extra query columns are ignored. Missing or incompatible columns, or `NULL` in a required field, raise before instantiation. This checks shape, **not** row provenance or authorization. Supported column types are boolean, date, timestamps, numeric, float, integer, string/text, uuid, PostgreSQL enums, `json`, `jsonb`, `inet`, and arrays of boolean, integer, string/text and `inet`. Keep the normal Rails finder for other types.
+
+### JSON, JSONB and inet columns
+
+These columns hydrate only with Active Record's own attribute type; a custom, serialized, encrypted or normalized attribute on the model or a loaded STI subclass raises at `prepare!` (or `instantiate`). Rails receives raw values as from a finder and parses them itself: JSON as JSON text, and addresses as PostgreSQL's inet text. In-place edits such as `record.payload["k"] = v` or `record.ips << ip` are dirty-tracked and saved, and records never share mutable values with the qsql row. Rails applies `ActiveSupport.parse_json_times` as it would for a finder.
+
+- Rows read both SQL `NULL` and JSON `null` as `nil`. qsql records which nils were JSON `null`, so Rails gets the finder's raw `"null"`. A `NOT NULL` JSON column still rejects SQL `NULL`, such as from an outer join or `NULL::jsonb`.
+- JSON `*_before_type_cast` is equivalent compact JSON, not PostgreSQL's text. For inet it is PostgreSQL's text, without non-default `inet[]` bounds and without host bits beyond the prefix: as with Rails' own cast, a decoded inet has none (`192.168.1.5/24` reads as `192.168.1.0/24`).
+- JSON numbers and booleans pass through. A non-finite number inside a `json` array or object (such as `[1e400]`) can't become JSON text and raises `ArgumentError`; read such rows with a finder.
+- `cidr`, `json[]`, `jsonb[]` and domains are not supported. The row still has to decode with your `pg` gem. For IPv4-mapped IPv6 addresses such as `::ffff:1.2.3.4`, use a recent `pg` (tested with 1.7.1; 1.6.3 can fail before hydration).
+
+Each value costs one `JSON.generate` (objects, arrays and strings) or one short address string. Rows decode these columns eagerly and Rails parses its own copy again on first read, so a finder that reads few of them can be cheaper. Other column types use the same code as before.
 
 ### Hydrate a query and its associations
 
@@ -104,6 +115,6 @@ Hydration and projection run normal persisted-record instantiation (including ST
 
 Boot and the checker discover `app/queries/**/*.rb`; set `config.qsql.query_globs` in `config/application.rb` to change it. Use Zeitwerk naming in reloadable paths. Query files should depend only on qsql and load without the app. `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` skips connection-dependent boot work for tasks such as asset precompilation. Boot still validates declared direct write grants.
 
-If existing serializer code uses Active Record's `instantiate` on JSON or partial attributes, `config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]` preloads schema and primary keys at boot/reload using temporary leases from those models' current pools. Use concrete model names. This does not load rows, add JSON hydration to qsql, or switch roles and shards. `skip_boot` suppresses it; `qsql:check` does not load models.
+If existing serializer code uses Active Record's `instantiate` on JSON or partial attributes, `config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]` preloads schema and primary keys at boot/reload using temporary leases from those models' current pools. Use concrete model names. This does not load rows, check or convert attributes, or switch roles and shards. `skip_boot` suppresses it; `qsql:check` does not load models.
 
 [Checking without app boot and Rails SQL notifications](operations.md) · [Standalone/direct transaction patterns](queries.md#writes-and-transactions)

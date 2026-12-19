@@ -21,7 +21,9 @@ module Qsql
       non_static: "Non-literal SQL in qsql %s; --static-sql rejects constants, variables and helper calls. " \
                   "Use named binds (e.g. :id) for values, fragments ({name}) or .variant(...) for structure",
       dynamic: "Dynamic string construction in qsql %s SQL; use named binds (e.g. :id) for values, " \
-               "fragments ({name}) for shared SQL, or static optional parts selected with .variant(...) for SQL structure"
+               "fragments ({name}) for shared SQL, or static optional parts selected with .variant(...) for SQL structure",
+      subquery: "Non-literal import in qsql %s; --static-sql accepts only a literal name, a query constant or " \
+                "Query.variant(:part, ...) with literal symbols, and binds: { from: :to } with literal symbols"
     }.freeze
     private_constant :CONSTRUCTORS, :RETURNS_QUERY, :SUBST_METHODS, :SAFE_UNARY, :MESSAGES
 
@@ -235,6 +237,7 @@ module Qsql
           if call.name == :optional && query?(call.receiver) then lint_declaration(call, arity: 2)
           elsif CONSTRUCTORS.include?(call.name) && qsql_receiver?(call) then lint_declaration(call, arity: 1)
           elsif call.name == :fragment && qsql_receiver?(call) then lint_declaration(call, arity: 2)
+          elsif call.name == :subquery && qsql_receiver?(call) then lint_subquery(call)
           end
         end
         super
@@ -316,6 +319,42 @@ module Qsql
       end
 
       def flag_non_static(loc, method) = (@findings << [loc, :non_static, method] if @static_sql)
+
+      # An import names a declared query rather than SQL. Report Ruby string
+      # building in any argument; --static-sql also requires the literal form.
+      def lint_subquery(call)
+        args = call.arguments.arguments
+        found = false
+        args.each do |arg|
+          next unless (finding = classify(arg).first)
+
+          @findings << [*finding, :subquery]
+          found = true
+        end
+        return if found || !@static_sql
+
+        name, source, binds, *rest = args
+        bad = if !source || !rest.empty? || (binds && !(Prism::KeywordHashNode === binds)) then call.arguments
+              elsif !(Prism::SymbolNode === name || Prism::StringNode === name) then name
+              elsif !static_source?(source) then source
+              elsif binds && !static_renames?(binds) then binds
+              end
+        @findings << [bad.location, :subquery, :subquery] if bad
+      end
+
+      def static_source?(node)
+        node = unwrap(node)
+        if Prism::CallNode === node && node.name == :variant && !node.block && (node.arguments&.arguments || []).all?(Prism::SymbolNode)
+          node = unwrap(node.receiver)
+        end
+        (Prism::ConstantReadNode === node || Prism::ConstantPathNode === node) && !raw_const(node, scope.ns).nil?
+      end
+
+      def static_renames?(node)
+        binds = node.elements.first if node.elements.size == 1
+        Prism::AssocNode === binds && Prism::SymbolNode === binds.key && binds.key.unescaped == "binds" && Prism::HashNode === binds.value &&
+          binds.value.elements.all? { |pair| Prism::AssocNode === pair && Prism::SymbolNode === pair.key && Prism::SymbolNode === pair.value }
+      end
 
       def lint_sql(method, sql)
         node = unwrap(sql)

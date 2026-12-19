@@ -43,14 +43,16 @@ module Qsql
       result = Result.new("(unnamed)", query.location, :ok, nil, nil, query.arity, statement.custom_plan? ? "custom" : "prepared")
       result.name = statement.label
       explain_offset = 0
-      verify_signature!(db, statement)
+      checking = statement
+      verify_signature!(db, statement) { |source| checking = source }
       result.keyed, result.skip_if_empty = query.keyed, query.empty_bind
       result.params, result.columns, result.sql = statement.params, statement.columns, statement.sql
       result.writes = statement.write_reason
       # Associations and load plans are checked with the statement they hang off.
       if dependencies
         query.associations.each_value do |association|
-          verify_signature!(db, association.child)
+          verify_signature!(db, association.child) { |source| checking = source }
+          checking = statement
           LOCK.synchronize { association.compile!(statement) }
         end
         statement.plans.each { |plan| plan.compile!(db) }
@@ -66,18 +68,23 @@ module Qsql
       explain_offset = 0
       result.planned = true
       result.cost = plan["Total Cost"]
+      if (warning = shadow_warning(statement))
+        result.status, result.message = :warn, warning
+      end
       # A custom_plan query is planned with real values on each call, so its generic plan says little.
       return result if statement.custom_plan?
       scans = seq_scans(plan).uniq.map { |table| [table.last, table_rows(db, table)] }.select { |_, rows| rows >= seq_scan_rows }
       unless scans.empty?
         result.status = :warn
-        result.message = "seq scan on #{scans.map { |table, rows| "#{table} (~#{rows} rows)" }.join(', ')}"
+        message = "seq scan on #{scans.map { |table, rows| "#{table} (~#{rows} rows)" }.join(', ')}"
+        result.message = [result.message, message].compact.join("; ")
       end
       result
     rescue PG::Error => e
       offset = explain_offset.nonzero? || e.instance_variable_get(:@qsql_sql_offset).to_i
-      result.status, result.message = :fail, explain(statement.sql, e, offset:)
-      result.sql = statement.sql
+      result.status, result.message = :fail, explain(checking.sql, e, offset:)
+      result.message = "#{checking.label} (#{checking.query.location}): #{result.message}" unless checking.equal?(statement)
+      result.sql = checking.sql
       result.sqlstate = e.result&.error_field(PG::Result::PG_DIAG_SQLSTATE)
       result
     rescue SchemaMismatch => e
@@ -90,7 +97,13 @@ module Qsql
 
     # Verify the process-wide compiled signatures on the audit connection. A cold compile
     # can lend us its Describe result even if another thread installed the signatures.
-    def self.verify_signature!(db, statement)
+    def self.verify_signature!(db, statement, seen = {}, &checking)
+      return if seen[statement]
+      seen[statement] = true
+      statement.query.subqueries_for(statement.parts).each do |ref|
+        verify_signature!(db, ref.statement, seen, &checking)
+      end
+      checking&.call(statement)
       statement.compile!(db) do |fresh|
         return verify_described_signature!(db, statement, fresh)
       end
@@ -148,6 +161,30 @@ module Qsql
     rescue DefinitionError
       false
     end
+
+    # A WITH in the consumer can silently change what a permission query reads.
+    # Look for simple unquoted names, not general SQL scope resolution. Exclude
+    # references to a source's own CTEs, which are also in the expanded text.
+    CTE_NAME = /(?:\bwith\s+(?:recursive\s+)?|,\s*)([a-z_][\w$]*)\s*(?:\([^()]*\)\s*)?as\s*(?:(?:not\s+)?materialized\s*)?\(/
+    RELATION = /\b(?:from|join|table)\s+([a-z_][\w$]*+)(?!\s*[.(])/
+    private_constant :CTE_NAME, :RELATION
+
+    def self.shadow_warning(statement)
+      imports = statement.query.subqueries_for(statement.parts)
+      return if imports.empty?
+      code = SQL.code(statement.sql).downcase(:ascii)
+      return unless code.match?(/\bwith\b/)
+      ctes = code.scan(CTE_NAME).flatten
+      return if ctes.empty?
+      warnings = imports.filter_map do |ref|
+        source = SQL.code(ref.sql).downcase(:ascii)
+        names = (source.scan(RELATION).flatten & ctes) - source.scan(CTE_NAME).flatten
+        next if names.empty?
+        "CTE may shadow #{names.join(', ')} in subquery {#{ref.name}}; rename the CTE or schema-qualify the table"
+      end
+      warnings.join("; ") unless warnings.empty?
+    end
+    private_class_method :shadow_warning
 
     def self.seq_scans(node)
       here = node["Node Type"] == "Seq Scan" ? [[node["Schema"], node["Relation Name"]]] : []

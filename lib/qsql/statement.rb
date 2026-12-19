@@ -174,6 +174,9 @@ module Qsql
 
       # A frontend waiting for a backend must not block compilation on a frontend that
       # already holds one. Cold callers may race on I/O; only one installs the compiled code.
+      # Describe imported reads independently but execute only the outer statement.
+      imports = @query.subqueries_for(@parts)
+      imports.each { |ref| ref.statement.compile!(db) }
       described = db.describe(sql)
       unless described.nparams == names.length
         fail!("PostgreSQL described #{described.nparams} parameters, expected #{names.length} for binds #{names.inspect}")
@@ -199,6 +202,7 @@ module Qsql
       columns = Schema.columns(db, self, described, sql)
       params = names.each_with_index.map { |name, i| Param.new(name, types.name(param_oids[i])) }
       param_signature = param_oids.map { |oid| db.result_types.identity(oid) }.freeze
+      imports.each { |ref| ref.check_binds!(self, params, param_signature) }
       LOCK.synchronize do
         next if compiled?
         @write_reason, @pg_name, @key = write_reason, pg_name, pg_name.to_sym
@@ -340,11 +344,12 @@ module Qsql
       @row_source ||= (@shape_statement && %i[many one].include?(@arity) ? Row.source(self, @shape_statement.columns) : nil)
     end
 
-    def initialize(owner, arity, sql, location)
+    def initialize(owner, arity, sql, location, imports = [])
       super(self, [])
       @owner = owner
       @arity = arity
       @template = sql.strip
+      @imports = imports.uniq.freeze
       @source_path = File.expand_path(location.absolute_path || location.path).freeze
       @location = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
       @optionals = {}
@@ -386,6 +391,7 @@ module Qsql
                 else
                   raise DefinitionError, "#{site}: optional part #{part.inspect} SQL must be a String or Hash"
                 end
+      imports = []
       @optionals[part] = patches.to_h do |marker, text|
         marker_sym = Statement.parse_identifier(marker, WORD_IDENTIFIER) or
           raise DefinitionError, "#{site}: marker name #{marker.inspect} must match /\\A\\w+\\z/"
@@ -393,8 +399,9 @@ module Qsql
           raise DefinitionError, "#{site}: optional part #{part.inspect} SQL for /*#{marker_sym}*/ must be a String"
         end
         SQL.marker?(@template, marker_sym) or raise DefinitionError, missing_marker_message(marker_sym)
-        [marker_sym, @owner.send(:expand, text, location, strip: true)]
+        [marker_sym, @owner.send(:expand, text, location, strip: true, imports:)]
       end
+      (@optional_imports ||= {})[part] = imports.uniq.freeze unless imports.empty?
       locations[part] = site
       @invocation_inputs = nil
       self
@@ -514,7 +521,15 @@ module Qsql
       @variants.values
     end
 
-    def sql_for(parts) = SQL.switch(@template, @optionals.values.flat_map(&:keys), replacements_for(parts))
+    def sql_for(parts)
+      limit = Subquery::MAX_BYTES unless subqueries_for(parts).empty?
+      SQL.switch(@template, @optionals.values.flat_map(&:keys), replacements_for(parts), limit)
+    end
+
+    def subqueries_for(parts)
+      return @imports unless @optional_imports && !parts.empty?
+      (@imports + parts.filter_map { |part| @optional_imports[part] }.flatten(1)).uniq.freeze
+    end
 
     # All variants share one row class and one result shape.
     def row_class_for(statement)
@@ -537,7 +552,7 @@ module Qsql
       @row_class ||= Row.build(self, statement.columns, @row_blocks, @shape, statement.signature.map(&:last))
     end
 
-    def seal! = @sealed = true
+    def seal!(reason = :compiled) = @sealed ||= reason
 
     private
 
@@ -620,6 +635,9 @@ module Qsql
     end
 
     def definable!
+      if @sealed == :subquery
+        raise DefinitionError, "#{name} is already used as a subquery; finish its declaration before importing it"
+      end
       raise DefinitionError, "#{name} is already compiled; declare everything before Qsql.boot!" if @sealed
     end
   end

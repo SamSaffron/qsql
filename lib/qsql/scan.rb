@@ -8,12 +8,16 @@ module Qsql
   # resolve host constants, invoke the registering constructors, or load files.
   class Scan
     MODES = %i[many one tuples column value exec].freeze
-    PATCHES = (MODES + %i[fragment optional custom_plan index_by group_by skip_if_empty row has_many
+    PATCHES = (MODES + %i[fragment subquery optional custom_plan index_by group_by skip_if_empty row has_many
                           class_eval module_eval class_exec module_exec const_set remove_const]).freeze
     Location = Struct.new(:path, :lineno) do
       alias absolute_path path
       def to_s = "#{path.delete_prefix("#{Dir.pwd}/")}:#{lineno}"
     end
+    # Extracted on first import, so references don't depend on input order.
+    # Depth counts the modules on its longest import chain.
+    Declaration = Struct.new(:name, :statements, :extension, :path, :queries, :depth)
+    MAX_IMPORT_DEPTH = 64
     # The label comes from syntax, not a constant on the anonymous owner.
     class ScannedQuery < Query
       attr_reader :name
@@ -25,15 +29,16 @@ module Qsql
 
       public :declare_optional
     end
-    private_constant :MODES, :PATCHES, :Location, :ScannedQuery
+    private_constant :MODES, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedQuery
 
     def self.read(files) = new.read(files)
 
     def read(files)
       @queries, @errors, @seen = {}, [], Set.new
-      @modules, @openings = {}, {}
+      @modules, @openings, @declarations, @active = {}, {}, [], []
       @patches, @relative_extensions = [], []
       files.each { |path| parse(path) }
+      @declarations.each { |declaration| declare(declaration) }
       @relative_extensions.each do |names, site|
         shadow = names.find { |name| @openings.key?(name) }
         error(site, "ambiguous Qsql::Queries (#{shadow} is defined); use ::Qsql::Queries") if shadow
@@ -43,7 +48,7 @@ module Qsql
         target = names.find { |name| @queries.key?(name) || @modules.key?(name) }
         error(site, "unsupported patch to #{target} outside its declaration module") if target
       end
-      [@errors.empty? ? @queries.values : [], @errors]
+      [@errors.empty? ? @declarations.flat_map { |declaration| declaration.queries.values } : [], @errors]
     end
 
     private
@@ -163,20 +168,30 @@ module Qsql
         if constant(declaration.arguments.arguments.first) == "Qsql::Queries"
           @relative_extensions << [nesting.map { |prefix| "#{prefix}::Qsql" }, location(declaration)]
         end
-        @modules[name] = site
-        return extract(name, statements, declaration)
+        @declarations << Declaration.new(name, statements, declaration, @path)
+        @modules[name] ||= @declarations.last
+        return
       end
       walk(body, nesting, direct) if body
     end
 
-    def extract(name, statements, declaration)
+    def declare(declaration)
+      return if declaration.queries
+
+      @active << declaration
+      path, @path, declaration.depth = @path, declaration.path, 1
+      extract(declaration.name, declaration.statements, declaration.extension, declaration.queries = {})
+      @path = path
+      @active.pop
+    end
+
+    def extract(name, statements, declaration, local)
       args = declaration.arguments.arguments
       unless statements.first.equal?(declaration) && declaration.name == :extend && !declaration.receiver && !declaration.block &&
              args.size == 1 && %w[Qsql::Queries ::Qsql::Queries].include?(constant(args.first))
         return error(location(declaration), "start #{name} with only extend Qsql::Queries")
       end
       owner = Module.new.extend(Queries)
-      local = {}
       statements.drop(1).each do |stmt|
         site = location(stmt)
         if Prism::ConstantWriteNode === stmt
@@ -189,9 +204,11 @@ module Qsql
           if (previous = @queries[label])
             raise DefinitionError, "duplicate query #{label} (previously declared at #{previous.location})"
           end
-          site = location(call)
-          sql = owner.send(:expand, literal(call.arguments.arguments.first), site)
-          local[stmt.name] = @queries[label] = ScannedQuery.new(label, owner, call.name, sql, site)
+          site, imports = location(call), []
+          sql = owner.send(:expand, literal(call.arguments.arguments.first), site, imports:)
+          local[stmt.name] = @queries[label] = ScannedQuery.new(label, owner, call.name, sql, site, imports)
+        elsif Prism::CallNode === stmt && stmt.name == :subquery && !stmt.receiver
+          owner.send(:declare_subquery, *subquery(stmt), site)
         elsif Prism::CallNode === stmt && Prism::ConstantReadNode === stmt.receiver && (query = local[stmt.receiver.name]) &&
               !stmt.block && stmt.call_operator_loc&.slice == "."
           args = stmt.arguments&.arguments || []
@@ -203,10 +220,63 @@ module Qsql
             raise DefinitionError, "expected .custom_plan or .optional(:part, literal SQL or marker hash)"
           end
         else
-          raise DefinitionError, "unsupported statement in #{name}; expected a query assignment or direct .optional/.custom_plan on a preceding query"
+          raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, subquery " \
+                                 "or direct .optional/.custom_plan on a preceding query"
         end
       rescue DefinitionError => e
         error(site, e.message)
+      end
+    end
+
+    # subquery :name, Query or Query.variant(:part, ...), binds: { from: :to }
+    def subquery(call)
+      name, source, keywords, *rest = call.arguments&.arguments
+      unless Prism::SymbolNode === name && source && rest.empty? && !call.block &&
+             (!keywords || Prism::KeywordHashNode === keywords)
+        raise DefinitionError, "expected subquery :name, Query or Query.variant(:part, ...) and optional binds: { from: :to }"
+      end
+      parts = []
+      if Prism::CallNode === source && source.name == :variant && source.call_operator_loc&.slice == "." && !source.block
+        parts = source.arguments&.arguments || []
+        raise DefinitionError, "expected literal symbol parts in .variant" unless parts.all?(Prism::SymbolNode)
+        source = source.receiver
+      end
+      [name.unescaped.to_sym, import(source).variant(*parts.map { |part| part.unescaped.to_sym }), keywords ? renames(keywords) : {}]
+    end
+
+    # An earlier query in this module, or ::Module::Query declared by another scanned module.
+    # Bound the chain itself, not just the recursion, so input order can't change the result.
+    def import(node)
+      current = @active.last
+      ref = constant(node, current.name)
+      owner, _, leaf = ref&.delete_prefix("::")&.rpartition("::")
+      target = ref&.start_with?("::") ? (owner == current.name ? current : @modules[owner]) : (current if owner == "")
+      unless target.nil? || target.equal?(current)
+        if @active.include?(target)
+          cycle = [*@active.drop_while { |active| !active.equal?(target) }, target].map(&:name)
+          raise DefinitionError, "cyclic subquery imports: #{cycle.join(' -> ')}"
+        end
+        declare(target) if @active.size < MAX_IMPORT_DEPTH
+        unless target.queries && target.depth < MAX_IMPORT_DEPTH
+          raise DefinitionError, "subquery imports chain through more than #{MAX_IMPORT_DEPTH} modules"
+        end
+        current.depth = [current.depth, target.depth + 1].max
+      end
+      target&.queries&.[](leaf.to_sym) or
+        raise DefinitionError, "expected an earlier query in #{current.name} or an absolute ::Module::Query " \
+                               "from the scanned files#{", not #{ref}" if ref}"
+    end
+
+    def renames(node)
+      binds = node.elements.first if node.elements.size == 1
+      unless Prism::AssocNode === binds && Prism::SymbolNode === binds.key && binds.key.unescaped == "binds" && Prism::HashNode === binds.value
+        raise DefinitionError, "expected binds: { from: :to } with literal symbols"
+      end
+      binds.value.elements.each_with_object({}) do |pair, hash|
+        unless Prism::AssocNode === pair && [pair.key, pair.value].all?(Prism::SymbolNode) && !hash.key?(from = pair.key.unescaped.to_sym)
+          raise DefinitionError, "expected binds: { from: :to } with unique literal symbols"
+        end
+        hash[from] = pair.value.unescaped.to_sym
       end
     end
 

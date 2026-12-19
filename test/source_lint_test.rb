@@ -623,6 +623,65 @@ class SourceLintTest < Minitest::Test
     end
   end
 
+  def test_subquery_registrations_accept_static_imports_and_report_dynamic_ones
+    assert_empty lint(<<~'RUBY', static_sql: true)
+      module Imports
+        extend Qsql::Queries
+        Visible = column("SELECT id FROM tags WHERE viewer = :viewer /*extra*/")
+        Visible.optional :extra, "AND extra = :val"
+        subquery :visible_ids, Visible
+        subquery :second, Visible.variant(:extra), binds: { viewer: :owner }
+        subquery(:unread, ::Feed::Unread.variant, binds: {})
+        subquery "third", (self::Visible)
+        Search = many("SELECT id FROM tags WHERE id IN ({visible_ids}) AND id IN ({second})")
+      end
+      module Unrelated
+        extend Other::Queries
+        subquery :x, helper
+      end
+      subquery :y, helper
+    RUBY
+
+    source = <<~'RUBY'
+      module Imports
+        extend Qsql::Queries
+        Visible = column("SELECT 1 AS id /*extra*/")
+        subquery :a, source_for(:a)
+        subquery :b, Visible.variant(*parts)
+        subquery :c, Visible.variant(part)
+        subquery :d, Visible, binds: renames
+        subquery :e, Visible, binds: { viewer: owner }
+        subquery name, Visible
+        subquery(*args)
+        subquery :f, Visible, **opts
+        subquery :g, Visible.send(:variant, :extra)
+        subquery :h, "SELECT 1"
+        subquery :i, Visible, binds: { "viewer" => :owner }
+        subquery :j, foo::Visible
+        subquery :k, Visible.variant(:extra).with(:tags)
+        subquery :l, Visible, :extra
+        def self.late(query) = subquery(:m, query)
+      end
+      Imports.subquery :n, helper
+    RUBY
+    assert_empty lint(source)
+    results = lint(source, static_sql: true)
+    assert_equal [*4..18, 20].map { |line| [line, "Non-literal import", "subquery"] }, finding_tuples(results)
+    assert_includes results.first.message, "--static-sql accepts only a literal name, a query constant"
+
+    results = lint(<<~'RUBY', static_sql: true)
+      module Imports
+        extend Qsql::Queries
+        subquery :a, "SELECT #{x}"
+        subquery :b, "SELECT " + x
+        subquery :"c_#{x}", Visible
+        subquery :d, Visible, binds: { viewer: :"o_#{x}" }
+      end
+    RUBY
+    assert_equal [[3, "Ruby interpolation", "subquery"], [4, "Dynamic string construction", "subquery"],
+                  [5, "Ruby interpolation", "subquery"], [6, "Ruby interpolation", "subquery"]], finding_tuples(results)
+  end
+
   def test_repo_examples_fixtures_and_lib_lint_cleanly
     files = Dir["examples/**/*.rb", "test/fixtures/**/*.rb", "lib/**/*.rb"].select { |f| File.file?(f) }.sort
     refute_empty files

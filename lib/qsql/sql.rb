@@ -362,12 +362,47 @@ module Qsql
         out << sql.byteslice(cursor, start - cursor) if start > cursor
         name = sql.byteslice(start + 1, stop - start - 2)
         replacement = fragments.fetch(name) { raise DefinitionError, "unknown fragment {#{name}}; declared: #{fragments.keys.inspect}" }
+        yield name, out.bytesize + replacement.bytesize if block_given?
         validate_sql!(replacement)
         out << replacement
         out << "\n" if ends_in_line_comment?(replacement)
         cursor = stop
       end
       out << sql.byteslice(cursor, sql.bytesize - cursor) if cursor < sql.bytesize
+      out
+    end
+
+    # Inline a fixed read, not its numbered/prepared SQL. Neutralize leftover
+    # marker-shaped comments so a parent's optional part can't patch the child.
+    def self.subquery(sql, binds)
+      validate_sql!(sql)
+      # Keep the read one operand even next to UNION/INTERSECT or an outer
+      # ORDER BY/LIMIT. An explicit pair in the consumer is fine too.
+      out = String.new(capacity: sql.bytesize + 2, encoding: output_encoding(sql)) << "("
+      cursor = 0
+      scan_tokens(sql) do |kind, start, stop|
+        case kind
+        when :punct
+          raise DefinitionError, "omit semicolons in subqueries" if sql.getbyte(start) == 59
+          next
+        when :bind
+          name = sql.byteslice(start + 1, stop - start - 1).to_sym
+          replacement = ":#{binds.fetch(name)}"
+        when :block
+          marker = sql.byteslice(start, stop - start)[MARKER_RE, 1]
+          next unless marker
+          replacement = "/* #{marker} */"
+        else
+          next
+        end
+        out << sql.byteslice(cursor, start - cursor) << replacement
+        raise DefinitionError, "renamed subquery exceeds #{Subquery::MAX_BYTES} bytes" if out.bytesize > Subquery::MAX_BYTES
+        cursor = stop
+      end
+      out << sql.byteslice(cursor, sql.bytesize - cursor)
+      out << "\n" if ends_in_line_comment?(sql)
+      out << ")"
+      raise DefinitionError, "renamed subquery exceeds #{Subquery::MAX_BYTES} bytes" if out.bytesize > Subquery::MAX_BYTES
       out
     end
 
@@ -399,7 +434,7 @@ module Qsql
     end
 
     # Switch each /*name*/ marker on (its SQL) or off. An off marker alone on its line takes the line with it.
-    def self.switch(sql, markers, replacements)
+    def self.switch(sql, markers, replacements, max_bytes = nil)
       validate_sql!(sql)
       replacements.each_value { |v| validate_sql!(v) if v }
       marker_set = Set === markers ? markers : markers.to_set
@@ -415,6 +450,9 @@ module Qsql
 
         out << sql.byteslice(cursor, start - cursor) if start > cursor
         if (replacement = replacements[name])
+          if max_bytes && out.bytesize + replacement.bytesize > max_bytes
+            raise DefinitionError, "expanded optional parts exceed #{max_bytes} bytes"
+          end
           out << replacement
           out << "\n" if ends_in_line_comment?(replacement)
         else
@@ -424,6 +462,9 @@ module Qsql
         cursor = stop
       end
       out << sql.byteslice(cursor, sql.bytesize - cursor) if cursor < sql.bytesize
+      if max_bytes && out.bytesize > max_bytes
+        raise DefinitionError, "expanded optional parts exceed #{max_bytes} bytes"
+      end
       return out unless has_off
       out.gsub(/(?:\A|(?<=[\r\n]))[ \t]*+\0[ \t]*+(?:\r\n|\n|\r)/, "").delete("\0")
     end

@@ -163,6 +163,56 @@ class QsqlRailsRowProjectionTest < Minitest::Test
     assert_equal [1], finds
   end
 
+  def test_projects_json_jsonb_and_inet_like_finders_without_sql
+    @pg.exec(<<~SQL).clear
+      CREATE TABLE #{@schema}.hosts (
+        id bigint PRIMARY KEY, ip inet NOT NULL, ips inet[], data jsonb NOT NULL, extra json,
+        lock_version integer NOT NULL DEFAULT 0
+      );
+      INSERT INTO #{@schema}.hosts (id, ip, ips, data, extra) VALUES
+        (1, '10.1.2.3/8', '{::1,NULL,fe80::1/10}', '{"tags": ["a"], "n": 1.0}', '"plain"'),
+        (2, '2001:db8::1/48', '{}', 'null', NULL);
+    SQL
+    host = @models.const_set(:Host, Class.new(@owner))
+    host.table_name = "#{@schema}.hosts"
+    query = @queries.const_set(:Hosts, @queries.many(<<~SQL).index_by(:host_id))
+      SELECT id AS host_id, ip, ips, data, extra, lock_version FROM #{@schema}.hosts
+      WHERE id = ANY(:ids) ORDER BY id
+    SQL
+    projection = Qsql::Rails.project(query, host.name, columns: { id: :host_id }).prepare!(@db)
+    finders = host.order(:id).to_a
+    pool = @item.connection_pool
+    pool.release_connection
+    rows = query.call(@db, ids: [1, 2])
+    sql = []
+    listener = ActiveSupport::Notifications.subscribe("sql.active_record") { |*, payload| sql << payload[:sql] }
+    guards = [[pool, :checkout], [host, :schema_cache], [host, :columns_hash], [query.row_class, :column_types]]
+    guards.each { |object, method| object.define_singleton_method(method) { |*| raise "prepared projection called #{method}" } }
+    begin
+      records = projection.transform_values!(rows)
+      assert_equal [1, 2], records.keys
+      records.values.zip(finders) do |record, finder|
+        assert_instance_of host, record
+        assert_equal canonical(finder.attributes), canonical(record.attributes)
+        refute record.changed?
+      end
+      assert_empty sql
+    ensure
+      guards.each { |object, method| object.singleton_class.remove_method(method) }
+      ActiveSupport::Notifications.unsubscribe(listener)
+    end
+
+    first, second = records.values
+    assert_equal ["10.0.0.0", 8, "fe80::", 10], [first.ip.to_s, first.ip.prefix, first.ips.last.to_s, first.ips.last.prefix]
+    assert_equal "plain", first.extra
+    assert_equal ["null", nil], [second.data_before_type_cast, second.extra_before_type_cast]
+    first.data["tags"] << "b"
+    first.ips.compact!
+    assert_equal %w[data ips], first.changed.sort
+    first.save!
+    assert_equal [{ "tags" => %w[a b], "n" => 1.0 }, ["::1", "fe80::"]], host.find(1).then { |stored| [stored.data, stored.ips.map(&:to_s)] }
+  end
+
   def test_readiness_is_pool_specific_and_preparing_another_role_keeps_the_original
     query = declare(:Related)
     projection = Qsql::Rails.project(query, @item).prepare!(@db)
@@ -188,6 +238,16 @@ class QsqlRailsRowProjectionTest < Minitest::Test
 
   def declare(name, select = "id, label, lock_version")
     @queries.const_set(name, @queries.many("SELECT #{select} FROM #{@schema}.items ORDER BY id").index_by(:id))
+  end
+
+  # Values with their classes, Hash key order and IPAddr prefixes (IPAddr#== ignores the prefix).
+  def canonical(value)
+    case value
+    when IPAddr then [:ip, value.family, value.to_s, value.prefix]
+    when Array then value.map { |item| canonical(item) }
+    when Hash then value.map { |key, item| [key, canonical(item)] }
+    else [value.class, value]
+    end
   end
 
   def boot_queries

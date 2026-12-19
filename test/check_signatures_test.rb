@@ -40,6 +40,20 @@ class CheckSignaturesTest < QsqlTest
     assert_equal [1], clears.values
   end
 
+  def test_imported_shape_drift_is_checked_even_if_an_outer_count_hides_it
+    source = items("id int")
+    target = items("id bigint")
+    query = queries do
+      const_set(:Items, column("SELECT id FROM check_items"))
+      subquery :items, self::Items
+      const_set(:Count, value("SELECT COUNT(*) FROM ({items}) s"))
+    end::Count
+    assert_equal 0, query.call(source)
+    row = check_json(target, query)
+    assert_equal "fail", row["status"]
+    assert_includes row["message"], "::Items returns"
+  end
+
   def test_cold_check_verifies_its_own_describe_against_the_winning_compile
     source = items("id int")
     target = items("id uuid")
