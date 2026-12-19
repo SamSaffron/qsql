@@ -156,6 +156,26 @@ class MigrateTest < Minitest::Test
     assert_equal 2, call.warnings.find { |w| w[:code] == "array_constructor_bind" }[:line]
   end
 
+  def test_quoted_minisql_parameters_are_not_unused_arguments_or_qsql_binds
+    report = inventory(<<~'RUBY')
+      params = { gap: 4, fallback: 5, threshold: 3, spare: 0 }
+      DB.query_single(<<~SQL, params)
+        SELECT user_id FROM ignored_users
+        WHERE COALESCE(summarized_at, NOW() + ':fallback days'::interval) - ':gap days'::interval > NOW()
+        GROUP BY user_id HAVING COUNT(*) >= :threshold
+      SQL
+      DB.query("SELECT :id::int AS id, $$:id$$ AS label, ':other' AS other", id: 1)
+      DB.query("SELECT 'x::text' AS note, ':literal' AS value /* :comment */", text: 1, comment: 2)
+    RUBY
+    job, repeated, literal = report.calls
+    assert_equal %w[threshold], job.sql[:binds]
+    assert_equal %w[extra_binds quoted_bind], codes(job)
+    assert_includes warning_text(job, "quoted_bind"), ":gap, :fallback"
+    assert_includes warning_text(job, "extra_binds"), ":spare that the SQL doesn't use"
+    assert_equal %w[quoted_bind], codes(repeated)
+    assert_equal %w[extra_binds], codes(literal)
+  end
+
   def test_result_contracts_and_suggested_constructors
     report = inventory(<<~'RUBY')
       def contracts(id)
@@ -262,6 +282,30 @@ class MigrateTest < Minitest::Test
     assert_includes in_list[:message], "where part: IN (:category_ids)"
     assert_includes warning_text(search, "dynamic_sql"), "order_by part interpolates \#{sort}"
     assert_equal [true, "many"], [escaped.builder[:escapes], escaped.qsql]
+    assert_equal %w[builder builder_escape], codes(escaped)
+  end
+
+  def test_builder_escape_points_to_permission_helpers_and_plugin_hooks
+    source = <<~'RUBY'
+      builder = DB.build("SELECT id FROM actions /*where*/")
+      apply_common_filters(builder, guardian)
+      builder.where("user_id = :user", user: id)
+      Plugins.apply_modifier(:stream, builder)
+      builder.query
+      builder = DB.build("SELECT id FROM actions")
+      actions.each { |builder| log(builder) }
+      builder.query
+    RUBY
+    with_files("actions.rb" => source) do |dir|
+      stream, local = Qsql::Migrate.inventory([dir]).calls
+      assert_equal [2, 4], stream.warnings.filter_map { |w| w[:line] if w[:code] == "builder_escape" }
+      assert_equal %w[builder], codes(local)
+      refute local.builder[:escapes]
+      status, output = run_cli("migrate", "inspect", dir)
+      assert_equal 0, status
+      assert_includes output, "builder_escape (line 2):"
+      assert_includes output, "builder_escape (line 4):"
+    end
   end
 
   def test_inline_builder_is_not_a_relation_and_mutated_strings_are_not_static

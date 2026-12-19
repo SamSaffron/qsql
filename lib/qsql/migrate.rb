@@ -226,7 +226,7 @@ module Qsql
     end
 
     # Lexical facts from qsql's own SQL lexer; never raises on bad text.
-    Scan = Struct.new(:binds, :list_binds, :questions, :dollars, :statements, :statement, :returns_rows,
+    Scan = Struct.new(:binds, :quoted_names, :list_binds, :questions, :dollars, :statements, :statement, :returns_rows,
                       :columns, :temp_table, :markers, :error, keyword_init: true)
     MAIN_WORDS = %w[select insert update delete merge values table].to_set.freeze
     ROW_WORDS = %w[select values table show explain fetch].to_set.freeze
@@ -234,9 +234,13 @@ module Qsql
     private_constant :Scan, :MAIN_WORDS, :ROW_WORDS, :SELECT_STOPS
 
     def self.scan_sql(text)
-      tokens, markers = [], []
+      tokens, markers, quoted_names = [], [], Set.new
       SQL.each_token(text) do |kind, from, to|
         raw = text.byteslice(from, to - from)
+        # MiniSql substitutes supplied keys even in quoted text. These are never qsql binds.
+        if kind == :string || kind == :dollar || kind == :identifier
+          raw.scan(/(?<!:):([a-zA-Z_]\w*)/) { |name| quoted_names << name.first }
+        end
         markers << raw[2..-3] if kind == :block && raw.match?(%r{\A/\*[A-Za-z0-9_]+\*/\z})
         tokens << [kind, kind == :word ? raw.downcase(:ascii) : raw] unless kind == :space || kind == :line || kind == :block
       end
@@ -246,6 +250,7 @@ module Qsql
       main = main_word(first)
       Scan.new(
         binds: tokens.filter_map { |k, t| t[1..] if k == :bind && !t.include?(PLACEHOLDER) }.uniq,
+        quoted_names: quoted_names.to_a,
         list_binds: list_binds(tokens),
         questions: tokens.count { |k, t| k == :op && t == "?" },
         dollars: tokens.count { |k, _| k == :positional },
@@ -363,7 +368,7 @@ module Qsql
       Edit = Struct.new(:kind, :key, :offset, :line, :what)
       Const = Struct.new(:value, :nesting, :line)
       Env = Struct.new(:nesting, :frame, :offset, :ctx)
-      Builder = Struct.new(:call, :ctx, :parts, :terminals, :escapes, :scan, :sql)
+      Builder = Struct.new(:call, :ctx, :parts, :terminals, :escape_lines, :scan, :sql)
       Scope = Struct.new(:key, :display, :singleton)
       BUDGET = "too much SQL to expand in this file"
 
@@ -724,7 +729,9 @@ module Qsql
           branch(node) { walk(node.rescue_expression) }
         when Prism::LocalVariableReadNode
           builder, parent = frame.builders[node.name], @parents[node]
-          builder.escapes = true if builder && !(parent && unwrap(parent.receiver).equal?(node))
+          if builder && !(parent && unwrap(parent.receiver).equal?(node)) && builder.escape_lines.size < MAX_LISTED
+            builder.escape_lines << node.location.start_line
+          end
         else node.compact_child_nodes.each { |child| walk(child) }
         end
       end
@@ -952,7 +959,7 @@ module Qsql
         dynamic_warning(rec, sql)
         statement_warnings(rec, scan, rec.line) if scan
         if call.name == :build
-          builder = Builder.new(rec, @ctx.dup, [], [], false, scan, sql)
+          builder = Builder.new(rec, @ctx.dup, [], [], Set.new, scan, sql)
           @builder_of[call] = builder
           @builders << builder
           builder_chain(builder, @parents[call]) if @parents[call]
@@ -1069,9 +1076,15 @@ module Qsql
                                        "filled from positional arguments; qsql only takes named binds, so name each value " \
                                        "(:id) and pass keywords")
         end
+        keys = info[:keys] || []
+        quoted = keys & scan.quoted_names
+        if quoted.any?
+          rec.warn("quoted_bind", "MiniSql can substitute #{quoted.map { |k| ":#{k}" }.join(', ')} inside quoted SQL; " \
+                                  "qsql leaves quoted text unchanged. Move values outside quotes, e.g. :days::int * INTERVAL '1 day'")
+        end
         return if RENDERING.include?(method) || !%w[named none].include?(info[:style])
         source = info[:name] || "the call"
-        if sql.complete && info[:certain] != false && (extra = (info[:keys] || []) - scan.binds).any?
+        if sql.complete && info[:certain] != false && (extra = keys - scan.binds - quoted).any?
           rec.warn("extra_binds", "#{source} passes #{extra.map { |k| ":#{k}" }.join(', ')} that the SQL doesn't use; " \
                                   "a qsql call takes exactly the statement's binds")
         end
@@ -1136,7 +1149,11 @@ module Qsql
         end
         markers = builder.scan&.markers || []
         rec.builder = { markers:, parts:, terminals: builder.terminals.map { |name, line, _| { method: name.to_s, line: } },
-                        escapes: builder.escapes }
+                        escapes: !builder.escape_lines.empty? }
+        builder.escape_lines.each do |line|
+          rec.warn("builder_escape", "builder used outside its call chain; check helpers and plugin hooks for filters, " \
+                                     "joins and binds the inspector can't see", line)
+        end
         sections = markers.empty? ? "" : " (#{markers.map { |m| "/*#{m}*/" }.join(', ')})"
         rec.warn("builder", "MiniSql builder assembles SQL at runtime#{sections}; declare each optional section as a qsql " \
                             "part (Query.optional) and pick them with Query.build(...).use(...); MiniSql wraps each where " \

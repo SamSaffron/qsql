@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Flag supplied MiniSql parameters inside quoted SQL as `quoted_bind` instead of unused arguments in `qsql migrate inspect` and `check`. qsql leaves these literals unchanged.
+- `qsql migrate inspect` now points to uses of a local MiniSql builder outside its call chain (`builder_escape`), including permission helpers and plugin hooks that can add unseen SQL.
 - Support literal `fragment` declarations and `many` results keyed with `.index_by` or `.group_by` in `--scan`, without loading application Ruby. Report a declaration's source location only once.
 - Warn about MiniSql list expansion inside `ARRAY[:ids]` in `qsql migrate inspect` and `check`. Commas inside array constructors no longer count as extra result columns.
 - Encode `timestamp` and `timestamp[]` binds in UTC without mutating `Time` values or losing a `DateTime`'s offset and fractional seconds. Frozen times work in direct calls and pipelines.

@@ -54,6 +54,16 @@ class MigrationCheckTest < QsqlTest
     assert_equal %w[array_constructor_bind], check.fetch("warnings").map { |w| w.fetch("code") }
   end
 
+  def test_quoted_minisql_parameter_can_plan_as_constant_text
+    report = inspect_file(<<~'RUBY')
+      DB.query_single("SELECT ':days days' AS label", days: 3)
+    RUBY
+    check = report.fetch("checks").first
+    assert_equal "ok", check.fetch("status")
+    assert_empty check.fetch("params")
+    assert_equal %w[quoted_bind], check.fetch("warnings").map { |w| w.fetch("code") }
+  end
+
   def test_reports_arity_type_and_syntax_failures_without_stopping_at_the_first_error
     report = inspect_file(<<~'RUBY', status: 1)
       DB.query_single('SELECT id, title FROM topics')
