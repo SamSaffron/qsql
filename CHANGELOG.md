@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support literal `fragment` declarations and `many` results keyed with `.index_by` or `.group_by` in `--scan`, without loading application Ruby. Report a declaration's source location only once.
+- Warn about MiniSql list expansion inside `ARRAY[:ids]` in `qsql migrate inspect` and `check`. Commas inside array constructors no longer count as extra result columns.
 - Encode `timestamp` and `timestamp[]` binds in UTC without mutating `Time` values or losing a `DateTime`'s offset and fractional seconds. Frozen times work in direct calls and pipelines.
 - Decode IPv6 addresses with dotted IPv4 suffixes on affected `pg` versions, and support `json` 3 with older `pg` JSON codecs. These fixes are local to qsql's type maps.
 - Add `qsql migrate inspect` to inventory MiniSql calls without loading the app. `qsql migrate check` tests the mechanical port of static statements against PostgreSQL and keeps the caller warnings alongside each result.

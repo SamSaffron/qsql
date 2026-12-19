@@ -44,6 +44,16 @@ class MigrationCheckTest < QsqlTest
     assert_equal 2, report.fetch("skipped").size
   end
 
+  def test_array_constructor_can_plan_as_a_scalar_despite_a_list_argument
+    report = inspect_file(<<~'RUBY')
+      DB.query_single('SELECT unnest(ARRAY[:ids]::bigint[])', ids: [1, 2])
+    RUBY
+    check = report.fetch("checks").first
+    assert_equal "ok", check.fetch("status")
+    assert_equal [{ "name" => "ids", "type" => "int8" }], check.fetch("params")
+    assert_equal %w[array_constructor_bind], check.fetch("warnings").map { |w| w.fetch("code") }
+  end
+
   def test_reports_arity_type_and_syntax_failures_without_stopping_at_the_first_error
     report = inspect_file(<<~'RUBY', status: 1)
       DB.query_single('SELECT id, title FROM topics')

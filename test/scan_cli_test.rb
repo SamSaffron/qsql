@@ -63,9 +63,10 @@ class ScanCliTest < QsqlTest
         module ScanParity
           module SQL
             extend ::Qsql::Queries
-            Read = many <<~SQL
+            fragment :topics, 'topics t'
+            Read = many(<<~SQL).index_by(:id)
               SELECT t.id, 'caf\u00e9 ☕' AS label
-              FROM topics t /*join*/
+              FROM {topics} /*join*/
               WHERE t.id > :min /*filter*/ /*author*/
               ORDER BY t.id LIMIT :limit
             SQL
@@ -75,7 +76,7 @@ class ScanCliTest < QsqlTest
           end
         end
       RUBY
-      File.binwrite(path, source.sub("FROM topics", "\tFROM topics").gsub("\n", "\r\n"))
+      File.binwrite(path, source.sub("FROM {topics}", "\tFROM {topics}").gsub("\n", "\r\n"))
       scanned = json(0, "check", "--scan", "--strict", path)
       assert_equal 4, scanned.size
       assert_equal scanned, json(0, "check", "--strict", path)
@@ -105,7 +106,8 @@ class ScanCliTest < QsqlTest
         module ScanImportReader
           extend ::Qsql::Queries
           subquery :visible, ::ScanImportFeed::Visible.variant(:mine), binds: { viewer: :owner }
-          Count = value("SELECT COUNT(*) AS n FROM topics WHERE id IN ({visible}) /*others*/")
+          fragment :allowed, 'id IN ({visible})'
+          Count = value("SELECT COUNT(*) AS n FROM topics WHERE {allowed} /*others*/")
           Count.optional :others, "AND user_id <> :owner"
         end
       RUBY

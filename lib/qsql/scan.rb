@@ -18,6 +18,14 @@ module Qsql
     # Depth counts the modules on its longest import chain.
     Declaration = Struct.new(:name, :statements, :extension, :path, :queries, :depth)
     MAX_IMPORT_DEPTH = 64
+    # Even literal fragments can double at each declaration. Apply the import
+    # size bound to all scanned SQL, including optional replacements.
+    class ScannedOwner
+      include Queries
+
+      private def expand(sql, location, **options) = super(sql, location, **options, bounded: true)
+    end
+
     # The label comes from syntax, not a constant on the anonymous owner.
     class ScannedQuery < Query
       attr_reader :name
@@ -27,9 +35,10 @@ module Qsql
         @name = name
       end
 
+      private def expansion_limit(parts) = Subquery::MAX_BYTES
       public :declare_optional
     end
-    private_constant :MODES, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedQuery
+    private_constant :MODES, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedOwner, :ScannedQuery
 
     def self.read(files) = new.read(files)
 
@@ -191,11 +200,13 @@ module Qsql
              args.size == 1 && %w[Qsql::Queries ::Qsql::Queries].include?(constant(args.first))
         return error(location(declaration), "start #{name} with only extend Qsql::Queries")
       end
-      owner = Module.new.extend(Queries)
+      owner = ScannedOwner.new
       statements.drop(1).each do |stmt|
         site = location(stmt)
         if Prism::ConstantWriteNode === stmt
           call = stmt.value
+          keying = call if Prism::CallNode === call && %i[index_by group_by].include?(call.name)
+          call = keying.receiver if keying
           unless Prism::CallNode === call && MODES.include?(call.name) && !call.receiver &&
                  !call.block && call.arguments&.arguments&.size == 1
             raise DefinitionError, "expected a direct query constructor with one literal SQL argument"
@@ -206,7 +217,15 @@ module Qsql
           end
           site, imports = location(call), []
           sql = owner.send(:expand, literal(call.arguments.arguments.first), site, imports:)
-          local[stmt.name] = @queries[label] = ScannedQuery.new(label, owner, call.name, sql, site, imports)
+          query = ScannedQuery.new(label, owner, call.name, sql, site, imports)
+          key_rows(query, keying) if keying
+          local[stmt.name] = @queries[label] = query
+        elsif Prism::CallNode === stmt && stmt.name == :fragment && !stmt.receiver
+          args = stmt.arguments&.arguments
+          unless !stmt.block && args&.size == 2 && Prism::SymbolNode === args.first
+            raise DefinitionError, "expected fragment :name, literal SQL"
+          end
+          owner.send(:declare_fragment, args.first.unescaped.to_sym, literal(args.last), site)
         elsif Prism::CallNode === stmt && stmt.name == :subquery && !stmt.receiver
           owner.send(:declare_subquery, *subquery(stmt), site)
         elsif Prism::CallNode === stmt && Prism::ConstantReadNode === stmt.receiver && (query = local[stmt.receiver.name]) &&
@@ -216,16 +235,27 @@ module Qsql
             query.custom_plan
           elsif stmt.name == :optional && args.size == 2 && Prism::SymbolNode === args.first
             query.declare_optional(args.first.unescaped.to_sym, replacement(args.last), site)
+          elsif %i[index_by group_by].include?(stmt.name)
+            key_rows(query, stmt)
           else
-            raise DefinitionError, "expected .custom_plan or .optional(:part, literal SQL or marker hash)"
+            raise DefinitionError, "expected .custom_plan, .index_by(:key), .group_by(:key) or .optional(:part, literal SQL or marker hash)"
           end
         else
-          raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, subquery " \
-                                 "or direct .optional/.custom_plan on a preceding query"
+          raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, fragment, subquery " \
+                                 "or direct .optional/.custom_plan/.index_by/.group_by on a preceding query"
         end
       rescue DefinitionError => e
-        error(site, e.message)
+        error(site, e.message.delete_prefix("#{site}: "))
       end
+    end
+
+    def key_rows(query, call)
+      args = call.arguments&.arguments
+      unless call.call_operator_loc&.slice == "." && !call.block && args&.size == 1 && Prism::SymbolNode === args.first
+        raise DefinitionError, "expected .#{call.name}(:key) with a literal symbol"
+      end
+      key = args.first.unescaped.to_sym
+      call.name == :index_by ? query.index_by(key) : query.group_by(key)
     end
 
     # subquery :name, Query or Query.variant(:part, ...), binds: { from: :to }

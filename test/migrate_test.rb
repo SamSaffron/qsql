@@ -127,6 +127,35 @@ class MigrateTest < Minitest::Test
     assert_includes warning_text(others, "in_list_bind"), "NOT IN (NULL)"
   end
 
+  def test_array_constructors_distinguish_list_expansion_from_multiple_elements_and_subscripts
+    report = inventory(<<~'RUBY')
+      DB.query("SELECT * FROM unnest(ARRAY[:ids]::bigint[], array[ /* zip */ :names ]::text[]) AS x(id, name)", ids:, names:)
+      DB.query_single("SELECT ARRAY[:a, :b]::int[]", a:, b:).first
+      DB.query_single("SELECT ARRAY[[1, 2], [3, 4]], tags[:i] FROM items", i:)
+      DB.query("SELECT 'ARRAY[:ignored]' AS note, $$ARRAY[:skipped]$$ AS sample /* ARRAY[:more] */")
+    RUBY
+    zipped, pair, nested, quoted = report.calls
+    assert_equal %w[array_constructor_bind array_constructor_bind], codes(zipped)
+    assert_includes zipped.warnings.first[:message], "ARRAY[:ids]"
+    assert_includes zipped.warnings.last[:message], "bind :names directly"
+    assert_includes zipped.warnings.last[:message], "ARRAY[NULL]"
+    assert_equal ["value", 1, []], [pair.qsql, pair.sql[:columns], codes(pair)]
+    assert_equal ["tuples", 2, %w[result_contract]], [nested.qsql, nested.sql[:columns], codes(nested)]
+    assert_empty quoted.warnings
+  end
+
+  def test_array_constructor_warnings_follow_builder_parts_and_deduplicate_repeated_binds
+    source = <<~'RUBY'
+      builder = DB.build("SELECT id FROM tags /*order_by*/")
+      builder.order_by("array_position(ARRAY[:ids]::int[], id), cardinality(ARRAY[:ids]::int[])")
+      builder.query(ids:)
+    RUBY
+    call = inventory(source).calls.first
+    assert_equal %w[array_constructor_bind builder], codes(call)
+    assert_includes warning_text(call, "array_constructor_bind"), "order_by part: ARRAY[:ids]"
+    assert_equal 2, call.warnings.find { |w| w[:code] == "array_constructor_bind" }[:line]
+  end
+
   def test_result_contracts_and_suggested_constructors
     report = inventory(<<~'RUBY')
       def contracts(id)

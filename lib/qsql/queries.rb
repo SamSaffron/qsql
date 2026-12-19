@@ -27,13 +27,7 @@ module Qsql
 
     # Static SQL shared between queries. Reference it as {name}; it is inlined when the query is defined.
     def fragment(name, sql)
-      location = caller_locations(1, 1).first
-      register_fragment(name, location) do |key, imports|
-        unless String === sql
-          raise DefinitionError, "#{qsql_source_location(location)}: fragment {#{key}} SQL must be a String"
-        end
-        expand(sql, location, strip: true, imports:)
-      end
+      declare_fragment(name, sql, caller_locations(1, 1).first)
     end
 
     # Reuse a named read as {name}. Unmapped binds share their names with
@@ -43,6 +37,15 @@ module Qsql
     end
 
     private
+
+    def declare_fragment(name, sql, location)
+      register_fragment(name, location) do |key, imports|
+        unless String === sql
+          raise DefinitionError, "#{qsql_source_location(location)}: fragment {#{key}} SQL must be a String"
+        end
+        expand(sql, location, strip: true, imports:)
+      end
+    end
 
     def declare_subquery(name, statement, binds, location)
       register_fragment(name, location) do |key, imports|
@@ -82,20 +85,20 @@ module Qsql
       query
     end
 
-    def expand(sql, location, strip: false, imports: [])
+    def expand(sql, location, strip: false, imports: [], bounded: false)
       expanded = SQL.expand(sql, @q_fragments ||= {}, strip:) do |name, size|
         imports.concat(@q_imports[name]) if @q_imports&.key?(name)
         # A short file can double the previous query at each declaration.
-        check_expansion_size!(size) unless imports.empty?
+        check_expansion_size!(size) if bounded || !imports.empty?
       end
-      check_expansion_size!(expanded.bytesize) unless imports.empty?
+      check_expansion_size!(expanded.bytesize) if bounded || !imports.empty?
       expanded
     rescue DefinitionError => e
       raise DefinitionError, "#{qsql_source_location(location)}: #{e.message}"
     end
 
     def check_expansion_size!(size)
-      raise DefinitionError, "expanded subqueries exceed #{Subquery::MAX_BYTES} bytes" if size > Subquery::MAX_BYTES
+      raise DefinitionError, "expanded SQL exceeds #{Subquery::MAX_BYTES} bytes" if size > Subquery::MAX_BYTES
     end
 
     def qsql_source_location(location)

@@ -522,8 +522,11 @@ module Qsql
     end
 
     def sql_for(parts)
-      limit = Subquery::MAX_BYTES unless subqueries_for(parts).empty?
-      SQL.switch(@template, @optionals.values.flat_map(&:keys), replacements_for(parts), limit)
+      SQL.switch(@template, @optionals.values.flat_map(&:keys), replacements_for(parts), expansion_limit(parts))
+    end
+
+    private def expansion_limit(parts)
+      Subquery::MAX_BYTES unless subqueries_for(parts).empty?
     end
 
     def subqueries_for(parts)

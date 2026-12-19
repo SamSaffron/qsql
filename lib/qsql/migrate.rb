@@ -226,7 +226,7 @@ module Qsql
     end
 
     # Lexical facts from qsql's own SQL lexer; never raises on bad text.
-    Scan = Struct.new(:binds, :in_lists, :questions, :dollars, :statements, :statement, :returns_rows,
+    Scan = Struct.new(:binds, :list_binds, :questions, :dollars, :statements, :statement, :returns_rows,
                       :columns, :temp_table, :markers, :error, keyword_init: true)
     MAIN_WORDS = %w[select insert update delete merge values table].to_set.freeze
     ROW_WORDS = %w[select values table show explain fetch].to_set.freeze
@@ -246,7 +246,7 @@ module Qsql
       main = main_word(first)
       Scan.new(
         binds: tokens.filter_map { |k, t| t[1..] if k == :bind && !t.include?(PLACEHOLDER) }.uniq,
-        in_lists: in_lists(tokens),
+        list_binds: list_binds(tokens),
         questions: tokens.count { |k, t| k == :op && t == "?" },
         dollars: tokens.count { |k, _| k == :positional },
         statements: statements.size,
@@ -257,7 +257,7 @@ module Qsql
         markers: markers.uniq
       )
     rescue DefinitionError => e
-      Scan.new(binds: [], in_lists: [], questions: 0, dollars: 0, statements: 0, markers: [], error: e.message)
+      Scan.new(binds: [], list_binds: [], questions: 0, dollars: 0, statements: 0, markers: [], error: e.message)
     end
 
     def self.main_word(tokens)
@@ -313,8 +313,8 @@ module Qsql
       while i < tokens.size
         k, t = tokens[i]
         return nil if t.include?(PLACEHOLDER)
-        if k == :punct && t == "(" then depth += 1
-        elsif k == :punct && t == ")"
+        if k == :punct && (t == "(" || t == "[") then depth += 1
+        elsif k == :punct && (t == ")" || t == "]")
           depth -= 1
           break if depth.negative?
         elsif depth.zero?
@@ -333,11 +333,14 @@ module Qsql
       items ? count + 1 : 0
     end
 
-    def self.in_lists(tokens)
+    def self.list_binds(tokens)
       tokens.each_index.filter_map do |i|
-        next unless tokens[i] == [:word, "in"] && tokens[i + 1] == [:punct, "("] && tokens[i + 2]&.first == :bind &&
-                    tokens[i + 3] == [:punct, ")"] && !tokens[i + 2].last.include?(PLACEHOLDER)
-        [tokens[i + 2].last[1..], i.positive? && tokens[i - 1] == [:word, "not"]]
+        next unless tokens[i].first == :bind && !tokens[i].last.include?(PLACEHOLDER) && i >= 2
+        if tokens[i - 2] == [:word, "in"] && tokens[i - 1] == [:punct, "("] && tokens[i + 1] == [:punct, ")"]
+          [tokens[i].last[1..], i >= 3 && tokens[i - 3] == [:word, "not"] ? :not_in : :in]
+        elsif tokens[i - 2] == [:word, "array"] && tokens[i - 1] == [:punct, "["] && tokens[i + 1] == [:punct, "]"]
+          [tokens[i].last[1..], :array]
+        end
       end.uniq
     end
 
@@ -349,7 +352,7 @@ module Qsql
           (a == "into" && %w[temp temporary].include?(b))
       end
     end
-    private_class_method :scan_sql, :main_word, :depth0?, :columns, :in_lists, :temp_table?
+    private_class_method :scan_sql, :main_word, :depth0?, :columns, :list_binds, :temp_table?
 
     # Walks one parsed file. Frames hold locals per method (or class body); `@ctx` is the chain
     # of conditional or repeated regions, used to decide which assignment reaches a read.
@@ -1033,14 +1036,20 @@ module Qsql
       def statement_warnings(rec, scan, line, what = nil)
         return if scan.error
         prefix = what ? "#{what}: " : ""
-        scan.in_lists.each do |name, negated|
-          rec.warn("in_list_bind", if negated
-            "#{prefix}NOT IN (:#{name}) relies on MiniSql rendering an Array as a list; write <> ALL(:#{name}) and check " \
-            "empty arrays: MiniSql renders NOT IN (NULL), which matches no rows, but <> ALL('{}') matches every row"
-          else
-            "#{prefix}IN (:#{name}) relies on MiniSql rendering an Array as a list; a qsql bind is one typed value, " \
-            "so write = ANY(:#{name})"
-          end, line)
+        scan.list_binds.each do |name, kind|
+          case kind
+          when :array
+            rec.warn("array_constructor_bind", "#{prefix}ARRAY[:#{name}] takes one element in qsql; if MiniSql expands a " \
+                     "list here, bind :#{name} directly with the array cast. Check empty arrays: ARRAY[NULL] has one " \
+                     "element, but a bound [] has none", line)
+          when :not_in
+            rec.warn("in_list_bind", "#{prefix}NOT IN (:#{name}) relies on MiniSql rendering an Array as a list; write " \
+                     "<> ALL(:#{name}) and check empty arrays: MiniSql renders NOT IN (NULL), which matches no rows, " \
+                     "but <> ALL('{}') matches every row", line)
+          when :in
+            rec.warn("in_list_bind", "#{prefix}IN (:#{name}) relies on MiniSql rendering an Array as a list; a qsql bind " \
+                     "is one typed value, so write = ANY(:#{name})", line)
+          end
         end
         rec.warn("positional_binds", "#{prefix}$n parameters aren't supported; qsql takes named binds (:name) only", line) if scan.dollars.positive?
         if scan.statements > 1

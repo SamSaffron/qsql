@@ -51,6 +51,7 @@ The `qsql` suggestion follows the result, not the method name: `query`, `query_h
 | Code | Found | Port |
 |---|---|---|
 | `in_list_bind` | `IN (:ids)` or `NOT IN (:ids)`. MiniSql renders an Array as a list. | A qsql bind is one typed value: write `= ANY(:ids)` or `<> ALL(:ids)`. For an empty array MiniSql renders `NOT IN (NULL)`, which matches no rows; `<> ALL('{}')` matches every row. |
+| `array_constructor_bind` | `ARRAY[:ids]` can plan successfully with a **scalar** bind. | If MiniSql expands an Array here, use `unnest(:ids::bigint[])` instead of `unnest(ARRAY[:ids]::bigint[])`. Check empty inputs: `unnest(ARRAY[NULL])` produces one null row, but unnesting a bound `[]` produces none. Keep the constructor for a single scalar. |
 | `positional_binds` | `?` placeholders filled from positional arguments, or `$1`. | Name each value (`:id`) and pass keywords. |
 | `extra_binds` | A keyword hash passes keys the SQL doesn't use. | A qsql call takes exactly the statement's binds. |
 | `missing_binds` | A fully known hash lacks a bind the SQL uses. | qsql requires every bind; check how the MiniSql call works today. |

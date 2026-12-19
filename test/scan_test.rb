@@ -81,11 +81,70 @@ class ScanTest < Minitest::Test
     assert_equal "SELECT '☺' , n\nFROM t JOIN u USING (id) WHERE id = :id", query.sql_for(%i[extra filtered])
   end
 
+  def test_literal_fragments_and_keyed_reads_without_running_host_code
+    before = Qsql.queries
+    queries, errors = scan(<<~'RUBY')
+      raise "don't load this file"
+      module ScanKeys
+        extend ::Qsql::Queries
+        fragment :live, "t.deleted_at IS NULL"
+        fragment :filter, <<~SQL
+          {live} AND t.author = :author
+        SQL
+        Rows = many(<<~SQL).group_by(:topic_id)
+          SELECT topic_id, id FROM t WHERE {live} /*mine*/
+        SQL
+        Rows.optional :mine, 'AND ({filter})'
+        Lookup = many('SELECT id FROM t WHERE {filter}')
+        Lookup.index_by(:id)
+      end
+    RUBY
+    assert_empty errors
+    rows, lookup = queries
+    assert_equal [:group, "topic_id"], rows.keyed
+    assert_equal [:index, "id"], lookup.keyed
+    assert_equal "SELECT topic_id, id FROM t WHERE t.deleted_at IS NULL AND (t.deleted_at IS NULL AND t.author = :author)",
+                 rows.sql_for([:mine])
+    assert_equal "SELECT id FROM t WHERE t.deleted_at IS NULL AND t.author = :author", lookup.sql_for([])
+    assert_equal before, Qsql.queries
+    refute Object.const_defined?(:ScanKeys, false)
+  end
+
+  def test_rejects_invalid_fragments_and_keying_without_repeating_the_location
+    prefix = "module SQL\n extend Qsql::Queries\n fragment :live, 'TRUE'\n Rows = many('SELECT 1 AS id')\n"
+    [
+      'fragment :live, "FALSE"', 'fragment :f, "{later}"', 'fragment :f, "#{raise}"', 'fragment(:f, "x") {}',
+      'fragment :f, "x", :extra', 'fragment "f", "x"', 'fragment :f, "x" if flag', 'fragment :f, "\\0"',
+      'fragment :f, "\\xff"', 'self.fragment :f, "x"', 'subquery :live, Rows', 'fragment :"bad-name", "x"',
+      'Rows.index_by(column)', 'Rows.group_by(:id) {}', 'Rows.index_by(:id, :other)', 'Rows.group_by(:"bad-name")',
+      'Q = many("x").group_by(:id).index_by(:id)', 'Q = many("x").group_by(:id) {}', 'Q = many("x")&.index_by(:id)',
+      'Q = many("x").group_by(*cols)', 'Q = one("x").index_by(:id)', 'Q = other.many("x").group_by(:id)'
+    ].each do |statement|
+      err = failure("#{prefix} #{statement}\nend")
+      assert_match(/:5\z/, err.location, statement)
+      refute err.message.start_with?("#{err.location}: "), err.message
+    end
+    error = failure("#{prefix} fragment :f, '{absent}'\nend")
+    assert_match(/\Aunknown fragment \{absent\}/, error.message)
+  end
+
+  def test_scan_bounds_repeated_fragment_expansion
+    source = +"module SQL\n extend Qsql::Queries\n fragment :f0, 'x'\n"
+    6.times { |i| source << " fragment :f#{i + 1}, '#{"{f#{i}}" * 8}'\n" }
+    assert_match(/exceed/, failure(source + " fragment :too_big, '#{'{f6}' * 8}'\nend").message)
+
+    queries, errors = scan(source + " Rows = many('SELECT 1 #{'/*more*/' * 5}')\n Rows.optional :more, '{f6}'\nend")
+    assert_empty errors
+    assert_equal "SELECT 1 ", queries.first.sql_for([])
+    error = assert_raises(Qsql::DefinitionError) { queries.first.sql_for([:more]) }
+    assert_match(/expanded optional parts exceed/, error.message)
+  end
+
   def test_rejects_nonliteral_or_unsupported_module_statements
     [
       'Q = many("#{raise}")', 'Q = many(SQL)', 'Q = many("a" + "b")', 'Q = many("x").custom_plan',
-      'Q = many("a") {}', 'Q = many("a") if env', 'Q = other.one("x")', 'helper', 'fragment :f, "a"',
-      'Rows.index_by(:id)', 'Rows.optional("p", "a")', 'Rows.optional(:p, x: dynamic)', 'Rows.optional(:p, **options)',
+      'Q = many("a") {}', 'Q = many("a") if env', 'Q = other.one("x")', 'helper', 'fragment :f, dynamic',
+      'Rows.index_by("id")', 'Rows.optional("p", "a")', 'Rows.optional(:p, x: dynamic)', 'Rows.optional(:p, **options)',
       'Rows.optional(:p, x: "a", x: "b")', 'Rows.optional(:p, x: "#{raise}")', 'Rows.custom_plan {}',
       'Rows.custom_plan(1)', 'Other.custom_plan', 'Rows&.custom_plan', 'if flag; Rows.custom_plan; end'
     ].each do |statement|
