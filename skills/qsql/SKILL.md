@@ -72,7 +72,7 @@ A key with no rows is absent from a keyed hash: use `hash[id]` or `hash.fetch(id
 
 Run `RelatedRecord.transform_values!(Related.call(db, ids:))` where the read already happens. The declaration is `RelatedRecord = Qsql::Rails.project(Related, "Status")` for a complete `.index_by` query. It replaces typed values in place, keeps keys, and does not load associations. On a later conversion error, discard the partly converted hash. Boot or explicitly prepare metadata for the model's current pool; `prepared?` checks readiness without I/O, and conversion never prepares on demand. Active Record callbacks may still issue SQL. [Projection and preparation](https://github.com/SamSaffron/qsql/blob/main/docs/rails.md#project-already-read-keyed-rows).
 
-For serializers calling Active Record's own `instantiate`, `config.qsql.preload_model_metadata = ["Account"]` warms Rails schema metadata at boot/reload without loading rows or checking the attributes.
+For serializers calling Active Record's own `instantiate`, `config.qsql.preload_model_metadata = ["Account"]` warms Rails schema metadata at boot/reload without loading rows or checking the attributes. Test with populated rows. For serializers that require MiniSql's `read_attribute_for_serialization` hook, use a separate `Scores.row { def read_attribute_for_serialization(name) = public_send(name) }` on that query. `--scan` accepts `.row` blocks containing only instance method definitions on `many` or `one`; it doesn't install or run them.
 
 ## Port MiniSql calls
 

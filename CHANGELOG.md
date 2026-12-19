@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--scan` accepts `.row` blocks containing only instance method definitions on `many` and `one` queries, without installing or executing the methods.
 - Flag supplied MiniSql parameters inside quoted SQL as `quoted_bind` instead of unused arguments in `qsql migrate inspect` and `check`. qsql leaves these literals unchanged.
 - `qsql migrate inspect` now points to uses of a local MiniSql builder outside its call chain (`builder_escape`), including permission helpers and plugin hooks that can add unseen SQL.
 - Support literal `fragment` declarations and `many` results keyed with `.index_by` or `.group_by` in `--scan`, without loading application Ruby. Report a declaration's source location only once.

@@ -110,6 +110,42 @@ class ScanTest < Minitest::Test
     refute Object.const_defined?(:ScanKeys, false)
   end
 
+  def test_scans_instance_methods_on_rows_without_installing_or_running_them
+    queries, errors = scan(<<~'RUBY')
+      module ReviewQueries
+        extend Qsql::Queries
+        Scores = many('SELECT 1 AS score /*filter*/')
+        Scores.row do
+          def read_attribute_for_serialization(attribute)
+            public_send(attribute)
+          end
+          def description = raise("not called")
+        end
+        Scores.optional :filter, 'WHERE :include'
+        Total = one('SELECT 1 AS total')
+        Total.row { def empty? = total.zero? }
+      end
+    RUBY
+    assert_empty errors
+    assert_equal %w[ReviewQueries::Scores ReviewQueries::Total], queries.map(&:name)
+    assert_equal "SELECT 1 AS score WHERE :include", queries.first.sql_for([:filter])
+    refute Object.const_defined?(:ReviewQueries, false)
+    assert_empty queries.first.instance_variable_get(:@row_blocks)
+  end
+
+  def test_row_decorators_do_not_hide_dynamic_configuration_or_query_patches
+    prefix = "module SQL\n extend Qsql::Queries\n Rows = many('SELECT 1 AS id')\n"
+    [
+      'Rows.row', 'Rows.row(&dynamic)', 'Rows.row(:foo) { def active? = true }',
+      'Rows.row { |row| def active? = true }', 'Rows.row { def self.load(result) = nil }',
+      'Rows.row { def active? = true; Rows.custom_plan }', 'Rows.row { include Extra }',
+      'Rows.row { def active? = true if enabled }', 'Rows.row { def active? = true; raise }',
+      'Rows.row { def active? = true; alias enabled? active? }', 'Rows.row do; def x = 1; rescue; nil; end',
+      'Rows.row { def hidden; Rows.custom_plan; end }', 'Other.row { def active? = true }',
+      "Ids = column('SELECT 1'); Ids.row { def active? = true }"
+    ].each { |statement| failure(prefix + " #{statement}\nend") }
+  end
+
   def test_rejects_invalid_fragments_and_keying_without_repeating_the_location
     prefix = "module SQL\n extend Qsql::Queries\n fragment :live, 'TRUE'\n Rows = many('SELECT 1 AS id')\n"
     [

@@ -177,6 +177,11 @@ module Qsql
         if constant(declaration.arguments.arguments.first) == "Qsql::Queries"
           @relative_extensions << [nesting.map { |prefix| "#{prefix}::Qsql" }, location(declaration)]
         end
+        # Row methods are not part of the SQL. Still look for hidden declarations
+        # and patches in their bodies, using the original lexical nesting.
+        statements.each do |stmt|
+          walk(stmt.block, nesting, false) if Prism::CallNode === stmt && stmt.name == :row && stmt.block
+        end
         @declarations << Declaration.new(name, statements, declaration, @path)
         @modules[name] ||= @declarations.last
         return
@@ -229,9 +234,17 @@ module Qsql
         elsif Prism::CallNode === stmt && stmt.name == :subquery && !stmt.receiver
           owner.send(:declare_subquery, *subquery(stmt), site)
         elsif Prism::CallNode === stmt && Prism::ConstantReadNode === stmt.receiver && (query = local[stmt.receiver.name]) &&
-              !stmt.block && stmt.call_operator_loc&.slice == "."
+              stmt.call_operator_loc&.slice == "."
           args = stmt.arguments&.arguments || []
-          if stmt.name == :custom_plan && args.empty?
+          if stmt.name == :row
+            block = stmt.block
+            unless %i[many one].include?(query.arity) && args.empty? && Prism::BlockNode === block && !block.parameters &&
+                   Prism::StatementsNode === block.body && block.body.body.all? { |node| Prism::DefNode === node && !node.receiver }
+              raise DefinitionError, "expected a .row block containing only instance method definitions on a many or one query"
+            end
+          elsif stmt.block
+            raise DefinitionError, "unexpected block on .#{stmt.name}"
+          elsif stmt.name == :custom_plan && args.empty?
             query.custom_plan
           elsif stmt.name == :optional && args.size == 2 && Prism::SymbolNode === args.first
             query.declare_optional(args.first.unescaped.to_sym, replacement(args.last), site)
@@ -242,7 +255,7 @@ module Qsql
           end
         else
           raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, fragment, subquery " \
-                                 "or direct .optional/.custom_plan/.index_by/.group_by on a preceding query"
+                                 "or direct .optional/.custom_plan/.index_by/.group_by/.row on a preceding query"
         end
       rescue DefinitionError => e
         error(site, e.message.delete_prefix("#{site}: "))

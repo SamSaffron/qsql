@@ -168,6 +168,16 @@ A check fails when PostgreSQL rejects the SQL or the mode doesn't fit the result
   ```
 
 - **Update consumers** of the result: `query_hash` String keys, `query_single` flattening, and code that assigns to MiniSql row attributes. On Rails sources, rescue the Active Record exception instead of `PG::...` and check any retry.
+- **Exercise populated serializers.** MiniSql rows implement `read_attribute_for_serialization`; plain qsql rows don't. If a serializer expects this hook, add it to just the query that feeds it. An empty collection won't exercise it. A [static scan](operations.md) checks the SQL, not the Ruby methods.
+
+  ```ruby
+  Scores.row do
+    def read_attribute_for_serialization(attribute)
+      public_send(attribute)
+    end
+  end
+  ```
+
 - **Compare results and effects, not SQL text.** MiniSql in Discourse renders values into the SQL; qsql sends typed binds. Run each implementation from the same initial state on disposable fixtures. Compare ordered values and Ruby types, affected counts, persisted state, and rollback. Cover `nil`, empty arrays, date and time boundaries and `json`/`jsonb` values. Don't run both versions of a write against live data.
 - **Check behavior the planner can't see.** For [permission scopes](queries.md#reuse-a-named-read-as-a-subquery), vary owner and viewer independently, including denied users and empty grants. For a retry, use two connections to reproduce the conflicting write and check the exception class, retry count and commit callbacks. For a feed, compare cursors, page boundaries and query counts, not just the first page.
 - **Audit** the new declarations with `qsql check --strict` ([checking](operations.md#check-and-show)).
