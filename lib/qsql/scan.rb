@@ -8,8 +8,9 @@ module Qsql
   # resolve host constants, invoke the registering constructors, or load files.
   class Scan
     MODES = %i[many one tuples column value exec].freeze
-    PATCHES = (MODES + %i[fragment subquery optional custom_plan index_by group_by skip_if_empty row has_many
-                          class_eval module_eval class_exec module_exec const_set remove_const]).freeze
+    ROW_MODIFIERS = %i[index_by group_by skip_if_empty].freeze
+    PATCHES = (MODES + ROW_MODIFIERS + %i[fragment subquery optional custom_plan row has_many
+                                          class_eval module_eval class_exec module_exec const_set remove_const]).freeze
     Location = Struct.new(:path, :lineno) do
       alias absolute_path path
       def to_s = "#{path.delete_prefix("#{Dir.pwd}/")}:#{lineno}"
@@ -38,7 +39,7 @@ module Qsql
       private def expansion_limit(parts) = Subquery::MAX_BYTES
       public :declare_optional
     end
-    private_constant :MODES, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedOwner, :ScannedQuery
+    private_constant :MODES, :ROW_MODIFIERS, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedOwner, :ScannedQuery
 
     def self.read(files) = new.read(files)
 
@@ -209,9 +210,7 @@ module Qsql
       statements.drop(1).each do |stmt|
         site = location(stmt)
         if Prism::ConstantWriteNode === stmt
-          call = stmt.value
-          keying = call if Prism::CallNode === call && %i[index_by group_by].include?(call.name)
-          call = keying.receiver if keying
+          call, modifiers = row_modifiers(stmt.value)
           unless Prism::CallNode === call && MODES.include?(call.name) && !call.receiver &&
                  !call.block && call.arguments&.arguments&.size == 1
             raise DefinitionError, "expected a direct query constructor with one literal SQL argument"
@@ -223,7 +222,7 @@ module Qsql
           site, imports = location(call), []
           sql = owner.send(:expand, literal(call.arguments.arguments.first), site, imports:)
           query = ScannedQuery.new(label, owner, call.name, sql, site, imports)
-          key_rows(query, keying) if keying
+          apply_modifiers(query, modifiers)
           local[stmt.name] = @queries[label] = query
         elsif Prism::CallNode === stmt && stmt.name == :fragment && !stmt.receiver
           args = stmt.arguments&.arguments
@@ -233,6 +232,12 @@ module Qsql
           owner.send(:declare_fragment, args.first.unescaped.to_sym, literal(args.last), site)
         elsif Prism::CallNode === stmt && stmt.name == :subquery && !stmt.receiver
           owner.send(:declare_subquery, *subquery(stmt), site)
+        elsif Prism::CallNode === stmt && ROW_MODIFIERS.include?(stmt.name)
+          receiver, modifiers = row_modifiers(stmt)
+          unless Prism::ConstantReadNode === receiver && (query = local[receiver.name])
+            raise DefinitionError, "expected a row modifier on a preceding query in #{name}"
+          end
+          apply_modifiers(query, modifiers)
         elsif Prism::CallNode === stmt && Prism::ConstantReadNode === stmt.receiver && (query = local[stmt.receiver.name]) &&
               stmt.call_operator_loc&.slice == "."
           args = stmt.arguments&.arguments || []
@@ -248,27 +253,42 @@ module Qsql
             query.custom_plan
           elsif stmt.name == :optional && args.size == 2 && Prism::SymbolNode === args.first
             query.declare_optional(args.first.unescaped.to_sym, replacement(args.last), site)
-          elsif %i[index_by group_by].include?(stmt.name)
-            key_rows(query, stmt)
           else
-            raise DefinitionError, "expected .custom_plan, .index_by(:key), .group_by(:key) or .optional(:part, literal SQL or marker hash)"
+            raise DefinitionError, "expected a row modifier, .custom_plan or .optional(:part, literal SQL or marker hash)"
           end
         else
           raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, fragment, subquery " \
-                                 "or direct .optional/.custom_plan/.index_by/.group_by/.row on a preceding query"
+                                 "or direct .optional/.custom_plan/.index_by/.group_by/.skip_if_empty/.row on a preceding query"
         end
       rescue DefinitionError => e
         error(site, e.message.delete_prefix("#{site}: "))
       end
     end
 
-    def key_rows(query, call)
-      args = call.arguments&.arguments
-      unless call.call_operator_loc&.slice == "." && !call.block && args&.size == 1 && Prism::SymbolNode === args.first
-        raise DefinitionError, "expected .#{call.name}(:key) with a literal symbol"
+    # Peel off only the literal, chainable modifiers. The caller still checks
+    # the root is a direct constructor or an earlier local query constant.
+    def row_modifiers(node)
+      modifiers = []
+      while Prism::CallNode === node && ROW_MODIFIERS.include?(node.name)
+        args = node.arguments&.arguments
+        unless node.call_operator_loc&.slice == "." && !node.block && args&.size == 1 && Prism::SymbolNode === args.first
+          raise DefinitionError, "expected .#{node.name} with one literal symbol"
+        end
+        modifiers << node
+        node = node.receiver
       end
-      key = args.first.unescaped.to_sym
-      call.name == :index_by ? query.index_by(key) : query.group_by(key)
+      [node, modifiers]
+    end
+
+    def apply_modifiers(query, modifiers)
+      modifiers.reverse_each do |call|
+        key = call.arguments.arguments.first.unescaped.to_sym
+        case call.name
+        when :index_by then query.index_by(key)
+        when :group_by then query.group_by(key)
+        when :skip_if_empty then query.skip_if_empty(key)
+        end
+      end
     end
 
     # subquery :name, Query or Query.variant(:part, ...), binds: { from: :to }

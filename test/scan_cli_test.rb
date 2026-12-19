@@ -91,6 +91,26 @@ class ScanCliTest < QsqlTest
     Object.send(:remove_const, :ScanParity) if Object.const_defined?(:ScanParity, false)
   end
 
+  def test_keyed_skip_if_empty_validates_the_array_type_without_loading_the_file
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "lookup.rb")
+      source = <<~'RUBY'
+        raise 'never load'
+        module Lookup
+          extend Qsql::Queries
+          Rows = many('SELECT id FROM topics WHERE id = ANY(:ids::int[])')
+          Rows.index_by(:id).skip_if_empty(:ids)
+        end
+      RUBY
+      File.write(path, source)
+      checked = json(0, "check", "--scan", "--strict", path).first
+      assert_equal "ids", checked.fetch("skip_if_empty")
+      File.write(path, source.sub("ANY(:ids::int[])", ":ids::int"))
+      failed = json(1, "check", "--scan", "--strict", path).first
+      assert_match(/needs an array bind/, failed.fetch("message"))
+    end
+  end
+
   def test_subquery_imports_across_files_match_runtime_declarations_in_any_order
     before = Qsql.queries
     Dir.mktmpdir do |dir|

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--scan` accepts literal `.skip_if_empty(:ids)` on `many` queries, including chains with `.index_by` or `.group_by`. `check --scan` now validates the array bind just as it does when loading Ruby.
 - `--scan` accepts `.row` blocks containing only instance method definitions on `many` and `one` queries, without installing or executing the methods.
 - Flag supplied MiniSql parameters inside quoted SQL as `quoted_bind` instead of unused arguments in `qsql migrate inspect` and `check`. qsql leaves these literals unchanged.
 - `qsql migrate inspect` now points to uses of a local MiniSql builder outside its call chain (`builder_escape`), including permission helpers and plugin hooks that can add unseen SQL.

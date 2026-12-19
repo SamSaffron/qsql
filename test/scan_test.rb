@@ -110,6 +110,39 @@ class ScanTest < Minitest::Test
     refute Object.const_defined?(:ScanKeys, false)
   end
 
+  def test_skip_if_empty_on_a_constructor_or_an_earlier_many_query
+    queries, errors = scan(<<~'RUBY')
+      raise 'never load'
+      module ThreadQueries
+        extend Qsql::Queries
+        Ranges = many('SELECT thread_id FROM messages WHERE thread_id = ANY(:ids)')
+        Ranges.index_by(:thread_id).skip_if_empty(:ids)
+        Replies = many(<<~SQL).skip_if_empty(:ids).group_by(:thread_id)
+          SELECT thread_id, id FROM messages WHERE thread_id = ANY(:ids)
+        SQL
+        Messages = many('SELECT id FROM messages WHERE id = ANY(:message_ids)')
+        Messages.skip_if_empty :message_ids
+        Plain = many('SELECT 1')
+      end
+    RUBY
+    assert_empty errors
+    assert_equal [:ids, :ids, :message_ids, nil], queries.map(&:empty_bind)
+    assert_equal [[:index, "thread_id"], [:group, "thread_id"], nil, nil], queries.map(&:keyed)
+  end
+
+  def test_rejects_dynamic_or_invalid_skip_if_empty_chains
+    [
+      'Rows.skip_if_empty(bind)', 'Rows.skip_if_empty("ids")', 'Rows.skip_if_empty(:ids, :more)',
+      'Rows.skip_if_empty(:ids) {}', 'Rows&.skip_if_empty(:ids)', 'Rows.skip_if_empty(:ids).group_by(key)',
+      'Rows.group_by(:id).skip_if_empty(:"#{raise}")', 'Rows.skip_if_empty(:ids).skip_if_empty(:other)',
+      'Rows.custom_plan.skip_if_empty(:ids)', 'Other.skip_if_empty(:ids)', 'Copy = Rows.skip_if_empty(:ids)',
+      'Q = one("x").skip_if_empty(:ids)', 'Q = many("x").index_by(:id)&.skip_if_empty(:ids)',
+      'Q = many("x").skip_if_empty(:ids).then { raise }'
+    ].each do |statement|
+      failure("module SQL; extend Qsql::Queries; Rows = many('SELECT 1'); #{statement}; end")
+    end
+  end
+
   def test_scans_instance_methods_on_rows_without_installing_or_running_them
     queries, errors = scan(<<~'RUBY')
       module ReviewQueries
