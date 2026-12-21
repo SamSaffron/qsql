@@ -1,22 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
-- `qsql callers NAME --facade DB PATH` recognizes `DB.call(Query, ...)` and `DB.pipeline` without loading the application. Pipeline calls through shadowed block parameters are no longer reported as certain.
-- `--scan` accepts literal `.skip_if_empty(:ids)` on `many` queries, including chains with `.index_by` or `.group_by`. `check --scan` now validates the array bind just as it does when loading Ruby.
-- `--scan` accepts `.row` blocks containing only instance method definitions on `many` and `one` queries, without installing or executing the methods.
-- Flag supplied MiniSql parameters inside quoted SQL as `quoted_bind` instead of unused arguments in `qsql migrate inspect` and `check`. qsql leaves these literals unchanged.
-- `qsql migrate inspect` now points to uses of a local MiniSql builder outside its call chain (`builder_escape`), including permission helpers and plugin hooks that can add unseen SQL.
-- Support literal `fragment` declarations and `many` results keyed with `.index_by` or `.group_by` in `--scan`, without loading application Ruby. Report a declaration's source location only once.
-- Warn about MiniSql list expansion inside `ARRAY[:ids]` in `qsql migrate inspect` and `check`. Commas inside array constructors no longer count as extra result columns.
+Build query calls across helpers, reuse named reads as subqueries, and audit inline declarations and MiniSql migrations without loading application Ruby.
+
+### Query composition
+
+- Start with `Query.build(**binds)`, add declared optional parts and their binds with `.use(:part, **binds)`, and execute with `.call(db)`. For pipelines and association plans, `.resolve` returns the canonical statement and frozen bind hash without database I/O. [Building a call](docs/queries.md#build-a-call-across-helpers)
+- Import a named, non-locking read or fixed variant with `subquery :visible, ::Access::Topics, binds: { viewer: :owner }` and inline it with `IN {visible}`. qsql checks imported bind types against the standalone query. `check` warns about simple cases where a consumer CTE may shadow an imported table, and `show --json` and `callers` report imports. Finish declaring a source query before importing it. [Named subqueries](docs/queries.md#reuse-a-named-read-as-a-subquery)
+
+### CLI and migration tooling
+
+- Add `--scan` to `qsql list`, `show`, `check` and `affected` to parse literal query declarations in application files without executing the Ruby. Scan supports literal fragments and subquery imports, `.index_by` and `.group_by`, and `.skip_if_empty` on `many` with the same array-bind check as loaded queries. Method-only `.row` blocks on `many` and `one` are accepted without installing or running the methods. This option does not change Rails query loading. [Supported declarations](docs/operations.md#scan-without-loading-application-code)
+- Add `qsql migrate inspect` to inventory MiniSql calls offline and `qsql migrate check` to plan static candidates against PostgreSQL without executing the statements. Diagnostics flag list expansion in `IN (:ids)` and `ARRAY[:ids]`, supplied parameters inside quoted SQL (`quoted_bind`), and builders passed outside their call chain (`builder_escape`). Commas inside array constructors no longer inflate the inferred column count. Neither command rewrites files or proves migration parity. [MiniSql migration guide](docs/migration.md)
+- `qsql callers` reports `.build` sites and possible `.use` sites for variant searches. Pass `--facade DB` to recognize an application's `DB.call(Query, ...)` and `DB.pipeline` without loading it. Calls through shadowed pipeline block parameters are no longer reported as certain. [Finding Ruby callers](docs/operations.md#find-ruby-callers)
+- `qsql check --static-sql` also checks that subquery declarations use a query constant or a literal variant selection and literal bind mappings.
+
+### Rails support and fixes
+
+- Support built-in `json`, `jsonb`, `inet` and `inet[]` columns in Active Record hydration and keyed-row projection. Rails retains the distinction between JSON `null` and SQL `NULL` without changing ordinary qsql row readers. Custom attribute types on these columns still require a finder. [Rails column support](docs/rails.md#json-jsonb-and-inet-columns)
 - Encode `timestamp` and `timestamp[]` binds in UTC without mutating `Time` values or losing a `DateTime`'s offset and fractional seconds. Frozen times work in direct calls and pipelines.
-- Decode IPv6 addresses with dotted IPv4 suffixes on affected `pg` versions, and support `json` 3 with older `pg` JSON codecs. These fixes are local to qsql's type maps.
-- Add `qsql migrate inspect` to inventory MiniSql calls without loading the app. `qsql migrate check` tests the mechanical port of static statements against PostgreSQL and keeps the caller warnings alongside each result.
-- Reuse a named read or fixed variant in other queries with `subquery :visible, Access::Topics, binds: { viewer: :owner }`. Check imported bind types independently and expose imports in `--scan`, `show --json` and `callers`.
-- Hydrate Active Record models with built-in `json`, `jsonb`, `inet` and `inet[]` columns. Preserve JSON `null` vs SQL `NULL` for Rails while keeping ordinary row readers unchanged.
-- Build a call across helpers with `Query.build`, `.use(:part, **binds)` and `.call(db)`. `.resolve` returns the existing statement and its keywords for a pipeline or association plan.
-- Add `--scan` to `qsql list`, `show`, `check` and `affected` for literal query modules in application files, without loading the host Ruby. `qsql callers` recognizes `.build` and reports possible `.use` sites for variant searches.
-- Reject invalid encodings and NULs in fragment and optional SQL before trimming whitespace.
+- Decode IPv6 addresses with dotted IPv4 suffixes on affected `pg` versions and support `json` 3 with older `pg` JSON codecs without changing the application's type maps.
+- Reject invalid encodings and NUL bytes in fragment and optional SQL before trimming whitespace.
 
 ## 0.4.0
 
