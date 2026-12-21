@@ -112,7 +112,12 @@ module Qsql
 
     def label = @label ||= (@parts.empty? ? @query.name : "#{@query.name}[#{@parts.join(',')}]".freeze)
     def compiled? = !@params.nil?
-    def custom_plan? = @query.custom_plan?
+    def custom_plan?
+      return @custom_plan unless @custom_plan.nil?
+      result = @query.custom_plan_for?(@parts)
+      @custom_plan = result if @query.sealed?
+      result
+    end
     def local_result_types? = @local_result_types
 
     # Does this statement modify rows or take row locks? See SQL.write_reason. Known once compiled.
@@ -214,6 +219,7 @@ module Qsql
         @row_class = @query.row_class_for(self)
         define_call(params)
         @compile_input = nil
+        @custom_plan = @query.custom_plan_for?(@parts)
         @param_signature = param_signature
         @params = params
       end
@@ -493,14 +499,39 @@ module Qsql
 
     # Plan every call with its real values instead of reusing one prepared plan. Use it when the
     # best plan depends on the values: skewed data, or a LIMIT that swings from 1 to 10,000.
-    # It costs a parse and a plan per call.
-    def custom_plan
+    # Pass declared optional part names to apply custom planning only to variants that include any
+    # of those parts, leaving the base query and other variants prepared. It costs a parse and a
+    # plan per call.
+    def custom_plan(*parts)
+      declare_custom_plan(parts, caller_locations(1, 1).first)
+    end
+
+    private def declare_custom_plan(parts, location)
       definable!
-      @custom_plan = true
+      if parts.empty?
+        @custom_plan_all = true
+        return self
+      end
+      site = "#{location.path.delete_prefix("#{Dir.pwd}/")}:#{location.lineno}"
+      validated = parts.map do |raw|
+        part = Statement.parse_identifier(raw, WORD_IDENTIFIER)
+        unless part && @optionals.key?(part)
+          raise DefinitionError, "#{site}: unknown optional part #{raw.inspect}; declared: #{@optionals.keys.inspect}"
+        end
+        part
+      end
+      targets = (@custom_plan_parts ||= {})
+      validated.each { |part| targets[part] = true }
       self
     end
 
-    def custom_plan? = @custom_plan
+    def custom_plan_for?(parts)
+      return true if @custom_plan_all
+      return false unless @custom_plan_parts && !parts.empty?
+      parts.any? { |part| @custom_plan_parts.key?(part) }
+    end
+
+    def custom_plan? = !!@custom_plan_all
 
     # Add plain Ruby methods to the generated row class.
     def row(&block)
@@ -556,6 +587,7 @@ module Qsql
     end
 
     def seal!(reason = :compiled) = @sealed ||= reason
+    def sealed? = !@sealed.nil?
 
     private
 

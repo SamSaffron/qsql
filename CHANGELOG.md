@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0
+
+Per-part custom query planning, mixed unprepared pipeline calls, Rails `prepared_statements` parity, first-class `--scan` support in `rake qsql:check`, same-file query module reopening, and microsecond timestamp parity with Active Record.
+
+### Query planning and pipelines
+
+- Support per-part `Query.custom_plan(:part, ...)` so variants activating volatile optional parts execute via unnamed `exec_params` (custom plan with real bind values) while the base query and other variants stay prepared. `qsql check` and `qsql show` report per-variant `plan=custom` and skip generic-plan sequential scan warnings only for custom-planned variants. [Plans and schemas](docs/queries.md#plans-and-schemas)
+- Add `Pipeline#unprepared` (`p.unprepared.call(Query, **binds)`) to run individual calls unnamed inside a prepared `db.pipeline` while preserving pipeline collection and write-policy checks. `qsql callers` recognizes `p.unprepared.call(...)` and `db.unprepared.pipeline`.
+
+### Inline query scanning and Rails checks
+
+- Add `config.qsql.scan_globs` so `rake qsql:check` and `rake qsql:check:json` audit inline model and service query modules via `--scan` alongside standalone `query_globs`, without loading those files at boot, reload, or check time. Overlap between `query_globs` and `scan_globs` fails fast before connecting. [Boot and query discovery](docs/rails.md#boot-and-query-discovery)
+- Allow `--scan` to reopen a query module unconditionally within the same enclosing class/module and file (for example, placing `module SQL` blocks next to each method, with optional repeated `extend ::Qsql::Queries`), while continuing to reject cross-file, conditional, and mismatched-scope reopenings. `--scan` also accepts `Query.custom_plan(:part, ...)` and chaining `.custom_plan` directly on query constructors (`many(<<~SQL).custom_plan`). [Supported declarations](docs/operations.md#scan-without-loading-application-code)
+
+### Rails and PostgreSQL parity
+
+- Respect Rails' `prepared_statements: false` database configuration and `ActiveRecord.disable_prepared_statements` in `Qsql::Rails::Source` (matching `DirectSource`), and yield `db.unprepared` inside Active Record `unprepared_statement` blocks without reconfiguring the wrapped connection.
+- Truncate sub-microseconds (`floor(6)`) on `timestamp` and `timestamptz` binds (including arrays and pipelines), matching Active Record, MiniSql, and PostgreSQL's binary encoder so nanosecond `Time` values such as `Time.now` or Active Support `end_of_day` don't round up.
+
 ## 0.5.0
 
 Build query calls across helpers, reuse named reads as subqueries, and audit inline declarations and MiniSql migrations without loading application Ruby.

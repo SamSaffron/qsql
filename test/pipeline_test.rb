@@ -377,12 +377,82 @@ class PipelineTest < QsqlTest
       refute q::Uncompiled.compiled?, "calling a finished pipeline must not compile the statement"
       assert_equal 0, describes
 
+      unprepared_error = assert_raises(Qsql::Error) { pipeline.unprepared.call(q::Uncompiled, id: 1) }
+      assert_equal "add statements inside the pipeline block", unprepared_error.message
+      refute q::Uncompiled.compiled?
+
       bad_bind_error = assert_raises(Qsql::Error) { pipeline.call(q::Compiled, unexpected: 1) }
       assert_equal "add statements inside the pipeline block", bad_bind_error.message
 
       enqueue_error = assert_raises(Qsql::Error) { pipeline.__send__(:enqueue, q::Compiled, []) }
       assert_equal "add statements inside the pipeline block", enqueue_error.message
     end
+  end
+
+  def test_pipeline_unprepared_mixes_prepared_and_unnamed_calls_in_one_batch
+    q = queries do
+      const_set(:ByIds, many("SELECT id FROM users WHERE id = ANY(:ids) ORDER BY id").skip_if_empty(:ids))
+      const_set(:WithPart, column("SELECT id FROM topics WHERE visible /*in_category*/ ORDER BY id LIMIT :limit"))
+      self::WithPart.optional(:in_category, "AND category_id = :category_id")
+      self::WithPart.custom_plan(:in_category)
+    end
+    events = []
+    sub = Qsql.subscribe { |event| events << [event.label, event.prepared] }
+
+    # Unprepared before prepared for the exact same statement, plus empty skip and per-part custom_plan.
+    u1 = u2 = u3 = skipped = base_t = cat_t = nil
+    @batch_db.pipeline do |p|
+      assert_same p.unprepared, p.unprepared.unprepared
+      u1 = p.unprepared.call(Forum::UserById, id: 1)
+      u2 = p.call(Forum::UserById, id: 2)
+      u3 = p.unprepared.call(Forum::UserById, id: 3)
+      skipped = p.unprepared.call(q::ByIds, ids: [])
+      base_t = p.call(q::WithPart, limit: 1)
+      cat_t = p.call(q::WithPart.variant(:in_category), category_id: 1, limit: 1)
+    end
+    assert_equal %w[user1 user2 user3], [u1.value.username, u2.value.username, u3.value.username]
+    assert_empty skipped.value
+    assert_equal 1, base_t.value.size
+    refute_nil cat_t.value
+    assert_equal [
+      [Forum::UserById.label, false],
+      [Forum::UserById.label, true],
+      [Forum::UserById.label, false],
+      [q::WithPart.label, true],
+      [q::WithPart.variant(:in_category).label, false]
+    ], events
+    assert_equal [Forum::UserById.pg_name, q::WithPart.pg_name].sort, prepared_names.sort
+
+    # On an unprepared DB, p.unprepared returns p itself and prepares nothing.
+    @batch_db.reset_session!(:deallocate_all)
+    handle = @batch_db.unprepared.pipeline do |p|
+      assert_same p, p.unprepared
+      p.unprepared.call(Forum::UserById, id: 1)
+    end
+    assert_equal "user1", handle.value.username
+    assert_empty prepared_names
+  ensure
+    Qsql.unsubscribe(sub) if sub
+  end
+
+  def test_pipeline_unprepared_enforces_write_policy_at_enqueue_and_send
+    q = queries { const_set(:Touch, exec("UPDATE users SET username = username WHERE id = :id")) }
+    q::Touch.compile!(@batch_db)
+    allowed_checks = []
+    send_checks = []
+    policy = Object.new
+    policy.define_singleton_method(:check_write_allowed!) { |stmt| allowed_checks << stmt.label }
+    policy.define_singleton_method(:check_write!) { |stmt| send_checks << stmt.label }
+    policy.define_singleton_method(:translate_pg_error) { |err, *| err }
+    @batch_db.policy = policy
+
+    count = @batch_db.pipeline { |p| p.unprepared.call(q::Touch, id: -1) }.value
+    assert_equal 0, count
+    assert_equal [q::Touch.label], allowed_checks
+    assert_equal [q::Touch.label], send_checks
+    assert_empty prepared_names
+  ensure
+    @batch_db.policy = nil
   end
 
   private

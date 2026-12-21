@@ -66,6 +66,41 @@ class ReadingTest < QsqlTest
     assert_equal expected, q::Stamp.call(db, stamp: stamp.to_datetime)
   end
 
+  def test_timestamp_and_timestamptz_truncate_sub_microseconds
+    q = queries do
+      const_set(:Ts, value("SELECT :at::timestamp"))
+      const_set(:Tstz, value("SELECT :at::timestamptz"))
+      const_set(:TsArr, value("SELECT :ats::timestamp[]"))
+      const_set(:TstzArr, value("SELECT :ats::timestamptz[]"))
+    end
+    end_of_day = Time.utc(2026, 3, 4, 23, 59, 59, 999_999.999r).freeze
+    offset_eod = Time.new(2026, 3, 4, 23, 59, 59.999999999r, "+05:30").freeze
+    linux_now  = Time.utc(2026, 3, 4, 12, 0, 0, 123_456.789r).freeze
+    pre_epoch  = Time.utc(1969, 12, 31, 23, 59, 59, 999_999.999r).freeze
+
+    expected_eod    = Time.utc(2026, 3, 4, 23, 59, 59, 999_999)
+    expected_offset = Time.utc(2026, 3, 4, 18, 29, 59, 999_999)
+    expected_now    = Time.utc(2026, 3, 4, 12, 0, 0, 123_456)
+    expected_pre    = Time.utc(1969, 12, 31, 23, 59, 59, 999_999)
+
+    [q::Ts, q::Tstz].each do |stmt|
+      assert_equal expected_eod, stmt.call(db, at: end_of_day).getutc
+      assert_equal expected_offset, stmt.call(db, at: offset_eod).getutc
+      assert_equal expected_offset, stmt.call(db, at: offset_eod.to_datetime).getutc
+      assert_equal expected_now, stmt.call(db, at: linux_now).getutc
+      assert_equal expected_pre, stmt.call(db, at: pre_epoch).getutc
+    end
+
+    ts_arr, tstz_arr = db.pipeline do |p|
+      [
+        p.call(q::TsArr, ats: [end_of_day, offset_eod.to_datetime, nil, pre_epoch]),
+        p.call(q::TstzArr, ats: [end_of_day, offset_eod, linux_now, nil])
+      ]
+    end
+    assert_equal [expected_eod, expected_offset, nil, expected_pre], ts_arr.value
+    assert_equal [expected_eod, expected_offset, expected_now, nil], tstz_arr.value.map { |t| t&.getutc }
+  end
+
   def test_pipeline_timestamp_array_keeps_frozen_times_and_nulls
     q = queries { const_set(:Stamps, value("SELECT :stamps::timestamp[]")) }
     stamp = Time.new(2026, 3, 4, 23, 0, 0, "-04:00").freeze
@@ -705,6 +740,68 @@ class ConnectionTest < QsqlTest
     assert_empty prepared
   end
 
+  def test_custom_plan_parts_only_leave_matching_variants_unprepared
+    db.reset_session!(:deallocate_all)
+    q = queries do
+      const_set(:Topics, column("SELECT id FROM topics WHERE visible /*in_category*/ /*by_author*/ ORDER BY id LIMIT :limit"))
+      self::Topics.optional(:in_category, "AND category_id = :category_id")
+      self::Topics.optional(:by_author, "AND user_id = :author_id")
+    end
+    pre_variant = q::Topics.variant(:in_category)
+    refute pre_variant.custom_plan?
+
+    # Validation is atomic: a failing call must not partially apply valid parts.
+    assert_raises(Qsql::DefinitionError) { q::Topics.custom_plan(:in_category, :missing) }
+    refute pre_variant.custom_plan?
+    assert_raises(Qsql::DefinitionError) { q::Topics.custom_plan(1) }
+
+    q::Topics.custom_plan(:in_category)
+    refute q::Topics.custom_plan?
+    refute q::Topics.variant(:by_author).custom_plan?
+    assert pre_variant.custom_plan?, "variant created before custom_plan(:part) must pick up the flag"
+    assert q::Topics.variant(:by_author, :in_category).custom_plan?
+
+    events = []
+    sub = Qsql.subscribe { |event| events << [event.label, event.prepared] }
+    begin
+      q::Topics.call(db, limit: 2)
+      q::Topics.variant(:by_author).call(db, author_id: 1, limit: 2)
+      pre_variant.call(db, category_id: 1, limit: 2)
+      q::Topics.build(limit: 2).use(:by_author, author_id: 1).use(:in_category, category_id: 1).call(db)
+      q::Topics.build(limit: 2).use(:by_author, author_id: 1).call(db)
+    ensure
+      Qsql.unsubscribe(sub)
+    end
+
+    assert_equal [
+      [q::Topics.label, true],
+      [q::Topics.variant(:by_author).label, true],
+      [pre_variant.label, false],
+      [q::Topics.variant(:by_author, :in_category).label, false],
+      [q::Topics.variant(:by_author).label, true]
+    ], events
+    assert_equal [q::Topics.pg_name, q::Topics.variant(:by_author).pg_name].sort, db.prepared.sort
+    assert_equal [q::Topics.sql, q::Topics.variant(:by_author).sql].sort, prepared.sort unless pooled?
+    assert_match(/already compiled/, assert_raises(Qsql::DefinitionError) { q::Topics.custom_plan(:by_author) }.message)
+  end
+
+  def test_custom_plan_parts_accumulate_and_widen_to_whole_query
+    q = queries do
+      const_set(:Q, column("SELECT id FROM topics WHERE true /*a*/ /*b*/ /*c*/"))
+      self::Q.optional(:a, "AND id > 0").optional(:b, "AND id > 0").optional(:c, "AND id > 0")
+      self::Q.custom_plan(:a).custom_plan("b")
+    end
+    refute q::Q.custom_plan?
+    assert q::Q.variant(:a).custom_plan?
+    assert q::Q.variant(:b).custom_plan?
+    refute q::Q.variant(:c).custom_plan?
+    assert q::Q.variant(:a, :c).custom_plan?
+
+    q::Q.custom_plan
+    assert q::Q.custom_plan?
+    assert q::Q.variant(:c).custom_plan?
+  end
+
   def test_prepare_false_never_prepares
     plain = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact), prepare: false)
     assert_equal "user1", Forum::UserById.call(plain, id: 1).username
@@ -903,6 +1000,18 @@ class CheckTest < QsqlTest
     assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 5000).first.status
     q = queries { const_set(:Scan, many("SELECT id FROM posts WHERE raw = :raw").custom_plan) }
     assert_equal :ok, Qsql::Check.run(db, [q::Scan], seq_scan_rows: 500).first.status
+
+    part_q = queries do
+      const_set(:Partial, many("SELECT id FROM posts WHERE raw = :raw /*skewed*/ /*plain*/"))
+      self::Partial.optional(:skewed, "AND topic_id = :topic_id")
+      self::Partial.optional(:plain, "AND user_id = :user_id")
+      self::Partial.custom_plan(:skewed)
+    end
+    by_name = Qsql::Check.run(db, [part_q::Partial], seq_scan_rows: 500).to_h { |r| [r.name, [r.status, r.plan]] }
+    assert_equal [:warn, "prepared"], by_name[part_q::Partial.label]
+    assert_equal [:warn, "prepared"], by_name[part_q::Partial.variant(:plain).label]
+    assert_equal [:ok, "custom"], by_name[part_q::Partial.variant(:skewed).label]
+    assert_equal [:ok, "custom"], by_name[part_q::Partial.variant(:plain, :skewed).label]
   end
 
   def test_every_combination_of_optional_parts_is_checked

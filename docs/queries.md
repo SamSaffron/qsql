@@ -16,7 +16,7 @@ Keep the handle inside the lease. Nested standalone leases on the same thread or
 
 Pass only the keywords that the selected statement uses. Integer validation follows PostgreSQL's `pg` encoder (`int2`, `int4`, `int8`, `oid`, `oid[]`, and any other integer-encoded type): non-integer values and strings like `"12abc"` raise `ArgumentError` (with `Qsql::InvalidBind` as cause), naming the bind, query, and definition without echoing the supplied value. Missing and unknown keywords get query-aware errors outside production by default. For that extra context in production, set `Qsql.diagnostics = true`, `QSQL_DIAGNOSTICS=1`, or Rails `config.qsql.diagnostics` **before compiling**. With diagnostics off, Ruby reports its normal keyword errors.
 
-For `timestamp without time zone`, qsql converts `Time` and `DateTime` binds to UTC without changing the caller's value. PostgreSQL rounds to microseconds. Prefer an exclusive upper bound (`created_at < :next_day`) or use `end_date.to_time.getutc.floor(6)` to match an inclusive Rails `end_of_day`.
+For `timestamp without time zone`, qsql converts `Time` and `DateTime` binds to UTC without changing the caller's value. Both `timestamp` and `timestamptz` binds truncate sub-microseconds (`floor(6)`) before encoding—matching Active Record, MiniSql, and PostgreSQL's binary format so nanosecond values such as `Time.now` or Active Support's `end_of_day` (`.999999999`) don't round up. Prefer an exclusive upper bound (`created_at < :next_day`) when querying whole days.
 
 For `json` and `jsonb` binds, pass a `Hash` or `Array` (or `nil`); binding a Ruby `String` such as `'{"a":1}'` stores a JSON string because `pg`'s JSON encoder serializes strings. Named binds follow PostgreSQL lexical rules: `arr[:hi]` is parsed as a bind subscript (`arr[$1]`), so for an array slice with an omitted lower bound and a column upper bound write `arr[:"hi"]` or `arr[1:hi]`. Declared SQL must be valid UTF-8 (or ASCII-only in an ASCII-compatible encoding) with no NUL bytes, and compilation fails closed if PostgreSQL describes a different parameter count than qsql's binds.
 
@@ -82,7 +82,7 @@ ByAuthor = Topics.variant(:by_author)
 
 Declare every replacement up front, including multi-marker changes; an optional part replaces every occurrence of its `/*marker*/` in the template. Two parts that target the same marker are alternatives; selecting both raises. Reusing a fragment or part name also raises, with both declaration sites. Variants share the same selected columns and types. `ByAuthor.call(db, limit: 30, author: "sam")` uses only the binds in its SQL; the base query takes just `limit:`. `Qsql.boot!` compiles the base, individual parts, and variants already selected by declarations. Other combinations compile on first use. [Inspect an exact variant or check all combinations](operations.md#check-and-show).
 
-Declaration names accept a `Symbol` or plain ASCII `String` matching the relevant identifier rule: `/\A[a-z_][a-z0-9_]*\z/` for `index_by`, `group_by`, and `has_many` (`name`, `key:`, `foreign_key:`, `pluck:`); `/\A[a-z_]\w*\z/` for `skip_if_empty` and `has_many` `bind:`; and `/\A\w+\z/` for `fragment`, `optional`, and marker names. Runtime selectors (`variant(...)` and `.with(...)`) require declared `Symbol` names and keep bounded lookup caches.
+Declaration names accept a `Symbol` or plain ASCII `String` matching the relevant identifier rule: `/\A[a-z_][a-z0-9_]*\z/` for `index_by`, `group_by`, and `has_many` (`name`, `key:`, `foreign_key:`, `pluck:`); `/\A[a-z_]\w*\z/` for `skip_if_empty` and `has_many` `bind:`; and `/\A\w+\z/` for `fragment`, `optional`, `custom_plan` part names, and marker names. Runtime selectors (`variant(...)` and `.with(...)`) require declared `Symbol` names and keep bounded lookup caches.
 
 ### Reuse a named read as a subquery
 
@@ -202,7 +202,16 @@ A standalone statement failure raises `Qsql::PipelineError` with the query label
 
 ## Plans and schemas
 
-Prepared statements are the default. Use `Query.custom_plan` or `db.unprepared` when actual bind values should determine the plan on every call. `db.unprepared` shares the connection, transaction, and caches; the unnamed path neither uses nor evicts named plans. Set `prepare: false` on the connection or pool to default to unnamed execution.
+Prepared statements are the default. Under PostgreSQL's default `plan_cache_mode = auto`, a named prepared statement runs five custom plans on a connection and then switches to a cached generic plan if its estimated cost looks cheaper. When data skew or bind ranges cause huge plan variance—e.g. a category or tenant holding half the table, `LIMIT` swinging from 1 to 10,000, `ANY(:ids)` ranging from 1 to thousands of elements, or `LIKE :pattern` alternating between prefix and substring matches—that generic plan can be far slower than planning with the real values.
+
+Leave a query or call unprepared so PostgreSQL runs it on the unnamed extended-protocol path (`exec_params` / `send_query_params`), building a fresh custom plan from the actual bind values on every execution while keeping out-of-band binds, binary decoding, and `pg_stat_statements` normalization:
+
+- **Whole query:** `TopicPosts.custom_plan` or `TopicPosts = many(<<~SQL).custom_plan` forces the query and all its variants onto unnamed execution.
+- **Specific optional parts:** `LatestTopics.custom_plan(:in_category, :search)` taints any variant that includes `:in_category` **or** `:search` (whether selected via `.variant(...)` or `.build`/`.use`), while keeping the base query and other variants prepared.
+- **Call site / pipeline:** `Query.call(db.unprepared, ...)` shares the connection, transaction, and caches without using or evicting named plans. Inside a mixed `db.pipeline`, use `p.unprepared.call(Query, ...)` to run individual entries unprepared alongside prepared calls in the same batch.
+- **Boot-time override / connection default:** calling `.custom_plan` on named query constants before `Qsql.boot!` works as a config-driven kill switch. Set `prepare: false` on the connection or pool (Rails: `config.qsql.prepare = false`) to default an entire database or site to unnamed execution. To keep parse trees cached while always custom-planning across a role, configure `ALTER ROLE ... SET plan_cache_mode = force_custom_plan` in PostgreSQL rather than mutating session state in pooled leases.
+
+`qsql check` and `qsql show` report `plan=custom` for custom-planned statements and skip generic-plan sequential scan warnings on them. Because `subquery` embeds SQL only, a source query's `custom_plan` declaration does not propagate to consumers—declare `custom_plan` on the consumer if its plan depends on the values.
 
 With libpq 17+ protocol Close support, `max_prepared` (default 1,000) caps the connection's prepared statements by closing the least recently used names. A pipeline can briefly exceed the cap until Sync. Use `db.reset_session!` instead of declaring reset SQL ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries) · [PgBouncer](operations.md#behind-pgbouncer)).
 

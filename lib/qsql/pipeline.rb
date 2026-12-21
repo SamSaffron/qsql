@@ -34,8 +34,16 @@ module Qsql
       def settled? = @settled
     end
 
+    # A view of the same pipeline that queues individual calls as unnamed statements.
+    # Delegates into the root pipeline so collection state and write-policy checks stay unified.
+    class Unprepared
+      def initialize(pipeline) = @pipeline = pipeline
+      def call(statement, **binds) = @pipeline.__send__(:call_statement, statement, binds, false)
+      def unprepared = self
+    end
+
     Entry = Struct.new(:statement, :params, :future, :prepared, :started, :result, :event, :consume)
-    private_constant :Entry
+    private_constant :Unprepared, :Entry
 
     def initialize(db, prepared, checked)
       @db, @pg, @prepared, @checked = db, db.pg, prepared, checked
@@ -43,15 +51,11 @@ module Qsql
       @collecting = true
     end
 
-    def call(statement, **binds)
-      check_collecting!
-      Statement === statement or raise ArgumentError, "pipeline takes statements, not association load plans; run .with(...) separately"
-      begin
-        statement.compile!(@db)
-      rescue PG::Error => error
-        raise PipelineError, "#{statement.label}: #{error.message.strip}"
-      end
-      enqueue(statement, statement.pipeline_params(**binds))
+    def call(statement, **binds) = call_statement(statement, binds, true)
+
+    def unprepared
+      return self unless @db.prepare?
+      @unprepared ||= Unprepared.new(self)
     end
 
     def run
@@ -152,8 +156,19 @@ module Qsql
       @collecting or raise Error, "add statements inside the pipeline block"
     end
 
+    def call_statement(statement, binds, prepare)
+      check_collecting!
+      Statement === statement or raise ArgumentError, "pipeline takes statements, not association load plans; run .with(...) separately"
+      begin
+        statement.compile!(@db)
+      rescue PG::Error => error
+        raise PipelineError, "#{statement.label}: #{error.message.strip}"
+      end
+      enqueue(statement, statement.pipeline_params(**binds), prepare:)
+    end
+
     # A compiled association can supply its own consumer to stitch a typed result before it is cleared.
-    def enqueue(statement, params, &consume)
+    def enqueue(statement, params, prepare: true, &consume)
       check_collecting!
       Statement === statement && statement.compiled? or
         raise ArgumentError, "pipeline enqueue requires a compiled Qsql::Statement"
@@ -171,7 +186,7 @@ module Qsql
       # A cold, shard-local result needs type metadata before entering libpq pipeline mode.
       @db.result_types.prime if params && statement.local_result_types?
       future = Result.new(statement)
-      entry = Entry.new(statement, params, future, params && @db.prepare? && !statement.custom_plan?)
+      entry = Entry.new(statement, params, future, params && prepare && @db.prepare? && !statement.custom_plan?)
       entry.consume = consume if consume
       @entries << entry
       future

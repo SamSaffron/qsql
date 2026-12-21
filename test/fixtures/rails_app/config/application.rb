@@ -12,6 +12,12 @@ module QsqlRailsFixture
     config.eager_load = false
     config.secret_key_base = "qsql-rails-test"
     config.qsql.query_globs += ["extra_queries/*_queries.rb"]
+    if (globs = ENV["QSQL_RAILS_TEST_QUERY_GLOBS"])
+      config.qsql.query_globs = globs.empty? ? [] : globs.split(";")
+    end
+    if (globs = ENV["QSQL_RAILS_TEST_SCAN_GLOBS"])
+      config.qsql.scan_globs = globs.empty? ? [] : globs.split(";")
+    end
     config.autoload_paths << config.root.join("extra_queries")
     config.qsql.skip_boot = ENV["QSQL_RAILS_TEST_SKIP_BOOT"] == "1"
     if (names = ENV["QSQL_RAILS_TEST_PRELOAD_MODEL_METADATA"])

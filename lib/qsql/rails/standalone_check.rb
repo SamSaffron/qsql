@@ -14,12 +14,26 @@ module Qsql
 
       def self.run(app, json: false, out: $stdout, err: $stderr)
         options = CLI.check_options(json:)
-        if options[:lint]
-          files = Qsql::Rails.query_files(app)
+        files = Qsql::Rails.query_files(app)
+        scanned_files = Qsql::Rails.scan_files(app)
+        overlap = overlapping_files(files, scanned_files)
+        unless overlap.empty?
+          errors = overlap.map do |path|
+            Check::Result.new("qsql:check", path.delete_prefix("#{Dir.pwd}/"), :fail,
+                              "file matches both config.qsql.query_globs and config.qsql.scan_globs; list it in only one")
+          end
+          out.puts json ? Check.json(errors) : Check.text(errors)
+          return 1
+        end
+        if options[:lint] && !files.empty?
           return 1 if CLI.lint_failed?(files, json:, out:, static_sql: options[:static_sql])
         end
+        scanned = scanned_files.empty? ? nil : CLI.scan_files(scanned_files)
+        return CLI.check(nil, scanned, options, out) if files.empty? && scanned&.all_failed?
+
         db = connect(app, err) or return 1
-        inputs = CLI.load_files(files || Qsql::Rails.query_files(app))
+        loaded = files.empty? ? CLI::Inputs.new(Set.new, []) : CLI.load_files(files)
+        inputs = combine_inputs(loaded, scanned)
         CLI.check(db, inputs, options, out)
       rescue OptionParser::ParseError => e
         err.puts "qsql: #{e.message}"
@@ -27,6 +41,42 @@ module Qsql
       ensure
         Connection.remove_connection
       end
+
+      def self.overlapping_files(files, scanned_files)
+        return [] if files.empty? || scanned_files.empty?
+        loaded_real = files.to_set { |file| File.realpath(file) }
+        scanned_files.select { |file| loaded_real.include?(File.realpath(file)) }
+      end
+      private_class_method :overlapping_files
+
+      def self.combine_inputs(loaded, scanned)
+        return loaded unless scanned
+        return scanned if loaded.files.empty? && loaded.errors.empty?
+
+        errors = loaded.errors + scanned.errors
+        loaded_by_name = {}
+        loaded.queries.each do |query|
+          name = (query.name rescue nil)
+          loaded_by_name[name] = query if name
+        end
+        scanned_queries = scanned.queries.reject do |query|
+          if (previous = loaded_by_name[query.name])
+            errors << Check::Result.new("scan", query.location, :fail,
+                                        "duplicate query #{query.name} (previously declared at #{previous.location})")
+            true
+          end
+        end
+        error_kind =
+          if !loaded.errors.empty? && (!scanned.errors.empty? || errors.size > loaded.errors.size)
+            "load/scan"
+          elsif !scanned.errors.empty? || errors.size > loaded.errors.size
+            "scan"
+          else
+            "load"
+          end
+        CLI::Inputs.new(loaded.files, errors, scanned: loaded.queries + scanned_queries, error_kind:)
+      end
+      private_class_method :combine_inputs
 
       def self.connect(app, err)
         env = ::Rails.env.to_s

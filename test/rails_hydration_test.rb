@@ -254,10 +254,13 @@ class QsqlRailsHydrationTest < Minitest::Test
     other_db_owner.establish_connection(@options.merge(schema_search_path: @schema))
 
     begin
-      # Fast path: identical pool object.
+      # Fast path: identical pool object (including db.unprepared view).
       writing_pool = @parent.connection_pool
       @db.policy = policy_class.new(writing_pool)
+      assert_equal 1, hydrated.call(@db.unprepared, id: 1).id
+      assert_empty @db.prepared
       assert_equal 1, hydrated.call(@db, id: 1).id
+      assert_equal [parent.pg_name], @db.prepared
 
       # Distinct pool object with identical db_config, role and shard is accepted.
       refute_same writing_pool, sibling_owner.connection_pool
@@ -295,10 +298,13 @@ class QsqlRailsHydrationTest < Minitest::Test
       assert_includes error.message, "different Active Record pool"
       assert_equal before, events.size
 
-      # No active lease is rejected before SQL.
+      # No active lease is rejected before SQL (including through db.unprepared).
       @db.policy = policy_class.new(nil)
       before = events.size
       error = assert_raises(Qsql::Error) { hydrated.call(@db, id: 1) }
+      assert_includes error.message, "no active Rails lease"
+      assert_equal before, events.size
+      error = assert_raises(Qsql::Error) { hydrated.call(@db.unprepared, id: 1) }
       assert_includes error.message, "no active Rails lease"
       assert_equal before, events.size
     ensure

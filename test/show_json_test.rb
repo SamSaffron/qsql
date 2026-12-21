@@ -70,8 +70,10 @@ class ShowJsonTest < QsqlTest
         def PG.connect(*) = raise("PG.connect was called for --sql-only")
         module OfflineJson
           extend Qsql::Queries
-          Items = many("SELECT id FROM missing_table WHERE id = ANY(:ids) /*extra*/").skip_if_empty(:ids).index_by(:id)
+          Items = many("SELECT id FROM missing_table WHERE id = ANY(:ids) /*extra*/ /*skewed*/").skip_if_empty(:ids).index_by(:id)
           Items.optional :extra, "AND org_id = :org_id"
+          Items.optional :skewed, "AND tag = :tag"
+          Items.custom_plan :skewed
           DeleteItem = exec("DELETE FROM missing_table WHERE id = :id")
           Broken = value("SELECT $1")
         end
@@ -89,8 +91,12 @@ class ShowJsonTest < QsqlTest
         { "name" => "ids", "position" => 1 },
         { "name" => "org_id", "position" => 2 }
       ], data["binds"]
-      assert_equal "/* OfflineJson::Items[extra] */ SELECT id FROM missing_table WHERE id = ANY($1) AND org_id = $2", data["sql"]
+      assert_equal "/* OfflineJson::Items[extra] */ SELECT id FROM missing_table WHERE id = ANY($1) AND org_id = $2 ", data["sql"]
       %w[params columns cost planned row_source error].each { |k| refute data.key?(k), "unexpected key #{k}" }
+
+      code, skewed = show_json("--sql-only", "OfflineJson::Items[extra,skewed]", file, "DATABASE_URL" => "host=/missing-socket")
+      assert_equal 0, code
+      assert_equal "custom", skewed["plan"]
 
       code, del = show_json("--sql-only", "OfflineJson::DeleteItem", file)
       assert_equal 0, code

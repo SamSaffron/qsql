@@ -1620,7 +1620,7 @@ class QsqlRailsTest < Minitest::Test
       adapter = base.lease_connection
       previous_db = Qsql.with do |db|
         assert_equal "primary", ItemQueries::First.call(db)
-        assert_includes db.prepared, ItemQueries::First.pg_name
+        assert_includes db.prepared, ItemQueries::First.pg_name if db.prepare?
         db
       end
       previous_pid = previous_db.pg.backend_pid
@@ -1642,7 +1642,15 @@ class QsqlRailsTest < Minitest::Test
     boot <<~RUBY, "QSQL_RAILS_DISABLE_PREPARES" => "1"
       adapter = ActiveRecord::Base.lease_connection
       refute adapter.prepared_statements?
-      db = Qsql.with { |connection| connection }
+      # Qsql::Rails::Source respects Rails' prepared_statements: false by default.
+      Qsql.with do |db|
+        refute db.prepare?
+        assert_equal "primary", ItemQueries::First.call(db)
+        assert_empty db.prepared
+      end
+      # LifecycleHook#reset! also clears a connection explicitly wrapped with prepare: true.
+      adapter.raw_connection.instance_variable_set(:@q_db, nil)
+      db = Qsql.connect(adapter.raw_connection, prepare: true)
       assert_equal "primary", ItemQueries::First.call(db)
       refute_empty db.prepared
       pid = db.pg.backend_pid
@@ -1651,6 +1659,44 @@ class QsqlRailsTest < Minitest::Test
       assert_equal pid, db.pg.backend_pid
       assert_empty db.prepared
       assert_equal "primary", ItemQueries::First.call(db)
+    RUBY
+  end
+
+  def test_rails_source_respects_unprepared_statement_and_timestamp_end_of_day_parity
+    boot <<~RUBY
+      adapter = ActiveRecord::Base.lease_connection
+      if adapter.prepared_statements?
+        Qsql.with do |db|
+          assert db.prepare?
+          assert_equal "primary", ItemQueries::First.call(db)
+          assert_includes db.prepared, ItemQueries::First.pg_name
+        end
+        adapter.unprepared_statement do
+          Qsql.with do |db|
+            refute db.prepare?
+            assert_equal "primary", ItemQueries::First.call(db)
+          end
+        end
+        Qsql.with do |db|
+          assert db.prepare?
+          assert_equal "primary", ItemQueries::First.call(db)
+        end
+      end
+
+      # Sub-microsecond Active Support end_of_day matches Active Record truncation without .floor(6).
+      module StampParity
+        extend Qsql::Queries
+        Check = one("SELECT :ts::timestamp AS ts, :tstz::timestamptz AS tstz")
+      end
+      ["UTC", "America/New_York"].each do |zone_name|
+        eod = Time.find_zone(zone_name).local(2026, 3, 4).end_of_day.freeze
+        expected = eod.getutc.floor(6)
+        Qsql.with do |db|
+          row = StampParity::Check.call(db, ts: eod, tstz: eod)
+          assert_equal expected, row.ts
+          assert_equal expected, row.tstz.getutc
+        end
+      end
     RUBY
   end
 
@@ -2099,6 +2145,78 @@ class QsqlRailsTest < Minitest::Test
     assert_equal 1, status.exitstatus
     assert_includes stderr, "could not connect using the Rails database configuration"
     refute_includes stdout + stderr, secret
+  end
+
+  def test_rake_check_supports_config_scan_globs_without_loading_models
+    models_dir = File.join(@root, "app/models")
+    FileUtils.mkdir_p(models_dir)
+    File.write(File.join(models_dir, "plain_model.rb"), "raise 'must not load plain model'\nclass PlainModel; end\n")
+    File.write(File.join(models_dir, "post_timing.rb"), <<~'RUBY')
+      raise "must not load PostTiming"
+      class PostTiming
+        module SQL
+          extend ::Qsql::Queries
+          fragment :widget_table, "widgets"
+        end
+
+        def self.first_label(db) = SQL::FirstLabel.call(db)
+
+        module SQL
+          FirstLabel = value("SELECT label FROM {widget_table} ORDER BY id LIMIT 1")
+        end
+
+        module SQL
+          CountWidgets = value("SELECT count(*) FROM {widget_table}").custom_plan
+        end
+      end
+    RUBY
+
+    # Checks both standalone query_globs and scanned models together under --strict and --static-sql.
+    env = FORBID_BOOT.merge(
+      "QSQL_RAILS_TEST_SCAN_GLOBS" => "app/models/**/*.rb",
+      "QSQL_CHECK_STRICT" => "1",
+      "QSQL_CHECK_STATIC_SQL" => "1"
+    )
+    stdout, stderr, status = rake("qsql:check:json", env:)
+    assert status.success?, "#{stdout}\n#{stderr}"
+    names = JSON.parse(stdout).to_h { |entry| [entry.fetch("name"), entry.fetch("plan")] }
+    assert_equal "prepared", names["ItemQueries::First"]
+    assert_equal "prepared", names["PostTiming::SQL::FirstLabel"]
+    assert_equal "custom", names["PostTiming::SQL::CountWidgets"]
+
+    # Works when query_globs is empty and only scan_globs defines queries.
+    stdout, stderr, status = rake("qsql:check:json", env: env.merge("QSQL_RAILS_TEST_QUERY_GLOBS" => ""))
+    assert status.success?, "#{stdout}\n#{stderr}"
+    assert_equal %w[PostTiming::SQL::CountWidgets PostTiming::SQL::FirstLabel],
+                 JSON.parse(stdout).map { |entry| entry.fetch("name") }.sort
+
+    # Overlap between query_globs and scan_globs fails fast before connecting.
+    overlap_env = FORBID_BOOT.merge(
+      "QSQL_RAILS_TEST_SCAN_GLOBS" => "app/queries/**/*.rb",
+      "QSQL_RAILS_TEST_INVALID_SSLMODE" => "boom"
+    )
+    stdout, stderr, status = rake("qsql:check:json", env: overlap_env)
+    assert_equal 1, status.exitstatus, stderr
+    assert_includes JSON.parse(stdout).first.fetch("message"), "matches both"
+
+    # Booting Rails must not load scan_globs files (post_timing.rb raises if loaded).
+    boot <<~RUBY, "QSQL_RAILS_TEST_SCAN_GLOBS" => "app/models/**/*.rb"
+      assert Object.autoload?(:PostTiming), "PostTiming must remain an unloaded Zeitwerk autoload"
+      refute Qsql.queries.any? { |q| q.name.start_with?("PostTiming::") }
+      assert_equal "primary", ItemQueries::First.call(Qsql.with { |db| db })
+    RUBY
+
+    # Duplicate query name across query_globs and scan_globs fails.
+    File.write(File.join(models_dir, "dup_item.rb"), <<~'RUBY')
+      raise "must not load dup"
+      module ItemQueries
+        extend ::Qsql::Queries
+        First = value("SELECT label FROM widgets LIMIT 1")
+      end
+    RUBY
+    stdout, stderr, status = rake("qsql:check:json", env:)
+    assert_equal 1, status.exitstatus, stderr
+    assert JSON.parse(stdout).any? { |entry| entry["status"] == "fail" && entry["message"]&.include?("duplicate query ItemQueries::First") }
   end
 
   def test_direct_source_batches_session_settings_and_disconnects

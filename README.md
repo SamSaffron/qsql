@@ -105,6 +105,16 @@ topics.value.first&.title
 
 Warm statements in a batch share one execution round trip. Boot moves schema discovery out of the batch. `sql.qsql` counts statements, not trips. [Batch errors and ordering](docs/queries.md#pipelines) · [Measuring round trips](docs/development.md#pipeline-measurements).
 
+## Prepared statements and custom plans
+
+Prepared statements are the default. When table statistics vary widely across bind values (skewed tenant/category IDs, wide `LIMIT` swings, or variable `ANY(:ids)` sizes), opt out of cached generic plans so PostgreSQL plans each call with its real values:
+
+- **Whole query:** `TopicPosts.custom_plan` (or `TopicPosts = many(<<~SQL).custom_plan`) always executes via unnamed `exec_params`.
+- **Specific optional parts:** `LatestTopics.custom_plan(:in_category, :search)` uses custom planning for any variant that activates those parts while keeping the base query and other variants prepared.
+- **Single call or pipeline entry:** `Query.call(db.unprepared, ...)` or `p.unprepared.call(Query, ...)` inside `db.pipeline`.
+
+[Plans and schemas](docs/queries.md#plans-and-schemas).
+
 ## Benchmarks
 
 In the [published benchmark](https://github.com/SamSaffron/qsql/blob/main/bench/RESULTS.md), warm primary-key reads took **8.12 µs** for qsql rows vs **8.01 µs** for hand-written binary `pg`. With **0.30 ms** of injected RTT, eight independent reads went from **3.74 to 0.66 ms** per batch. These are measurements for those workloads, not production predictions. [Run or reproduce benchmarks](docs/development.md#benchmarks).

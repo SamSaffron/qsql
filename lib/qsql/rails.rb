@@ -8,6 +8,14 @@ require_relative "rails/hydration"
 module Qsql
   module Rails
     autoload :DirectSource, "qsql/rails/direct_source"
+    BOOLEAN_TYPE = ActiveModel::Type::Boolean.new.freeze
+    private_constant :BOOLEAN_TYPE
+
+    def self.prepared_statements_configured?(options)
+      return false if ActiveRecord.respond_to?(:disable_prepared_statements) && ActiveRecord.disable_prepared_statements
+      return false unless options
+      BOOLEAN_TYPE.cast(options[:prepared_statements]) != false
+    end
     # Rails can commit a nested transaction without SQL (RestartParentTransaction).
     # Check at the logical commit, after before_commit and before Rails moves callbacks.
     module CheckedNestedCommit
@@ -158,6 +166,7 @@ module Qsql
           @pg_adapter.prepend(LifecycleHook) unless @pg_adapter < LifecycleHook
         end
         @options = { prepare:, max_prepared:, pooler: }.freeze
+        @unprepared_options = prepare ? { prepare: false, max_prepared:, pooler: }.freeze : @options
       end
 
       # Let Rails manage transaction nesting and callback promotion. The existing
@@ -182,8 +191,15 @@ module Qsql
         adapter.lock.synchronize do
           adapter.qsql_with_raw_connection do |raw|
             db = nil
+            unprepared = @options[:prepare] && !adapter.prepared_statements?
+            connect_options =
+              if unprepared && !Rails.prepared_statements_configured?(adapter.pool&.db_config&.configuration_hash)
+                @unprepared_options
+              else
+                @options
+              end
             begin
-              db = Qsql.connect(raw, **@options)
+              db = Qsql.connect(raw, **connect_options)
               db.sync_session!
             rescue Exception => error
               # Retire a poisoned raw connection when no Rails transaction is open so
@@ -195,7 +211,7 @@ module Qsql
               raise
             end
             db.policy ||= Policy.new(adapter)
-            yield db
+            yield(unprepared ? db.unprepared : db)
           end
         end
       end
@@ -265,11 +281,15 @@ module Qsql
       message.start_with?(prefix) ? translated : translated.exception(prefix + message)
     end
 
-    def self.query_files(app)
+    def self.query_files(app) = glob_files(app, app.config.qsql.query_globs)
+    def self.scan_files(app) = glob_files(app, app.config.qsql.scan_globs)
+
+    def self.glob_files(app, globs)
       root = app.root.to_s
-      Dir.glob(Array(app.config.qsql.query_globs), base: root)
+      Dir.glob(Array(globs), base: root)
         .map { |file| File.expand_path(file, root) }.uniq.sort.select { |file| File.file?(file) }
     end
+    private_class_method :glob_files
 
     def self.load_queries(app)
       loader = app.autoloaders.main
@@ -368,6 +388,7 @@ module Qsql
     class Railtie < ::Rails::Railtie
       config.qsql = ActiveSupport::OrderedOptions.new
       config.qsql.query_globs = ["app/queries/**/*.rb"]
+      config.qsql.scan_globs = [].freeze
       config.qsql.skip_boot = false
       config.qsql.preload_model_metadata = [].freeze
       config.qsql.prepare = true

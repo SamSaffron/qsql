@@ -72,14 +72,28 @@ class ScanCliTest < QsqlTest
             SQL
             Read.optional :user, join: 'JOIN users u ON u.id = t.user_id', filter: 'AND u.id = :id'
             Read.optional :author, "AND t.user_id = :id"
-            Read.custom_plan
+            Read.custom_plan :user
+            AlwaysCustom = one('SELECT id FROM topics WHERE id = :id').custom_plan
+          end
+
+          def helper_between_blocks = nil
+
+          module SQL
+            Reopened = value('SELECT count(*) FROM {topics}')
           end
         end
       RUBY
       File.binwrite(path, source.sub("FROM {topics}", "\tFROM {topics}").gsub("\n", "\r\n"))
       scanned = json(0, "check", "--scan", "--strict", path)
-      assert_equal 4, scanned.size
+      assert_equal 6, scanned.size
       assert_equal scanned, json(0, "check", "--strict", path)
+      plans = scanned.to_h { |r| [r["name"], r["plan"]] }
+      assert_equal "prepared", plans["ScanParity::SQL::Read"]
+      assert_equal "prepared", plans["ScanParity::SQL::Read[author]"]
+      assert_equal "custom", plans["ScanParity::SQL::Read[user]"]
+      assert_equal "custom", plans["ScanParity::SQL::Read[author,user]"]
+      assert_equal "custom", plans["ScanParity::SQL::AlwaysCustom"]
+      assert_equal "prepared", plans["ScanParity::SQL::Reopened"]
       assert_equal json(0, "list", path), json(0, "list", "--scan", path)
       scanned.each do |r|
         args = ["show", "--sql-only", r["name"], path]

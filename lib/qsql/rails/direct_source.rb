@@ -192,7 +192,7 @@ module Qsql
         params = options.slice(*LIBPQ_OPTIONS).compact
         params[:dbname] = options[:database] if options[:database]
         params[:user] = options[:username] if options[:username]
-        prepare = @options[:prepare] && ActiveModel::Type::Boolean.new.cast(options[:prepared_statements]) != false
+        prepare = @options[:prepare] && Rails.prepared_statements_configured?(options)
         size = config.respond_to?(:max_connections) ? config.max_connections : config.pool
         if @pool_size
           raise ArgumentError, "qsql direct sidecar cannot use Rails pool #{config.name.inspect} with max_connections: 0" if size == 0

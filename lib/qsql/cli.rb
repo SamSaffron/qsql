@@ -27,16 +27,17 @@ module Qsql
     CHECK_DEFAULTS = { seq_scan_rows: 10_000, max_variants: 4096 }.freeze
 
     class Inputs
-      attr_reader :queries, :errors
+      attr_reader :queries, :errors, :files, :error_kind
 
-      def initialize(files, errors, scanned: nil)
+      def initialize(files, errors, scanned: nil, error_kind: nil)
         @files, @errors = files, errors
         @scanned = !scanned.nil?
+        @error_kind = error_kind || (@scanned ? "scan" : "load")
         @queries = scanned || (files.empty? ? [] : Qsql.queries.select { |query| include_file?(query.source_path) })
       end
 
       def scanned? = @scanned
-      def all_failed? = @files.empty? && !errors.empty?
+      def all_failed? = @files.empty? && @queries.empty? && !errors.empty?
 
       def include_file?(path)
         path && (@files.include?(path) || (File.file?(path) && @files.include?(File.realpath(path))))
@@ -219,7 +220,6 @@ module Qsql
       queries, errors = Scan.read(input_files(paths))
       Inputs.new(Set.new, errors, scanned: queries)
     end
-    private_class_method :scan_files
 
     # A file that does not load is reported like a query that does not compile.
     # Validate and parse-check all inputs before requiring the first file.
@@ -302,7 +302,7 @@ module Qsql
         statements, gaps = checked.partition { |result| !result.coverage }
         counts = statements.map(&:status).tally.map { |status, n| "#{n} #{status}" }
         summary = ["#{statements.size} statements", counts.join(", ")].reject(&:empty?).join(": ")
-        summary << "; #{broken.size} #{inputs.scanned? ? 'scan' : 'load'} errors" unless broken.empty?
+        summary << "; #{broken.size} #{inputs.error_kind} errors" unless broken.empty?
         summary << "; #{gaps.size} coverage gaps" unless gaps.empty?
         out.puts summary
       end

@@ -300,6 +300,38 @@ class CallersTest < Minitest::Test
     end
   end
 
+  def test_unprepared_pipeline_views_and_custom_plan_declarations_in_callers
+    with_files("queries.rb" => <<~'RUBY', "svc.rb" => <<~'RUBY') do |dir|
+      module Forum
+        extend Qsql::Queries
+        Topics = many("SELECT 1 /*mine*/")
+        Topics.optional :mine, "AND true"
+        Topics.custom_plan :mine
+      end
+    RUBY
+      def batch(db)
+        db.pipeline do |p|
+          p.unprepared.call(Forum::Topics)
+          items.each { |p| p.unprepared.call(Forum::Topics) }
+        end
+        db.unprepared.pipeline { _1.unprepared.call(Forum::Topics.variant(:mine)) }
+        DB.unprepared.pipeline { |p| p.unprepared.call(Forum::Topics) }
+        Other.unprepared.pipeline { |p| p.unprepared.call(Forum::Topics) }
+      end
+    RUBY
+      code, out = run_cli("callers", "--facade", "DB", "--json", "Forum::Topics", dir)
+      assert_equal 0, code, out
+      rows = JSON.parse(out)["callers"].map { |c| [File.basename(c["file"]), c["line"], c["certainty"], c["kind"], c["variant"]] }
+      assert_equal [
+        ["svc.rb", 3, "certain", "pipeline", nil],
+        ["svc.rb", 4, "uncertain", "pipeline", nil],
+        ["svc.rb", 6, "certain", "pipeline", ["mine"]],
+        ["svc.rb", 7, "certain", "pipeline", nil],
+        ["svc.rb", 8, "uncertain", "pipeline", nil]
+      ], rows
+    end
+  end
+
   def test_facade_invocations_distinguish_execution_from_construction
     with_files("app.rb" => <<~'RUBY') do |dir|
       q = Topics.build(owner:)

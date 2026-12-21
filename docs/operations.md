@@ -53,14 +53,14 @@ qsql affected --scan --table user_visits lib/statistics.rb
 
 `--scan` applies to **every** input path. Prism reads the Ruby without running it, following `require`, looking up application constants or registering queries. `list` and `show --sql-only` work offline. Typed `show`, `check` and `affected` still use PostgreSQL. Use a development or staging database and review the SQL you submit.
 
-- Start a named module with `extend ::Qsql::Queries` (`Qsql::Queries` also works when unambiguous). Nest it directly in named classes or modules, not inside a condition or block. `SQL` is just a name. A top-level `module Reports::TopUploads` is fine; avoid relative qualified declarations inside another namespace.
+- Start a named module with `extend ::Qsql::Queries` (`Qsql::Queries` also works when unambiguous). Nest it directly in named classes or modules, not inside a condition or block. `SQL` is just a name. A top-level `module Reports::TopUploads` is fine; avoid relative qualified declarations inside another namespace. You may reopen the same query module unconditionally inside the **same enclosing class/module and file** (for example, placing a `module SQL` block next to each method); repeating `extend ::Qsql::Queries` at the top of a reopened block is optional.
 - Assign constants directly with `many`, `one`, `tuples`, `column`, `value` or `exec`. Use literal strings or heredocs without interpolation. Declare shared SQL before using it, e.g. `fragment :live, 'deleted_at IS NULL'`. Scanned SQL is limited to 1 MiB per expansion, including optional replacements.
-- `many` accepts `.index_by(:id)` or `.group_by(:topic_id)` and `.skip_if_empty(:ids)` with literal symbols. Use them on the constructor or a preceding query, separately or chained, e.g. `Replies.group_by(:topic_id).skip_if_empty(:ids)`. `check` verifies the array type, not whether skipping is safe. Separate `Visitors.optional :part, ...` calls accept literal symbols and either literal SQL or a hash of symbol markers to literal SQL. `Visitors.custom_plan` is also supported. Use trusted query files for other chains, associations and other Ruby in the declaration module.
+- `many` accepts `.index_by(:id)` or `.group_by(:topic_id)` and `.skip_if_empty(:ids)` with literal symbols, and any query constructor or preceding query accepts `.custom_plan` (separately or chained, e.g. `Posts = many(<<~SQL).custom_plan` or `Replies.group_by(:topic_id).skip_if_empty(:ids)`). `check` verifies the array type, not whether skipping is safe. Separate `Visitors.optional :part, ...` calls accept literal symbols and either literal SQL or a hash of symbol markers to literal SQL; `Visitors.custom_plan :part_a, :part_b` accepts literal symbol names of declared parts. Use trusted query files for other chains, associations and other Ruby in the declaration module.
 - A separate `.row` block on `many` or `one` can contain plain instance method definitions. Scan reads the SQL without installing or running the methods. It rejects block parameters, singleton methods and other statements in the block. Test the actual rows and any serializers in the application.
 - For [named subqueries](queries.md#reuse-a-named-read-as-a-subquery), use an earlier query from this module or an absolute path from the scanned files, e.g. `subquery :visible, ::Feed::Topics.variant(:selected), binds: { viewer: :reader }`. Use literal symbols for the name, variant parts and bind mapping. Pass the source and consumer files together. Scan resolves other modules independent of file order, without looking up host constants. Cyclic imports are unsupported.
-- Duplicate files, duplicate names, reopened query modules, detected external patches and unsupported declarations fail the scan. No partial set is checked. `--strict` checks overall coverage, not whether each file contains a query. Scanning can't follow aliases, indirect calls or runtime changes. Compare with the application's real declarations in tests.
+- Duplicate files, duplicate names, cross-file or conditional/mismatched-scope reopenings, detected external patches and unsupported declarations fail the scan. No partial set is checked. `--strict` checks overall coverage, not whether each file contains a query. Scanning can't follow aliases, indirect calls or runtime changes. Compare with the application's real declarations in tests.
 
-This is a CLI option, not a Rails loader. The application still needs to load the owner normally. It doesn't add files to Rails boot, reload or `qsql:check`.
+This is a CLI option, not a Rails loader. The application still needs to load the owner normally. In Rails, configure `config.qsql.scan_globs` to include scanned application files in `rake qsql:check` without adding them to boot or reload.
 
 ### Find Ruby callers
 
@@ -73,7 +73,7 @@ qsql callers Statistics::SQL::Visitors --facade DB --json app lib
 ```
 
 - `DB.call(Statistics::SQL::Visitors, **binds)` counts as a `call`. Without `--facade`, passing a query to an unknown `.call` is only a possible pipeline. Namespaced facades such as `App::DB` work too. Constant matching is lexical, not runtime lookup.
-- `DB.pipeline { |p| [p.call(Statistics::SQL::Visitors, **binds)] }` counts as a `pipeline`, as does a normal `db.pipeline` block. With `--facade`, blocks on other constants or computed receivers such as `lookup(name)` are uncertain.
+- `DB.pipeline { |p| [p.call(Statistics::SQL::Visitors, **binds)] }` counts as a `pipeline`, as do normal `db.pipeline`, `db.unprepared.pipeline`, and `p.unprepared.call(...)` blocks. With `--facade`, blocks on other constants or computed receivers such as `lookup(name)` are uncertain.
 - `DB.call(Query.build(...))` shows both construction and a call, but the final variant is uncertain. For `q = Query.build(...)` followed by `DB.call(q)`, the call is only a possible match. Keep them in the same statement list with only `q.use(...)` statements (including `if`/`unless` modifiers) between them for this heuristic to apply. Aliases, helper returns and dynamic selections may be missed; inspect the source.
 
 ### Table impact
@@ -88,7 +88,7 @@ CLI connection: `--database`, `DATABASE_URL`, then `PG*`. In Rails:
 RAILS_ENV=production QSQL_CHECK_STRICT=1 QSQL_CHECK_STATIC_SQL=1 bundle exec rake qsql:check:json
 ```
 
-The task loads `config/application.rb` and queries, not `config/environment.rb`, initializers or models. Configure the primary database (including URL overrides and search path) before boot. Rails and CLI honor `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1`, `QSQL_CHECK_STATIC_SQL=1` and `QSQL_MAX_VARIANTS`.
+The task loads `config/application.rb` and standalone `config.qsql.query_globs` files, and scans `config.qsql.scan_globs` files offline without loading `config/environment.rb`, initializers or models. Configure the primary database (including URL overrides and search path) before boot. Rails and CLI honor `QSQL_CHECK_STRICT=1`, `QSQL_CHECK_LINT=1`, `QSQL_CHECK_STATIC_SQL=1` and `QSQL_MAX_VARIANTS`.
 
 `?` marks nullable types. Infer non-null from `NOT NULL` absent null-introducing joins or grouping. Override deliberately with `AS "name?"` or `AS "name!"`.
 

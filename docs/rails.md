@@ -10,6 +10,8 @@ In the Gemfile, use `gem "qsql", require: "qsql/rails"`. Put standalone query de
 | Global direct (`config.qsql.pools = :direct`) | `Qsql.with` | Separate qsql-owned pool; no shared Rails transaction or cache |
 | Explicit sidecar (`config.qsql.direct_pool_size = n`) | `Qsql.direct_source.with` | Separate, capped pool for opt-in call sites; the default source is unchanged |
 
+All Rails sources respect Rails' `prepared_statements: false` database configuration and `ActiveRecord.disable_prepared_statements`. The default source also yields `db.unprepared` inside Active Record `unprepared_statement` blocks without changing the underlying connection wrapper.
+
 On the default source, `Qsql.with` follows switches scoped to `ActiveRecord::Base`. If your abstract class owns the switch, use the same owner for the lease:
 
 ```ruby
@@ -113,7 +115,7 @@ Hydration and projection run normal persisted-record instantiation (including ST
 
 ## Boot and query discovery
 
-Boot and the checker discover `app/queries/**/*.rb`; set `config.qsql.query_globs` in `config/application.rb` to change it. Use Zeitwerk naming in reloadable paths. Query files should depend only on qsql and load without the app. `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` skips connection-dependent boot work for tasks such as asset precompilation. Boot still validates declared direct write grants.
+Boot and the checker discover standalone query files from `config.qsql.query_globs` (default `["app/queries/**/*.rb"]`). Use Zeitwerk naming in reloadable paths; query files should depend only on qsql and load without the app. For queries declared inline inside models or services, set `config.qsql.scan_globs` (e.g. `["app/models/**/*.rb"]`) so `rake qsql:check` and `rake qsql:check:json` also audit them with the parse-only scanner without loading those files at boot, reload, or check time. Files must not match both `query_globs` and `scan_globs`. `config.qsql.skip_boot = true` or `QSQL_SKIP_BOOT=1` skips connection-dependent boot work for tasks such as asset precompilation. Boot still validates declared direct write grants.
 
 If existing serializer code uses Active Record's `instantiate` on JSON or partial attributes, `config.qsql.preload_model_metadata = ["Account", "Doorkeeper::Application"]` preloads schema and primary keys at boot/reload using temporary leases from those models' current pools. Use concrete model names. This does not load rows, check or convert attributes, or switch roles and shards. `skip_boot` suppresses it; `qsql:check` does not load models.
 

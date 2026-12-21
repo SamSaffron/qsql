@@ -595,13 +595,34 @@ module Qsql
     BINARY = %w[bool int2 int4 int8 oid float4 float8 text varchar bpchar name bytea timestamp date].freeze
     ANY_ARRAY = PG::TextEncoder::Array.new.freeze
 
-    # pg's TimestampUtc calls Time#utc, which mutates an offset Time and fails
-    # if it is frozen. Plain Ruby DateTime has no #utc and would lose its offset.
+    # pg's TimestampUtc calls Time#utc, which mutates an offset Time and fails if frozen.
+    # Plain Ruby DateTime has no #utc and would lose its offset. Text timestamp encoders
+    # also format 9-digit nanoseconds, which PostgreSQL rounds (turning Active Support's
+    # end_of_day .999999999 into midnight tomorrow), whereas Active Record and binary PG
+    # truncate to microseconds. Floor sub-microseconds before encoding.
     class TimestampEncoder < PG::TextEncoder::TimestampUtc
       def encode(value)
         case value
-        when Time then value = value.getutc unless value.utc?
-        when DateTime then value = value.to_time.getutc
+        when Time
+          value = value.getutc unless value.instance_of?(Time) && value.utc?
+          value = value.floor(6) unless (value.nsec % 1000).zero?
+        when DateTime
+          value = value.to_time.getutc
+          value = value.floor(6) unless (value.nsec % 1000).zero?
+        end
+        super(value)
+      end
+    end
+
+    class TimestamptzEncoder < PG::TextEncoder::TimestampWithTimeZone
+      def encode(value)
+        case value
+        when Time
+          value = value.to_time unless value.instance_of?(Time)
+          value = value.floor(6) unless (value.nsec % 1000).zero?
+        when DateTime
+          value = value.to_time
+          value = value.floor(6) unless (value.nsec % 1000).zero?
         end
         super(value)
       end
@@ -635,6 +656,7 @@ module Qsql
       # Like mini_sql: a timestamp without time zone holds UTC.
       registry.register_type(0, "timestamp", TimestampEncoder, PG::TextDecoder::TimestampUtc)
       registry.register_type(1, "timestamp", PG::BinaryEncoder::TimestampUtc, PG::BinaryDecoder::TimestampUtc)
+      registry.register_type(0, "timestamptz", TimestamptzEncoder, nil)
       # Probe once when building qsql's own maps, never change the application's.
       begin
         InetDecoder::NATIVE.decode("::ffff:192.0.2.1")

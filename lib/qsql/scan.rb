@@ -9,15 +9,16 @@ module Qsql
   class Scan
     MODES = %i[many one tuples column value exec].freeze
     ROW_MODIFIERS = %i[index_by group_by skip_if_empty].freeze
-    PATCHES = (MODES + ROW_MODIFIERS + %i[fragment subquery optional custom_plan row has_many
-                                          class_eval module_eval class_exec module_exec const_set remove_const]).freeze
+    CHAIN_MODIFIERS = (ROW_MODIFIERS + %i[custom_plan]).freeze
+    PATCHES = (MODES + CHAIN_MODIFIERS + %i[fragment subquery optional row has_many
+                                            class_eval module_eval class_exec module_exec const_set remove_const]).freeze
     Location = Struct.new(:path, :lineno) do
       alias absolute_path path
       def to_s = "#{path.delete_prefix("#{Dir.pwd}/")}:#{lineno}"
     end
     # Extracted on first import, so references don't depend on input order.
     # Depth counts the modules on its longest import chain.
-    Declaration = Struct.new(:name, :statements, :extension, :path, :queries, :depth)
+    Declaration = Struct.new(:name, :blocks, :path, :owner_node, :queries, :depth)
     MAX_IMPORT_DEPTH = 64
     # Even literal fragments can double at each declaration. Apply the import
     # size bound to all scanned SQL, including optional replacements.
@@ -37,9 +38,9 @@ module Qsql
       end
 
       private def expansion_limit(parts) = Subquery::MAX_BYTES
-      public :declare_optional
+      public :declare_optional, :declare_custom_plan
     end
-    private_constant :MODES, :ROW_MODIFIERS, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedOwner, :ScannedQuery
+    private_constant :MODES, :ROW_MODIFIERS, :CHAIN_MODIFIERS, :PATCHES, :Location, :Declaration, :MAX_IMPORT_DEPTH, :ScannedOwner, :ScannedQuery
 
     def self.read(files) = new.read(files)
 
@@ -119,13 +120,13 @@ module Qsql
 
     # Only statement lists in named scopes preserve unconditionality. Still
     # descend into everything else to diagnose hidden extensions and patches.
-    def walk(node, nesting, direct)
+    def walk(node, nesting, direct, owner_node = nil)
       case node
       when Prism::StatementsNode
-        node.body.each { |child| walk(child, nesting, direct) }
+        node.body.each { |child| walk(child, nesting, direct, owner_node) }
         return
       when Prism::ClassNode, Prism::ModuleNode
-        return scope(node, nesting, direct)
+        return scope(node, nesting, direct, owner_node)
       when Prism::SingletonClassNode, Prism::DefNode
         receiver = Prism::DefNode === node ? node.receiver : node.expression
         target = constant(receiver, nesting.first)
@@ -153,7 +154,7 @@ module Qsql
       node.compact_child_nodes.each { |child| walk(child, nesting, false) }
     end
 
-    def scope(node, nesting, direct)
+    def scope(node, nesting, direct, owner_node)
       walk(node.superclass, nesting, false) if Prism::ClassNode === node && node.superclass
       path = constant(node.constant_path, nesting.first)
       names = path ? candidates(path, nesting) : []
@@ -165,29 +166,36 @@ module Qsql
       if declaration && !(direct && Prism::ModuleNode === node)
         return error(location(declaration), "extend Qsql::Queries requires an unconditional, unambiguously named module")
       end
+      existing = @modules[name] if name
+      reopen = existing && direct && Prism::ModuleNode === node &&
+               existing.path == @path && existing.owner_node.equal?(owner_node)
       if name
         site = location(node)
-        if (previous = @openings[name]) && (declaration || @modules.key?(name))
+        if !reopen && (previous = @openings[name]) && (declaration || existing)
           error(site, "reopened query module #{name} (previously opened at #{previous})")
         end
         @openings[name] ||= site
         @patches << [names.drop(1), site] if path.include?("::") && names.size > 1
         nesting = [name, *nesting]
       end
-      if declaration
-        if constant(declaration.arguments.arguments.first) == "Qsql::Queries"
+      if declaration || reopen
+        if declaration && constant(declaration.arguments.arguments.first) == "Qsql::Queries"
           @relative_extensions << [nesting.map { |prefix| "#{prefix}::Qsql" }, location(declaration)]
         end
         # Row methods are not part of the SQL. Still look for hidden declarations
         # and patches in their bodies, using the original lexical nesting.
-        statements.each do |stmt|
+        statements&.each do |stmt|
           walk(stmt.block, nesting, false) if Prism::CallNode === stmt && stmt.name == :row && stmt.block
         end
-        @declarations << Declaration.new(name, statements, declaration, @path)
-        @modules[name] ||= @declarations.last
+        if reopen
+          existing.blocks << [statements || [], declaration]
+        else
+          @declarations << Declaration.new(name, [[statements, declaration]], @path, owner_node)
+          @modules[name] ||= @declarations.last
+        end
         return
       end
-      walk(body, nesting, direct) if body
+      walk(body, nesting, direct, node) if body
     end
 
     def declare(declaration)
@@ -195,22 +203,28 @@ module Qsql
 
       @active << declaration
       path, @path, declaration.depth = @path, declaration.path, 1
-      extract(declaration.name, declaration.statements, declaration.extension, declaration.queries = {})
+      owner = ScannedOwner.new
+      local = declaration.queries = {}
+      declaration.blocks.each do |statements, extension|
+        extract(declaration.name, statements, extension, owner, local)
+      end
       @path = path
       @active.pop
     end
 
-    def extract(name, statements, declaration, local)
-      args = declaration.arguments.arguments
-      unless statements.first.equal?(declaration) && declaration.name == :extend && !declaration.receiver && !declaration.block &&
-             args.size == 1 && %w[Qsql::Queries ::Qsql::Queries].include?(constant(args.first))
-        return error(location(declaration), "start #{name} with only extend Qsql::Queries")
+    def extract(name, statements, declaration, owner, local)
+      if declaration
+        args = declaration.arguments.arguments
+        unless statements.first.equal?(declaration) && declaration.name == :extend && !declaration.receiver && !declaration.block &&
+               args.size == 1 && %w[Qsql::Queries ::Qsql::Queries].include?(constant(args.first))
+          return error(location(declaration), "start #{name} with only extend Qsql::Queries")
+        end
+        statements = statements.drop(1)
       end
-      owner = ScannedOwner.new
-      statements.drop(1).each do |stmt|
+      statements.each do |stmt|
         site = location(stmt)
         if Prism::ConstantWriteNode === stmt
-          call, modifiers = row_modifiers(stmt.value)
+          call, modifiers = query_modifiers(stmt.value)
           unless Prism::CallNode === call && MODES.include?(call.name) && !call.receiver &&
                  !call.block && call.arguments&.arguments&.size == 1
             raise DefinitionError, "expected a direct query constructor with one literal SQL argument"
@@ -222,7 +236,7 @@ module Qsql
           site, imports = location(call), []
           sql = owner.send(:expand, literal(call.arguments.arguments.first), site, imports:)
           query = ScannedQuery.new(label, owner, call.name, sql, site, imports)
-          apply_modifiers(query, modifiers)
+          apply_modifiers(query, modifiers, site)
           local[stmt.name] = @queries[label] = query
         elsif Prism::CallNode === stmt && stmt.name == :fragment && !stmt.receiver
           args = stmt.arguments&.arguments
@@ -232,12 +246,12 @@ module Qsql
           owner.send(:declare_fragment, args.first.unescaped.to_sym, literal(args.last), site)
         elsif Prism::CallNode === stmt && stmt.name == :subquery && !stmt.receiver
           owner.send(:declare_subquery, *subquery(stmt), site)
-        elsif Prism::CallNode === stmt && ROW_MODIFIERS.include?(stmt.name)
-          receiver, modifiers = row_modifiers(stmt)
+        elsif Prism::CallNode === stmt && CHAIN_MODIFIERS.include?(stmt.name)
+          receiver, modifiers = query_modifiers(stmt)
           unless Prism::ConstantReadNode === receiver && (query = local[receiver.name])
-            raise DefinitionError, "expected a row modifier on a preceding query in #{name}"
+            raise DefinitionError, "expected a query modifier on a preceding query in #{name}"
           end
-          apply_modifiers(query, modifiers)
+          apply_modifiers(query, modifiers, site)
         elsif Prism::CallNode === stmt && Prism::ConstantReadNode === stmt.receiver && (query = local[stmt.receiver.name]) &&
               stmt.call_operator_loc&.slice == "."
           args = stmt.arguments&.arguments || []
@@ -249,12 +263,10 @@ module Qsql
             end
           elsif stmt.block
             raise DefinitionError, "unexpected block on .#{stmt.name}"
-          elsif stmt.name == :custom_plan && args.empty?
-            query.custom_plan
           elsif stmt.name == :optional && args.size == 2 && Prism::SymbolNode === args.first
             query.declare_optional(args.first.unescaped.to_sym, replacement(args.last), site)
           else
-            raise DefinitionError, "expected a row modifier, .custom_plan or .optional(:part, literal SQL or marker hash)"
+            raise DefinitionError, "expected a query modifier, .row or .optional(:part, literal SQL or marker hash)"
           end
         else
           raise DefinitionError, "unsupported statement in #{name}; expected a query assignment, fragment, subquery " \
@@ -267,12 +279,20 @@ module Qsql
 
     # Peel off only the literal, chainable modifiers. The caller still checks
     # the root is a direct constructor or an earlier local query constant.
-    def row_modifiers(node)
+    def query_modifiers(node)
       modifiers = []
-      while Prism::CallNode === node && ROW_MODIFIERS.include?(node.name)
-        args = node.arguments&.arguments
-        unless node.call_operator_loc&.slice == "." && !node.block && args&.size == 1 && Prism::SymbolNode === args.first
-          raise DefinitionError, "expected .#{node.name} with one literal symbol"
+      while Prism::CallNode === node && CHAIN_MODIFIERS.include?(node.name)
+        args = node.arguments&.arguments || []
+        raise DefinitionError, "expected direct .#{node.name}" unless node.call_operator_loc&.slice == "."
+        raise DefinitionError, "unexpected block on .#{node.name}" if node.block
+        if node.name == :custom_plan
+          unless args.all?(Prism::SymbolNode)
+            raise DefinitionError, "expected .custom_plan with no arguments or literal symbol part names"
+          end
+        else
+          unless args.size == 1 && Prism::SymbolNode === args.first
+            raise DefinitionError, "expected .#{node.name} with one literal symbol"
+          end
         end
         modifiers << node
         node = node.receiver
@@ -280,13 +300,14 @@ module Qsql
       [node, modifiers]
     end
 
-    def apply_modifiers(query, modifiers)
+    def apply_modifiers(query, modifiers, site)
       modifiers.reverse_each do |call|
-        key = call.arguments.arguments.first.unescaped.to_sym
+        args = call.arguments&.arguments || []
         case call.name
-        when :index_by then query.index_by(key)
-        when :group_by then query.group_by(key)
-        when :skip_if_empty then query.skip_if_empty(key)
+        when :index_by then query.index_by(args.first.unescaped.to_sym)
+        when :group_by then query.group_by(args.first.unescaped.to_sym)
+        when :skip_if_empty then query.skip_if_empty(args.first.unescaped.to_sym)
+        when :custom_plan then query.declare_custom_plan(args.map { |arg| arg.unescaped.to_sym }, site)
         end
       end
     end

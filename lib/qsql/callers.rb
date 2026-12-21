@@ -207,6 +207,7 @@ module Qsql
       def pipeline_source?(receiver)
         return true unless @facade
         node = unwrap(receiver)
+        node = unwrap(node.receiver) while unprepared_call?(node)
         facade_receiver?(node) || Prism::LocalVariableReadNode === node || Prism::InstanceVariableReadNode === node ||
           (Prism::CallNode === node && node.variable_call?)
       end
@@ -221,8 +222,14 @@ module Qsql
 
       def pipeline_receiver?(node)
         n = unwrap(node)
+        n = unwrap(n.receiver) while unprepared_call?(n)
         (Prism::LocalVariableReadNode === n && @pipeline_vars[-1 - n.depth] == n.name) ||
           (defined?(Prism::ItLocalVariableReadNode) && Prism::ItLocalVariableReadNode === n && @pipeline_vars.last == :it)
+      end
+
+      def unprepared_call?(node)
+        Prism::CallNode === node && node.name == :unprepared && node.receiver &&
+          node.call_operator_loc&.slice == "." && !node.arguments && !node.block
       end
 
       def facade_receiver?(receiver)

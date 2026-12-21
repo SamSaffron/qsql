@@ -81,6 +81,65 @@ class ScanTest < Minitest::Test
     assert_equal "SELECT '☺' , n\nFROM t JOIN u USING (id) WHERE id = :id", query.sql_for(%i[extra filtered])
   end
 
+  def test_allows_same_file_same_scope_unconditional_module_reopening
+    queries, errors = scan(<<~'RUBY')
+      raise "never load model"
+      class PostTiming
+        module SQL
+          extend ::Qsql::Queries
+          fragment :live, "deleted_at IS NULL"
+        end
+
+        def first_read(db) = SQL::First.call(db)
+
+        module SQL
+          First = many("SELECT id FROM posts WHERE {live} /*mine*/")
+          First.optional :mine, "AND user_id = :uid"
+        end
+
+        def second_read(db) = SQL::Second.call(db)
+
+        module SQL
+          extend ::Qsql::Queries
+          Second = one("SELECT id FROM posts WHERE {live} AND id = :id").custom_plan
+          First.custom_plan :mine
+          Second.row do
+            def present? = true
+          end
+        end
+      end
+    RUBY
+    assert_empty errors
+    first, second = queries
+    assert_equal %w[PostTiming::SQL::First PostTiming::SQL::Second], queries.map(&:name)
+    assert_equal "SELECT id FROM posts WHERE deleted_at IS NULL AND user_id = :uid", first.sql_for([:mine])
+    refute first.custom_plan?
+    assert first.variant(:mine).custom_plan?
+    assert second.custom_plan?
+  end
+
+  def test_still_rejects_cross_file_conditional_or_mismatched_scope_reopenings
+    # Cross-file reopening of the same module still fails.
+    failure(
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; end",
+      "class PostTiming; module SQL; B = one('SELECT 2'); end; end"
+    )
+    # Same-file reopening in a separate class block, conditional, different nesting, or after non-query opening fails.
+    [
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; end\nclass PostTiming; module SQL; B = one('SELECT 2'); end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; if flag; module SQL; B = one('SELECT 2'); end; end; end",
+      "module App::SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end\nmodule App; module SQL; B = one('SELECT 2'); end; end",
+      "class PostTiming; module SQL; helper; end; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; module SQL; A = one('SELECT 2'); end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; module SQL; include ::Qsql::Queries; B = one('SELECT 2'); end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; module SQL; B = one('SELECT 2'); extend ::Qsql::Queries; end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; module SQL; helper; end; end",
+      "class PostTiming; module SQL; extend ::Qsql::Queries; A = one('SELECT 1'); end; module SQL; B = one('SELECT 2'); B.row { def x; A.custom_plan; end }; end; end"
+    ].each do |source|
+      failure(source)
+    end
+  end
+
   def test_literal_fragments_and_keyed_reads_without_running_host_code
     before = Qsql.queries
     queries, errors = scan(<<~'RUBY')
@@ -135,11 +194,58 @@ class ScanTest < Minitest::Test
       'Rows.skip_if_empty(bind)', 'Rows.skip_if_empty("ids")', 'Rows.skip_if_empty(:ids, :more)',
       'Rows.skip_if_empty(:ids) {}', 'Rows&.skip_if_empty(:ids)', 'Rows.skip_if_empty(:ids).group_by(key)',
       'Rows.group_by(:id).skip_if_empty(:"#{raise}")', 'Rows.skip_if_empty(:ids).skip_if_empty(:other)',
-      'Rows.custom_plan.skip_if_empty(:ids)', 'Other.skip_if_empty(:ids)', 'Copy = Rows.skip_if_empty(:ids)',
+      'Other.skip_if_empty(:ids)', 'Copy = Rows.skip_if_empty(:ids)',
       'Q = one("x").skip_if_empty(:ids)', 'Q = many("x").index_by(:id)&.skip_if_empty(:ids)',
       'Q = many("x").skip_if_empty(:ids).then { raise }'
     ].each do |statement|
       failure("module SQL; extend Qsql::Queries; Rows = many('SELECT 1'); #{statement}; end")
+    end
+  end
+
+  def test_scans_chained_and_per_part_custom_plan
+    queries, errors = scan(<<~'RUBY')
+      module PlanQueries
+        extend ::Qsql::Queries
+        Chained = many('SELECT id FROM topics WHERE id = ANY(:ids)').index_by(:id).custom_plan
+        Single = one('SELECT 1').custom_plan
+        Combined = many('SELECT id FROM topics WHERE id = ANY(:ids)')
+        Combined.custom_plan.skip_if_empty(:ids)
+        Partial = many('SELECT id FROM topics WHERE true /*a*/ /*b*/ /*c*/')
+        Partial.optional :a, 'AND category_id = :cat'
+        Partial.optional :b, 'AND user_id = :uid'
+        Partial.optional :c, 'AND pinned'
+        Partial.custom_plan :a, :c
+      end
+    RUBY
+    assert_empty errors
+    chained, single, combined, partial = queries
+    assert chained.custom_plan?
+    assert_equal [:index, "id"], chained.keyed
+    assert single.custom_plan?
+    assert combined.custom_plan?
+    assert_equal :ids, combined.empty_bind
+
+    refute partial.custom_plan?
+    assert partial.variant(:a).custom_plan?
+    refute partial.variant(:b).custom_plan?
+    assert partial.variant(:c).custom_plan?
+    assert partial.variant(:a, :b).custom_plan?
+  end
+
+  def test_rejects_invalid_custom_plan_declarations_in_scan
+    prefix = "module SQL\n extend Qsql::Queries\n Rows = many('SELECT 1 /*x*/')\n Rows.optional :x, 'AND true'\n"
+    [
+      'Rows.custom_plan(1)', 'Rows.custom_plan("x")', 'Rows.custom_plan(part)',
+      'Rows.custom_plan(:missing)', 'Rows.custom_plan(:x, :missing)', 'Rows.custom_plan(:x, *parts)',
+      'Rows.custom_plan(x: true)', 'Rows.custom_plan(:"#{raise}")', 'Rows.custom_plan {}',
+      'Rows&.custom_plan', 'Other.custom_plan', 'Copy = Rows.custom_plan',
+      'Q = many("SELECT 1").custom_plan(:missing)', 'Q = many("SELECT 1").custom_plan(1)',
+      'Q = many("SELECT 1").custom_plan {}', 'Q = many("SELECT 1")&.custom_plan',
+      'Q = one("SELECT 1").custom_plan.skip_if_empty(:ids)'
+    ].each do |statement|
+      err = failure("#{prefix} #{statement}\nend")
+      assert_match(/:5\z/, err.location, statement)
+      refute err.message.start_with?("#{err.location}: "), err.message
     end
   end
 
@@ -211,7 +317,7 @@ class ScanTest < Minitest::Test
 
   def test_rejects_nonliteral_or_unsupported_module_statements
     [
-      'Q = many("#{raise}")', 'Q = many(SQL)', 'Q = many("a" + "b")', 'Q = many("x").custom_plan',
+      'Q = many("#{raise}")', 'Q = many(SQL)', 'Q = many("a" + "b")', 'Q = many("x").optional(:a, "y")',
       'Q = many("a") {}', 'Q = many("a") if env', 'Q = other.one("x")', 'helper', 'fragment :f, dynamic',
       'Rows.index_by("id")', 'Rows.optional("p", "a")', 'Rows.optional(:p, x: dynamic)', 'Rows.optional(:p, **options)',
       'Rows.optional(:p, x: "a", x: "b")', 'Rows.optional(:p, x: "#{raise}")', 'Rows.custom_plan {}',
