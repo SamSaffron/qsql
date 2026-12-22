@@ -748,4 +748,21 @@ class SqlLexerTest < QsqlTest
       assert Qsql::DB.single_statement?(sql), "expected DB.single_statement? to be true for #{sql.inspect}"
     end
   end
+
+  def test_result_star_reads_only_the_statements_own_result_list
+    [
+      "SELECT * FROM t", "SELECT id, t . * , 1 AS x FROM t", "SELECT (t).* FROM t", "SELECT DISTINCT * FROM t",
+      "SELECT DISTINCT ON (a, b) * FROM t", "SELECT DISTINCT ON (a) *, 1 AS n FROM t", "SELECT DISTINCT ON (a) *",
+      "WITH x AS (SELECT id FROM t) SELECT * FROM x", "(SELECT * FROM a) UNION ALL (SELECT * FROM b)",
+      "SELECT id FROM a UNION ALL SELECT * FROM b", "TABLE t", "INSERT INTO a (id) VALUES (:id) RETURNING *",
+      "UPDATE a SET n = n * 2 RETURNING a.*", "DELETE FROM a USING b WHERE a.id = b.id RETURNING b.id, a.*"
+    ].each { |sql| assert Qsql::SQL.result_star?(sql), sql }
+    [
+      "SELECT count(*) FROM t", "SELECT to_jsonb(t.*) AS j FROM t", "SELECT a * b AS c, 2 * a AS d, 1.*2 AS e, :n * 2 AS f FROM t",
+      "SELECT (a) * b AS c, id FROM t", "SELECT id FROM (SELECT * FROM t) x", "WITH x AS (SELECT * FROM t) SELECT id FROM x",
+      "WITH x AS (TABLE t) SELECT id FROM x", "SELECT 1 AS table", "SELECT id, '*' AS s, \"*\" FROM t /* t.* */ -- *",
+      "((SELECT id FROM a))", "INSERT INTO a SELECT * FROM b RETURNING id", "UPDATE a SET n = n * 2 RETURNING n",
+      "WITH d AS (DELETE FROM a RETURNING *) SELECT id FROM d"
+    ].each { |sql| refute Qsql::SQL.result_star?(sql), sql }
+  end
 end

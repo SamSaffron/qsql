@@ -126,7 +126,7 @@ In the [published benchmark](https://github.com/SamSaffron/qsql/blob/main/bench/
 | Inventory MiniSql calls, check candidates and verify a port | [Migration](docs/migration.md) |
 | Batch nullable keys, write with `RETURNING`, or control prepares | [Query patterns](docs/queries.md) |
 | Pick a Rails source, keep transaction semantics, or hydrate records | [Rails](docs/rails.md) |
-| Audit SQL, instrument calls, or configure PgBouncer | [Checking and operations](docs/operations.md) |
+| Audit SQL, migrate under running processes, instrument calls, or configure PgBouncer | [Checking and operations](docs/operations.md) |
 | Run tests or benchmark qsql against `pg` | [Development](docs/development.md) |
 
 ### For coding agents

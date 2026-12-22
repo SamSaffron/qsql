@@ -48,7 +48,7 @@ end
 
 qsql classifies the **SQL**, not `one`/`exec`; its checks include data-modifying CTEs, row locks, `SELECT INTO`, `EXECUTE`, and unterminated literals or comments. Write policy runs at `DB#exec` and pipeline enqueue/send, and does not replace PostgreSQL roles and grants ([sessions and runtime boundaries](operations.md#sessions-and-runtime-boundaries)). On Rails-leased connections a pipeline clears the Rails query cache before sending writes, not while collecting them. An empty `skip_if_empty` call sends nothing and doesn't clear the cache.
 
-Both Rails sources translate named PostgreSQL errors, including prepare and pipeline errors, to Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with the query label and the original PG exception is the `cause`. Unnamed failures (e.g. `COMMIT`) have no query label. Don't log raw causes unredacted.
+Both Rails sources translate named PostgreSQL errors, including prepare and pipeline errors, to Active Record exceptions (e.g. `ActiveRecord::RecordNotUnique`). The message starts with the query label and the original PG exception is the `cause`. A statement that [a migration made stale](operations.md#migrations-while-processes-run) inside a transaction raises `ActiveRecord::PreparedStatementCacheExpired`; retry the whole transaction. Unnamed failures (e.g. `COMMIT`) have no query label. Don't log raw causes unredacted.
 
 ## Rails-managed transactions
 
@@ -96,6 +96,8 @@ end
 # ids have already been scoped to this viewer
 Qsql.with { |db| TopicQueries::WithPosts.call(db, ids:) }.first&.posts
 ```
+
+Select `*` here. Running processes ignore a column that a migration adds, but once a process restarts its model has that column and the row must too. `qsql check` doesn't warn about `*` in hydrated or projected queries.
 
 `hydrate` accepts an unkeyed `one`/`many`, a variant, or its load plan. Match the model's actual association keys and select complete typed child rows. Only direct, non-polymorphic `has_one`, `belongs_to`, and `has_many` associations on the same Rails pool are supported. Before running SQL, `call(db, ...)` checks that a Rails-leased or direct-leased `db` matches the model's current Active Record pool — accepting distinct pool objects with the same `db_config`, role, and shard, and rejecting other roles, shards, databases, or an inactive lease with `Qsql::Error`. Standalone `Qsql::DB` handles carry no pool provenance, so callers passing one are responsible for matching the model's role and shard. SQL controls which records are loaded and their order; Rails doesn't reapply scopes, infer additional loads, or set inverses. A missing child is loaded as `nil` or `[]`; multiple rows for a singular association raise. To rename an edge, use `associations: { selected_posts: :posts }`; for child aliases, use `associations: { selected_posts: { as: :posts, columns: { id: :post_id } } }`.
 

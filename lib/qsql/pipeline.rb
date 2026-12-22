@@ -31,6 +31,11 @@ module Qsql
         @settled, @error, @cause = true, error, cause
       end
 
+      # The batch that settled this was rolled back and is being sent again.
+      def reopen
+        @settled = @error = @cause = nil
+      end
+
       def settled? = @settled
     end
 
@@ -75,19 +80,97 @@ module Qsql
         end
       end
       # Cold statements prepared or executed for the first time in this batch need the same session check as DB#first_exec.
-      @entries.each do |entry|
-        next unless entry.params
-        key = entry.statement.key
-        next if entry.prepared ? @prepared[key] : @checked[key]
-        @db.check_standard_conforming_strings!
-        break
-      end
+      @db.check_standard_conforming_strings! if @entries.any? { |entry| cold?(entry) }
       # Take one listener snapshot before sending, not a fanout lookup per entry.
       subscribers = Qsql.subscribers
       @subscribers = subscribers && Instrumentation.listening?(subscribers) ? subscribers : nil
-      commands = []
       @tracked_prepares = @db.tracked_prepares?
+      batches = []
+      while columns_checked?
+        commands = exchange
+        batches << commands if commands
+        break unless send_again?
+      end
+      @entries.each { |item| finish(item) }
+      if @subscribers
+        @entries.each do |item|
+          @subscribers.each { |call| call.call(item.event) } if item.event
+        end
+      end
+      if (listeners = Qsql.pipeline_subscribers)
+        batches.each { |commands| publish_sync(commands, listeners) }
+      end
+      failure = @entries.find { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) }
+      failure&.future&.value
+      if @sync_error
+        translated = @db.translate_pg_error(@sync_error)
+        raise translated, cause: @sync_error unless translated.equal?(@sync_error)
+        raise PipelineError, "pipeline commit failed (#{@entries.filter_map { |item| item.statement.label if item.params }.uniq.join(', ')}): #{@sync_error.message.strip}",
+              cause: @sync_error
+      end
+    ensure
+      @entries.each { |item| item.result&.clear } # even if a subscriber raises
+    end
+
+    def discard
+      @collecting = false
+      @entries.each { |item| skip(item, "pipeline did not run to completion") unless item.future.settled? }
+    end
+
+    private
+
+    def cold?(entry) = entry.params && !(entry.prepared ? @prepared : @checked)[entry.statement.key]
+
+    # Outside a transaction a batch commits at Sync. If it writes, check the columns that this
+    # connection hasn't seen while nothing has run, not after the commit.
+    def columns_checked?
+      return true unless @first_write && @pg.transaction_status == PG::PQTRANS_IDLE
+      @entries.each do |entry|
+        next unless cold?(entry)
+        entry.started = Instrumentation.now if @subscribers
+        begin
+          @db.check_columns(entry.statement, entry.prepared)
+        rescue StandardError => error
+          # Even a new connection can meet a stale plan: poolers share theirs between clients.
+          retry if entry.prepared && DB.stale_plan?(error) && drop_stale(entry.statement)
+          reject(entry, error)
+          return false
+        end
+      end
+      true
+    end
+
+    # PostgreSQL refused to bind a statement whose columns a migration had changed, skipped the rest
+    # of the batch and rolled back its start. The statement will be parsed again. So can the batch be
+    # sent again: not if the caller's transaction is lost, or if a write had already run.
+    def send_again?
+      stale, @stale = @stale, nil
+      return false unless stale && !@pg.finished? && drop_stale(stale.statement)
+      return false if @resent&.key?(stale.statement.key) || stale.statement.commits_itself? || @pg.transaction_status != PG::PQTRANS_IDLE
+      @entries.each do |entry|
+        break if entry.equal?(stale)
+        return false if entry.params && (entry.statement.write? || !entry.result)
+      end
+      (@resent ||= {})[stale.statement.key] = true
+      @entries.each do |entry|
+        entry.result&.clear
+        entry.result = entry.event = nil
+        entry.future.reopen
+      end
+      true
+    end
+
+    def drop_stale(statement)
+      return false unless @db.drop_stale(statement)
+      @entries.each { |entry| entry.prepared &&= @db.named?(entry.statement) }
+      true
+    end
+
+    # Send every entry, then read the results up to Sync. => the commands sent, if Sync arrived
+    def exchange
+      commands = []
       sending = nil
+      @new_parses = @uncertain = @duplicates = nil
       @pg.enter_pipeline_mode
       begin
         begin
@@ -124,33 +207,8 @@ module Qsql
         raise
       end
       reject(sending, send_error) if send_error && !sending.future.settled?
-      @entries.each { |item| finish(item) }
-      if @subscribers
-        @entries.each do |item|
-          @subscribers.each { |call| call.call(item.event) } if item.event
-        end
-      end
-      if synced && (listeners = Qsql.pipeline_subscribers)
-        publish_sync(commands, listeners)
-      end
-      failure = @entries.find { |item| item.future.error && !item.future.error.is_a?(PipelineSkipped) }
-      failure&.future&.value
-      if @sync_error
-        translated = @db.translate_pg_error(@sync_error)
-        raise translated, cause: @sync_error unless translated.equal?(@sync_error)
-        raise PipelineError, "pipeline commit failed (#{@entries.filter_map { |item| item.statement.label if item.params }.uniq.join(', ')}): #{@sync_error.message.strip}",
-              cause: @sync_error
-      end
-    ensure
-      @entries.each { |item| item.result&.clear } # even if a subscriber raises
+      commands if synced
     end
-
-    def discard
-      @collecting = false
-      @entries.each { |item| skip(item, "pipeline did not run to completion") unless item.future.settled? }
-    end
-
-    private
 
     def check_collecting!
       @collecting or raise Error, "add statements inside the pipeline block"
@@ -186,7 +244,7 @@ module Qsql
       # A cold, shard-local result needs type metadata before entering libpq pipeline mode.
       @db.result_types.prime if params && statement.local_result_types?
       future = Result.new(statement)
-      entry = Entry.new(statement, params, future, params && prepare && @db.prepare? && !statement.custom_plan?)
+      entry = Entry.new(statement, params, future, params && prepare && @db.named?(statement))
       entry.consume = consume if consume
       @entries << entry
       future
@@ -256,6 +314,8 @@ module Qsql
               (@duplicates ||= []) << key if !@tracked_prepares && error.is_a?(PG::DuplicatePstatement)
             elsif entry.prepared && error.is_a?(PG::InvalidSqlStatementName)
               @db.forget_missing(key, error)
+            elsif entry.prepared && DB.stale_plan?(error)
+              @stale = entry
             end
             fatal = @db.fatal_connection_error?(error)
             @db.retire! if fatal
@@ -305,12 +365,15 @@ module Qsql
     end
 
     def accept(entry, result, key)
-      cache = entry.prepared ? @prepared : @checked
-      @db.check_signature!(entry.statement, result) unless cache[key]
-      cache.delete(key) if entry.prepared
-      cache[key] = true
+      if entry.prepared
+        known = @prepared.delete(key) # now the most recently used
+        @prepared[key] = known
+      else
+        known = @checked[key]
+      end
+      typed = @db.typed(entry.statement, result, known, entry.prepared)
       entry.event = Instrumentation.event(entry.statement, entry.prepared, @pg, entry.started, result) if @subscribers
-      entry.result = result
+      entry.result = typed
     rescue StandardError => error
       reject(entry, error)
     end
@@ -336,7 +399,6 @@ module Qsql
         entry.future.resolve(entry.statement.empty_result)
       elsif entry.result
         begin
-          entry.result.type_map = entry.statement.result_map
           value = entry.consume ? entry.consume.call(entry.result) : entry.statement.load_result(entry.result)
           entry.future.resolve(value)
         rescue StandardError => error

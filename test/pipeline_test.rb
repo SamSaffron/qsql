@@ -242,6 +242,20 @@ class PipelineTest < QsqlTest
     assert_equal "user2", Forum::UserById.call(@batch_db, id: 2).username
   end
 
+  def test_a_lost_name_is_forgotten_when_a_write_batch_checks_its_columns
+    skip "requires direct PostgreSQL's missing Bind error (see PgBouncerTest)" if pooled?
+    q = queries do
+      const_set(:Divide, value("SELECT 6 / :divisor::int AS quotient"))
+      const_set(:Rename, exec("UPDATE users SET username = username WHERE id = :id"))
+    end
+    assert_raises(Qsql::PipelineError) { @batch_db.pipeline { |p| p.call(q::Divide, divisor: 0) } }
+    assert_equal [q::Divide.pg_name], @batch_db.prepared # parsed, but its columns were never seen
+    @pg.exec("DEALLOCATE ALL").clear
+    batch = -> { @batch_db.pipeline { |p| [p.call(q::Rename, id: 1), p.call(q::Divide, divisor: 2)] }.map(&:value) }
+    assert_instance_of PG::InvalidSqlStatementName, assert_raises(Qsql::PipelineError, &batch).cause
+    assert_equal [1, 3], batch.call
+  end
+
   def test_first_result_signature_mismatch_is_rejected_in_both_modes
     q = queries do
       const_set(:Fine, value("SELECT 5 AS n"))
@@ -249,7 +263,7 @@ class PipelineTest < QsqlTest
     end
     query = (pooled? ? q::MismatchedLookup : Forum::UserById).compile!(db)
     @pg.exec("BEGIN").clear if pooled?
-    @pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)").clear
+    @pg.exec("CREATE TEMP TABLE users (id text, username text, name text, trust_level integer, created_at timestamp)").clear
     [@batch_db, @batch_db.unprepared].each do |view|
       fine = nil
       error = assert_raises(Qsql::PipelineError) do
@@ -259,7 +273,7 @@ class PipelineTest < QsqlTest
         end
       end
       assert_instance_of Qsql::SchemaMismatch, error.cause
-      assert_match(/returns \(id int8,.*compiled for \(id int4/, error.message)
+      assert_match(/returns \(id text,.*compiled for \(id int4/, error.message)
       assert_equal 5, fine.value # the server did not skip it for a client-side signature error
     end
   ensure

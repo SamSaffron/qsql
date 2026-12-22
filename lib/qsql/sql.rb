@@ -469,6 +469,42 @@ module Qsql
       out.gsub(/(?:\A|(?<=[\r\n]))[ \t]*+\0[ \t]*+(?:\r\n|\n|\r)/, "").delete("\0")
     end
 
+    # What can follow a `*` that ends a result list. An operand makes it multiplication instead.
+    AFTER_LIST = %w[, ; ) from into where group having window union intersect except order limit offset fetch for].to_set.freeze
+    BEFORE_STAR = %w[. , select distinct all returning].to_set.freeze
+    private_constant :AFTER_LIST, :BEFORE_STAR
+
+    # Does the statement's own result list have a `*`, `t.*` or TABLE? Stars in parentheses (count(*),
+    # subqueries, CTEs) don't decide its columns, nor do those before RETURNING.
+    def self.result_star?(sql)
+      validate_sql!(sql)
+      depth = 0
+      outer = nil # depth of the outermost query, which can itself be in parentheses
+      before = nil
+      star = undecided = false
+      scan_tokens(sql) do |kind, start, stop|
+        next if kind == :space || kind == :line || kind == :block
+        token = sql.byteslice(start, stop - start).downcase(:ascii)
+        depth -= 1 if kind == :punct && token == ")"
+        outer ||= depth if kind == :word
+        if depth == outer
+          star ||= undecided && AFTER_LIST.include?(token)
+          undecided = false
+          if kind == :op && token == "*"
+            star ||= BEFORE_STAR.include?(before)
+            undecided = before == ")" # DISTINCT ON (a) * or (a) * b
+          elsif kind == :word && token == "returning"
+            star = false
+          elsif kind == :word && token == "table" && before != "as"
+            star = true
+          end
+          before = token
+        end
+        depth += 1 if kind == :punct && token == "("
+      end
+      star || undecided
+    end
+
     # Strip comments, literals, quoted identifiers and binds for keyword scans.
     def self.code(sql)
       validate_sql!(sql)

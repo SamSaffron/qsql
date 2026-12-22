@@ -3,10 +3,6 @@
 module Qsql
   # has_many: one extra fixed-shape statement, stitched to its parents by generated code.
   class Association
-    # Integer widths and text/varchar work without changing the values stitched in Ruby.
-    TYPE_FAMILIES = [Statement::INTEGERS, %w[text varchar].freeze].freeze
-    private_constant :TYPE_FAMILIES
-
     # Child binds, other than the array of keys, that are passed on from the parent's binds.
     attr_reader :forwarded, :child, :name, :key, :foreign_key, :bind, :pluck
 
@@ -99,7 +95,7 @@ module Qsql
       array_identity = @child.param_signature[@child.params.index(key_bind)]
       element_type = key_bind.type.delete_suffix("[]")
       if Integer === key_identity
-        return if Integer === array_identity && compatible_type_names?(key_type, element_type)
+        return if Integer === array_identity && Types.same_values?(key_type, element_type)
       elsif !(Integer === array_identity)
         # Describe gives the array's identity, not its element's. Check the element name and schema.
         return if key_type == element_type && key_identity.schema == array_identity.schema
@@ -126,18 +122,10 @@ module Qsql
     # Names alone don't identify user-defined types, including types shadowing built-ins.
     def compatible_types?(left, left_identity, right, right_identity)
       left_identity == right_identity ||
-        (Integer === left_identity && Integer === right_identity && compatible_type_names?(left, right))
+        (Integer === left_identity && Integer === right_identity && Types.same_values?(left, right))
     end
 
     def type_label(name, identity) = Integer === identity ? name : identity
-
-    def compatible_type_names?(left, right)
-      return true if left == right
-      if left.end_with?("[]") && right.end_with?("[]")
-        left, right = left.delete_suffix("[]"), right.delete_suffix("[]")
-      end
-      TYPE_FAMILIES.any? { |family| family.include?(left) && family.include?(right) }
-    end
 
     def column(name)
       @child.columns.index { |c| c.name == name.to_s } or fail!("#{@child.label} does not select #{name}")

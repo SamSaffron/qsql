@@ -53,8 +53,11 @@ module Qsql
       detect_session
       @state[:types] = Types.for(pg)
       @result_types = ResultTypes.for(pg)
-      @checked = {}  # unnamed statements whose result columns this connection has checked
+      # Each value says where the statement's columns are: true if exactly as compiled, a Layout if a
+      # migration has added some, false before the first check.
+      @checked = {}  # unnamed statements
       @prepared = {} # named statements on the server, least recently used first
+      @unnamed = {}  # statements whose stale name this session can't prepare again
     end
 
     def types
@@ -107,6 +110,7 @@ module Qsql
     def session_reset!
       @prepared.clear
       @checked.clear
+      @unnamed.clear
       @result_types.reset
       Types.invalidate(@pg) unless @pg.finished?
       @state[:types_stale] = true
@@ -175,7 +179,10 @@ module Qsql
     # Names of the statements prepared on this connection, least recently used first.
     def prepared = @prepared.keys.map(&:to_s)
 
-    # Run a compiled statement. The caller owns the result and must clear it.
+    # Does this view of the connection run the statement by name?
+    def named?(statement) = @prepare && !statement.custom_plan? && !@unnamed.key?(statement.key)
+
+    # Run a compiled statement. The caller owns the result (or view of its compiled columns) and must clear it.
     def exec(statement, params, subscribers = Qsql.subscribers)
       raise compile_required_error(statement) unless Statement === statement && statement.compiled?
       check_write!(statement) if statement.write?
@@ -198,46 +205,75 @@ module Qsql
       end
     end
 
-    private def exec_statement(statement, params)
+    # A migration changed the result columns of a statement this session had prepared ("cached plan
+    # must not change result type"). PostgreSQL notices when it binds, before running anything. Only SQL
+    # that itself runs EXECUTE can raise this later.
+    def self.stale_plan?(error)
+      PG::FeatureNotSupported === error &&
+        error.result&.error_field(PG::Result::PG_DIAG_SOURCE_FUNCTION) == "RevalidateCachedQuery"
+    end
+
+    # Make the next use of a stale statement parse it again. False if the connection is gone.
+    # Without protocol Close the name stays taken, and PgBouncer maps the same SQL back to the same
+    # stale backend statement, so then run it unnamed until this session is reset or replaced.
+    def drop_stale(statement)
       key = statement.key
-      result =
-        if @prepare && !statement.custom_plan?
-          # Delete and insert again: the Hash keeps insertion order, so the first key is the LRU.
-          checked = @prepared.delete(key)
-          return first_exec(statement, params, parsed: checked == false) unless checked
-          @prepared[key] = true
-          begin
-            @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
-          rescue PG::InvalidSqlStatementName => error
-            forget_missing(key, error)
-            raise if tracked_prepares? || statement.write? || @pg.transaction_status != PG::PQTRANS_IDLE
-            # Only retry an idle direct read if the Bind really could not find its statement.
-            # SQL (including functions) can itself raise 26000; never replay that execution.
-            raise unless missing_prepared?(statement)
-            return first_exec(statement, params)
-          end
-        else
-          return first_exec(statement, params) unless @checked[key]
-          @pg.exec_params(statement.sql, params, statement.format, statement.param_map)
+      closes = @pg.respond_to?(:close_prepared)
+      closes ? close_prepared(key) : @prepared.delete(key)
+      @unnamed[key] = true if tracked_prepares? || !closes
+      true
+    rescue PG::Error
+      retire!
+      false
+    end
+
+    private def exec_statement(statement, params, retried = false)
+      key = statement.key
+      named = @prepare && !statement.custom_plan?
+      # Delete and insert again: the Hash keeps insertion order, so the first key is the LRU.
+      known = @prepared.delete(key) if named
+      if known
+        @prepared[key] = known
+        begin
+          result = @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
+        rescue PG::InvalidSqlStatementName => error
+          forget_missing(key, error)
+          raise if tracked_prepares? || statement.write? || @pg.transaction_status != PG::PQTRANS_IDLE
+          # Only retry an idle direct read if the Bind really could not find its statement.
+          # SQL (including functions) can itself raise 26000; never replay that execution.
+          raise unless missing_prepared?(statement, known)
+          return first_exec(statement, params, named)
         end
+      else
+        @prepared[key] = false if known == false
+        named &&= !@unnamed.key?(key)
+        return first_exec(statement, params, named) if named || !(known = @checked[key])
+        result = @pg.exec_params(statement.sql, params, statement.format, statement.param_map)
+      end
+      return typed(statement, result, known, named) unless known == true
       begin
         result.type_map = statement.result_map
-      rescue StandardError
-        result.clear
-        raise
+        result
+      rescue ArgumentError # pg: another number of columns
+        relocate(statement, result, named)
       end
-      result
     rescue PG::Error => error
+      stale = named && DB.stale_plan?(error) && drop_stale(statement)
+      # Nothing ran, not even a write, so run it now. An open transaction is already lost.
+      if stale && !retried && !statement.commits_itself? && @pg.transaction_status == PG::PQTRANS_IDLE
+        retried = true
+        retry
+      end
       retire! if fatal_connection_error?(error)
       translated = translate_pg_error(error, statement, params)
       raise if translated.equal?(error)
       raise translated, cause: error
     end
 
-    private def missing_prepared?(statement)
+    private def missing_prepared?(statement, known)
       return false if @prepared.key?(statement.key)
       @pg.describe_prepared(statement.pg_name).clear
-      @prepared[statement.key] = true
+      @prepared[statement.key] = known
       false
     rescue PG::InvalidSqlStatementName
       true
@@ -247,13 +283,13 @@ module Qsql
       # Keep timing, allocation and callbacks off the no-subscriber path.
       started = Instrumentation.now
       result = exec_statement(statement, params)
-      Instrumentation.publish(subscribers, statement, @prepare && !statement.custom_plan?, @pg, started, result)
+      Instrumentation.publish(subscribers, statement, named?(statement), @pg, started, result)
       result
     rescue StandardError => error
       if result
         result.clear # subscriber raised; the caller never received the result
       else
-        Instrumentation.publish(subscribers, statement, @prepare && !statement.custom_plan?, @pg, started, nil, error)
+        Instrumentation.publish(subscribers, statement, named?(statement), @pg, started, nil, error)
       end
       raise
     end
@@ -273,13 +309,49 @@ module Qsql
       end
     end
 
-    # Both protocol paths check metadata before letting a decoder read the result.
+    # Internal: the columns of a result, with type identities that can be compared across databases.
+    def signature(result) = Array.new(result.nfields) { |i| [result.fname(i), @result_types.identity(result.ftype(i))] }
+
+    # Exactly the compiled columns, for audits. Calls accept what `layout` does.
     def check_signature!(statement, result)
-      found = result.nfields.times.map { |i| [result.fname(i), @result_types.identity(result.ftype(i))] }
-      return if found == statement.result_signature
-      raise SchemaMismatch, "#{statement.label} returns #{describe_columns(found)} on database #{@pg.db}, " \
-                            "but was compiled for #{describe_columns(statement.result_signature)}. " \
-                            "Every database must return the same columns; cast database-local types to a common SQL type across endpoints."
+      found = signature(result)
+      found == statement.result_signature or raise_mismatch(statement, found)
+    end
+
+    # Internal: set a result's decoders. => the result, or a view of its compiled columns
+    # Changed columns cost nothing until they raise. PostgreSQL refuses to bind a name that is stale.
+    # It has nothing to refuse for unnamed SQL, or for a name that a pooler prepares on another
+    # backend, but then pg raises here if there are more or fewer columns.
+    def typed(statement, result, known, named)
+      if known == true
+        result.type_map = statement.result_map
+        return result
+      end
+      return known.read(result) if known && known.for?(statement)
+      relocate(statement, result, named)
+    rescue ArgumentError
+      relocate(statement, result, named)
+    end
+
+    # Internal: Parse and Describe a statement without running it, and check its columns.
+    def check_columns(statement, named)
+      key = statement.key
+      described =
+        if !named
+          describe(statement.sql)
+        elsif @prepared.key?(key)
+          @pg.describe_prepared(statement.pg_name)
+        else
+          make_room
+          prepare(statement)
+        end
+      @prepared[key] = false if named # Parse succeeded, whatever the columns are.
+      (named ? @prepared : @checked)[key] = layout(statement, described)
+    rescue PG::InvalidSqlStatementName => error
+      forget_missing(key, error) if named
+      raise
+    ensure
+      described&.clear
     end
 
     # Commits when the block runs to its end. An exception, throw, break or return rolls back.
@@ -318,15 +390,15 @@ module Qsql
     end
 
     # Internal: parse and describe in one round trip, so both reach the same backend behind a pooler.
-    # Uses the unnamed statement: nothing stays prepared. The caller clears the result.
-    def describe(sql)
+    # Nothing stays prepared unless it is named. The caller clears the result.
+    def describe(sql, name = "")
       check_standard_conforming_strings!
       results = []
       result = described = nil
       begin
         @pg.enter_pipeline_mode
-        @pg.send_prepare("", sql)
-        @pg.send_describe_prepared("")
+        @pg.send_prepare(name, sql)
+        @pg.send_describe_prepared(name)
         @pg.pipeline_sync
         loop do
           unless (result = @pg.get_result)
@@ -417,32 +489,61 @@ module Qsql
       end
     end
 
-    # The first call on this connection prepares the statement and checks that this database returns
-    # the columns the statement was compiled for. So does the first call after it was evicted.
-    def first_exec(statement, params, parsed: false)
+    # The first call on this connection, or the first after an eviction or a reload. Check that this
+    # database returns the statement's columns before running it: a write would commit and then raise.
+    # By name that is free, since Describe travels with the Parse. Unnamed reads check their result.
+    def first_exec(statement, params, named)
       check_standard_conforming_strings!
-      named = @prepare && !statement.custom_plan?
-      if named
-        unless parsed
-          make_room
-          prepare(statement)
-        end
-        @prepared[statement.key] = false # Parse succeeded, even if the execution fails.
-      end
+      known = check_columns(statement, named) if named || (statement.write? && !statement.signature.empty?)
       result =
         if named
           @pg.exec_prepared(statement.pg_name, params, statement.format, statement.param_map)
         else
           @pg.exec_params(statement.sql, params, statement.format, statement.param_map)
         end
-      check_signature!(statement, result)
-      result.type_map = statement.result_map
-      (named ? @prepared : @checked)[statement.key] = true
-      result
-    rescue StandardError => error
-      result&.clear
-      forget_missing(statement.key, error) if named && error.is_a?(PG::InvalidSqlStatementName)
+      typed(statement, result, known, named)
+    rescue PG::InvalidSqlStatementName => error
+      forget_missing(statement.key, error) if named
       raise
+    end
+
+    # Find the compiled columns in a result (or Describe). Columns that a migration added are ignored
+    # and compatible types read as the same Ruby values. A name that is now ambiguous is refused.
+    # => what to keep for this connection: see initialize
+    def layout(statement, result)
+      names = Array.new(result.nfields) { |i| result.fname(i) }
+      positions = statement.result_signature.each_with_index.map do |(name, type), i|
+        position = names.index(name)
+        unless position && names.rindex(name) == position && reads_as?(statement.columns[i].type, type, result.ftype(position))
+          raise_mismatch(statement, signature(result))
+        end
+        position
+      end
+      raise_mismatch(statement, signature(result)) if positions.empty? && !names.empty?
+      positions == Array.new(names.size) { |i| i } || Layout.new(statement, positions, names.size)
+    end
+
+    # Look for the compiled columns in a result again, before a decoder reads it.
+    def relocate(statement, result, named)
+      known = (named ? @prepared : @checked)[statement.key] = layout(statement, result)
+      return known.read(result) unless known == true
+      result.type_map = statement.result_map
+      result
+    rescue StandardError
+      result.clear
+      raise
+    end
+
+    def reads_as?(compiled, type, oid)
+      actual = @result_types.identity(oid)
+      actual == type || (Integer === actual && Integer === type && Types.same_values?(compiled, types.name(oid)))
+    end
+
+    def raise_mismatch(statement, found)
+      raise SchemaMismatch, "#{statement.label} returns #{describe_columns(found)} on database #{@pg.db}, " \
+                            "but was compiled for #{describe_columns(statement.result_signature)}. " \
+                            "After a migration, restart this process. Otherwise every database must return the same columns; " \
+                            "cast database-local types to a common SQL type across endpoints.", cause: nil
     end
 
     # Only protocol Close updates both PostgreSQL and PgBouncer namespaces. With an older pg
@@ -457,9 +558,9 @@ module Qsql
 
     def describe_columns(columns) = "(#{columns.map { |name, oid| "#{name} #{Integer === oid ? types.name(oid) : oid}" }.join(', ')})"
 
+    # => the Describe result, which the caller clears
     def prepare(statement)
-      check_standard_conforming_strings!
-      @pg.prepare(statement.pg_name, statement.sql).clear
+      describe(statement.sql, statement.pg_name)
     rescue PG::Error => error
       if tracked_prepares? && !fatal_connection_error?(error)
         # PgBouncer registered the alias before PostgreSQL tried to parse the SQL.
@@ -473,8 +574,7 @@ module Qsql
         # Never adopt an existing prepared statement by text comparison (it may have been
         # parsed under a different search_path); close it and Parse fresh.
         close_prepared(statement.key)
-        @pg.prepare(statement.pg_name, statement.sql).clear
-        return
+        return describe(statement.sql, statement.pg_name)
       end
       raise
     end
@@ -594,6 +694,19 @@ module Qsql
     # Types whose binary decoder gives exactly the value the text decoder gives, only faster.
     BINARY = %w[bool int2 int4 int8 oid float4 float8 text varchar bpchar name bytea timestamp date].freeze
     ANY_ARRAY = PG::TextEncoder::Array.new.freeze
+
+    # Integer widths and text/varchar decode to the same Ruby values, also as array elements.
+    FAMILIES = [%w[int2 int4 int8].freeze, %w[text varchar].freeze].freeze
+    private_constant :FAMILIES
+
+    # Can code compiled for one of these built-in types read the other? Takes type names.
+    def self.same_values?(left, right)
+      return true if left == right
+      if left.end_with?("[]") && right.end_with?("[]")
+        left, right = left.delete_suffix("[]"), right.delete_suffix("[]")
+      end
+      FAMILIES.any? { |family| family.include?(left) && family.include?(right) }
+    end
 
     # pg's TimestampUtc calls Time#utc, which mutates an offset Time and fails if frozen.
     # Plain Ruby DateTime has no #utc and would lose its offset. Text timestamp encoders

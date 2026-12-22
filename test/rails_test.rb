@@ -730,6 +730,51 @@ class QsqlRailsTest < Minitest::Test
     end
   end
 
+  def test_a_migration_under_a_running_process_is_survived_in_both_sources
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/widget.rb"), <<~RUBY)
+      class Widget < ActiveRecord::Base; end
+    RUBY
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Star = many("SELECT * FROM widgets ORDER BY id")
+          Records = Qsql::Rails.hydrate(Star, "Widget")
+        end
+      RUBY
+    end
+    ["1", "0"].each do |direct|
+      boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => direct
+        migrate = lambda do |column|
+          PG.connect(*[ENV["QSQL_RAILS_TEST_DB_URL"]].compact) do |pg|
+            pg.exec("ALTER TABLE #{@schema}.widgets ADD COLUMN \#{column}_#{direct} int").clear
+          end
+        end
+        columns = Widget.column_names
+        Qsql.with do |db|
+          read = -> { ItemQueries::Records.call(db).map { |record| record.attributes.keys } }
+          transaction = ->(&block) { #{direct} == 1 ? db.transaction(&block) : ActiveRecord::Base.transaction(&block) }
+          assert_equal [columns], read.call
+          migrate.call("a")
+          assert_equal [columns], read.call
+
+          [read, -> { db.pipeline { |p| p.call(ItemQueries::Star) }.value.map { |row| row.to_h.keys.map(&:to_s) } }].each_with_index do |call, i|
+            assert_equal [columns], call.call
+            migrate.call("b\#{i}")
+            if db.prepare?
+              # The class that Active Record raises for its own queries, so existing retries work.
+              error = assert_raises(ActiveRecord::PreparedStatementCacheExpired) { transaction.call { call.call } }
+              assert_match(/\\AItemQueries::Star: ERROR: +cached plan must not change result type/, error.message)
+              assert_equal ItemQueries::Star.sql, error.sql
+              assert_instance_of PG::FeatureNotSupported, error.cause
+            end
+            assert_equal [columns], transaction.call { call.call }
+          end
+        end
+      RUBY
+    end
+  end
+
   def test_a_stale_direct_lease_does_not_mask_postgres_errors
     boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT" => "1"
       module ErrorQueries

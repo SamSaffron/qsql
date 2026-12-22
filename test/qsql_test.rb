@@ -883,9 +883,9 @@ class ConnectionTest < QsqlTest
     query.compile!(db)
     other = Qsql::DB.new(PG.connect(db.pg.conninfo_hash.compact))
     other.pg.exec("BEGIN").clear if pooled? # pin the backend holding the temporary table
-    other.pg.exec("CREATE TEMP TABLE users (id bigint, username text, name text, trust_level integer, created_at timestamp)").clear
+    other.pg.exec("CREATE TEMP TABLE users (id text, username text, name text, trust_level integer, created_at timestamp)").clear
     error = assert_raises(Qsql::SchemaMismatch) { query.call(other, id: 1) }
-    assert_match(/#{query.label} returns \(id int8, username text, .*but was compiled for \(id int4, username text/, error.message)
+    assert_match(/#{query.label} returns \(id text, username text, .*but was compiled for \(id int4, username text/, error.message)
     assert_equal "user1", Forum::UserById.call(db, id: 1).username
   ensure
     other&.pg&.close

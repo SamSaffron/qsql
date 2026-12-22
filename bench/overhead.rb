@@ -62,6 +62,7 @@ module OverheadBench
       dispatch = Qsql::DB.allocate
       dispatch.instance_variable_set(:@pg, stub)
       dispatch.instance_variable_set(:@prepared, { WireQuery.key => true })
+      dispatch.instance_variable_set(:@unnamed, {})
       dispatch.instance_variable_set(:@prepare, true)
       send_query = ->(subscribers) { dispatch.exec(WireQuery, Qsql::Statement::NO_BINDS, subscribers) }
       checked = nil

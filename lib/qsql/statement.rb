@@ -9,7 +9,6 @@ module Qsql
 
   # One concrete SQL text: a query with a fixed set of optional parts switched on.
   class Statement
-    INTEGERS = %w[int2 int4 int8].freeze
     NO_BINDS = [].freeze
     IDENTIFIER = /\A[a-z_][a-z0-9_]*\z/
     BIND_IDENTIFIER = /\A[a-z_]\w*\z/
@@ -123,6 +122,9 @@ module Qsql
     # Does this statement modify rows or take row locks? See SQL.write_reason. Known once compiled.
     def write? = !@write_reason.nil?
     attr_reader :write_reason
+
+    # Procedures and DO blocks can commit part of their work and then fail. Never run one again.
+    def commits_itself? = @write_reason == "CALL" || @write_reason == "DO"
     def empty_result = @query.keyed ? {} : []
     def plans = @plans.values
 
@@ -132,6 +134,7 @@ module Qsql
 
     def register_hydration(hydration)
       LOCK.synchronize { @hydrations = [*@hydrations, hydration].freeze }
+      @query.hydrated!
     end
 
     # Until compiled, the first call compiles and then re-dispatches to the generated method.
@@ -204,7 +207,13 @@ module Qsql
         end
         [name.freeze, type].freeze
       end.freeze
-      columns = Schema.columns(db, self, described, sql)
+      if (loaded = @query.statement_before_migration(db, result_signature))
+        # Keep the columns that the row class and the loaded code were built for.
+        signature, format, result_map = loaded.signature, loaded.format, loaded.result_map
+        columns, result_signature = loaded.columns, loaded.result_signature
+      else
+        columns = Schema.columns(db, self, described, sql)
+      end
       params = names.each_with_index.map { |name, i| Param.new(name, types.name(param_oids[i])) }
       param_signature = param_oids.map { |oid| db.result_types.identity(oid) }.freeze
       imports.each { |ref| ref.check_binds!(self, params, param_signature) }
@@ -540,6 +549,10 @@ module Qsql
       self
     end
 
+    # Rows that become Active Record records need every column their model has, so `*` suits them.
+    def hydrated! = @hydrated = true
+    def hydrated? = !!@hydrated
+
     def association(name)
       (name.instance_of?(Symbol) && @associations[name]) ||
         raise(DefinitionError, "#{self.name}: no association #{name.inspect}; declared: #{@associations.keys.inspect}")
@@ -563,6 +576,18 @@ module Qsql
     def subqueries_for(parts)
       return @imports unless @optional_imports && !parts.empty?
       (@imports + parts.filter_map { |part| @optional_imports[part] }.flatten(1)).uniq.freeze
+    end
+
+    # A variant first used after a migration returns newer columns than the statements compiled before
+    # it. That is the schema's doing, not the optional part's, if the first of those now returns the
+    # same ones. => that statement, or nil
+    def statement_before_migration(db, result_signature)
+      first = @shape_statement
+      return if first.nil? || first.result_signature == result_signature
+      described = db.describe(first.sql)
+      first if db.signature(described) == result_signature
+    ensure
+      described&.clear
     end
 
     # All variants share one row class and one result shape.

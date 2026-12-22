@@ -11,8 +11,8 @@ qsql check --strict --json --static-sql examples/forum.rb
 
 - **`list`** shows base queries, binds, return modes, parts and locations offline without enumerating variants. `--json` returns `queries` and `errors`; `parts` maps names to markers. Parts sharing a marker conflict. Load or bind errors preserve usable entries but exit 1.
 - **`show --sql-only`** expands variants and plan children offline, including binds. Hydrations show models and mappings without loading models. Normal `show` adds database signatures. Both support `--json` for metadata and errors.
-- **`check`** connects to PostgreSQL to describe statements, validate shapes and associations, and plan single plannable statements with `EXPLAIN (GENERIC_PLAN)`. Run it against a development or staging database. Utilities like `SHOW` aren't planned. JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
-- **`--strict`** fails on empty input or incomplete coverage, not sequential scans. `--max-variants` caps compatible combinations (default 4,096 per query). Exact `show` lookups ignore this cap.
+- **`check`** connects to PostgreSQL to describe statements, validate shapes and associations, and plan single plannable statements with `EXPLAIN (GENERIC_PLAN)`. Run it against a development or staging database. Utilities like `SHOW` aren't planned. It warns about sequential scans of big tables, and about a `*` that [lets a migration change the result](#migrations-while-processes-run). JSON includes labels, locations, SQL, binds, columns, nullability, write classification and errors where available.
+- **`--strict`** fails on empty input or incomplete coverage, not on warnings. `--max-variants` caps compatible combinations (default 4,096 per query). Exact `show` lookups ignore this cap.
 - **`--lint`** flags direct Ruby interpolation and dynamic string builders whose parts aren't literals in declared SQL. **`--static-sql`** includes `--lint` and requires literals (strings, heredocs, or literal concatenation); constants, helpers, and even `.freeze` or `.squish` fail. Use `fragment` for shared SQL, `.variant` for structure, and binds for values.
 
 Both checks use Prism (bundled with Ruby 3.3+) before loading files or connecting, so a failing lint run (including syntax or missing-file errors) never loads any files. They inspect top-level declarations and method bodies (`def self.x`, `class << self`, `module_function`), and track `extend Qsql::Queries` and declared queries across files linted together (without following `require`). Indirect DSLs, arbitrary helpers, local variables, and dynamic receivers can still go unchecked; neither is taint analysis.
@@ -103,7 +103,7 @@ end
 
 Statement events carry `label`, `sql`, `prepared`, `rows`, `duration` (seconds), and the raw PostgreSQL `connection`. Errors include `Qsql::ErrorSummary` (`class_name`, `sqlstate`), **not** the exception or server message. Events include SQL literals, not binds. Bind request values; redact exceptions and causes before logging. Ruby shaping errors (e.g. duplicate `index_by` keys) raise without changing successful SQL events. Subscribers run synchronously and receive the raw `PG::Connection` and SQL text; treat them as trusted code ([sessions and runtime boundaries](#sessions-and-runtime-boundaries)).
 
-`Qsql.subscribe(:pipeline) { |event| ... }` reports `statement_count`, `sync_count`, and `connection`. It counts commands sent, including those PostgreSQL skipped after an error, and the acknowledged execution Sync. It excludes unsent calls, prepares, compilation Describe, post-Sync cache maintenance, standalone queries, and batches without an acknowledged Sync. This measures warm batch boundaries, not every network exchange.
+`Qsql.subscribe(:pipeline) { |event| ... }` reports `statement_count`, `sync_count`, and `connection`. It counts commands sent, including those PostgreSQL skipped after an error, and the acknowledged execution Sync. It excludes unsent calls, prepares, compilation Describe, post-Sync cache maintenance, standalone queries, and batches without an acknowledged Sync. A batch [sent again after a migration](#migrations-while-processes-run) reports another event. This measures warm batch boundaries, not every network exchange.
 
 ### Rails logging and profiling
 
@@ -126,7 +126,30 @@ Write policy (Rails read-only guards and direct `allowed_writes`) is enforced in
 
 Prepared statement names are `q_` followed by 40 hex characters of SHA-256. `DISCARD ALL` and any `DEALLOCATE` (named or `ALL`) cannot be declared as queries; use `db.reset_session!`. On a direct idle PostgreSQL connection with protocol Close support (`close_prepared`), `PG::DuplicatePstatement` closes the existing statement and prepares it fresh rather than adopting it; in a pipeline, colliding names are closed after the batch finishes.
 
-Result signatures (column names and types) are checked on a statement's first execution per connection (and after eviction), not on every warm call. Keep schemas consistent across endpoints (including replicas) and restart processes or reset sessions after signature-changing DDL.
+## Migrations while processes run
+
+A process keeps returning the columns that it compiled, so it can serve requests during a migration and until it restarts:
+
+| The migration | A running process |
+|---|---|
+| Adds a column to a `SELECT t.*` or `RETURNING *` | Ignores it |
+| Changes an integer's width, or `varchar` to or from `text` | Reads the same Ruby values |
+| Drops, renames or otherwise retypes a result column | Raises `Qsql::SchemaMismatch`, or PostgreSQL's own error if the SQL names the column |
+| Adds a value to an enum in the result | Raises `Qsql::SchemaMismatch` on new connections |
+
+The same rules apply to other endpoints, such as shards and replicas. A result that has two columns of one name after the migration is also refused.
+
+PostgreSQL won't run a prepared statement whose result columns have changed (`cached plan must not change result type`). Outside a transaction, qsql prepares it again and then runs it. It can't recover for you in these cases, each at most once per statement and connection:
+
+- **In a transaction**, which PostgreSQL has already aborted. Retry the whole transaction. Rails sources raise `ActiveRecord::PreparedStatementCacheExpired`, as Active Record does.
+- **In a pipeline where a write had already run.** PostgreSQL rolled the batch back, and qsql never sends a write twice. If only reads had run, qsql sends the batch again, so those reads run twice.
+- **For `CALL` and `DO`**, which can commit part of their work before they fail.
+
+A write's columns are checked before it first runs on a connection, so an incompatible `RETURNING` isn't committed and then rejected.
+
+**Don't change a result column to an incompatible type in place**, such as `int` to `text`. Add a new column instead, or restart the processes. Unnamed statements (`custom_plan`, `prepare: false`) have no stale plan for PostgreSQL to refuse, and a transaction pooler can hide one. For those, qsql checks the columns on first use of a connection and whenever their number changes, not on every call. A connection that is already open can misread a column whose type changed, or one that replaced another under a `*`, and a write has already run by the time a changed number of columns raises.
+
+**List the columns.** Adding one then can't change the result at all, even in a transaction. Keep `*` for [rows that become Active Record records](rails.md#hydrate-a-query-and-its-associations).
 
 ## Behind PgBouncer
 
@@ -144,4 +167,6 @@ Named prepares in that mode require `pg` with `close_prepared` (libpq 17+). Use 
 
 Use `db.reset_session!(:discard_all)` or `db.reset_session!(:deallocate_all)` outside transactions and pipelines. If you reset via the raw driver, call `db.session_reset!` immediately after a successful reset on the same connection. Rails adapter `reset!` is handled automatically. A lost frontend needs a fresh lease; failed batches aren't replayed. A backend `26000` can indicate a stale physical cache; investigate and recycle PgBouncer's backends (`RECONNECT`) instead of retrying the write.
 
-Watch `SHOW STATS` for `total_client_parse_count`, `total_server_parse_count`, and `total_bind_count`. Server Parses should be low relative to Binds once warm. `db.prepared` lists frontend names; `pg_prepared_statements` shows the physical backend. Don't depend on session temp tables, locks, or arbitrary `SET` state between transactions. Use a fixed `search_path` per pool and restart qsql and recycle backends after signature-changing DDL.
+Watch `SHOW STATS` for `total_client_parse_count`, `total_server_parse_count`, and `total_bind_count`. Server Parses should be low relative to Binds once warm. `db.prepared` lists frontend names; `pg_prepared_statements` shows the physical backend. Don't depend on session temp tables, locks, or arbitrary `SET` state between transactions. Use a fixed `search_path` per pool.
+
+PgBouncer shares one backend statement between clients that send the same SQL, so after a [migration that changes result columns](#migrations-while-processes-run) even a new process can meet a stale plan. qsql then runs that statement unnamed for the rest of that connection. Run `RECONNECT` after such a migration to recycle the backends.

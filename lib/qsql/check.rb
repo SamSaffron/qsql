@@ -68,9 +68,8 @@ module Qsql
       explain_offset = 0
       result.planned = true
       result.cost = plan["Total Cost"]
-      if (warning = shadow_warning(statement))
-        result.status, result.message = :warn, warning
-      end
+      warnings = [shadow_warning(statement), star_warning(db, statement)].compact
+      result.status, result.message = :warn, warnings.join("; ") unless warnings.empty?
       # A custom_plan query is planned with real values on each call, so its generic plan says little.
       return result if statement.custom_plan?
       scans = seq_scans(plan).uniq.map { |table| [table.last, table_rows(db, table)] }.select { |_, rows| rows >= seq_scan_rows }
@@ -185,6 +184,33 @@ module Qsql
       warnings.join("; ") unless warnings.empty?
     end
     private_class_method :shadow_warning
+
+    # Tables (not PostgreSQL's own) whose columns are all in a result.
+    WHOLE_TABLES = <<~SQL
+      SELECT a.attrelid::pg_catalog.regclass::text
+      FROM pg_catalog.pg_attribute a
+      LEFT JOIN unnest($1::oid[], $2::int[]) AS used(relid, attnum) ON used.relid = a.attrelid AND used.attnum = a.attnum
+      WHERE a.attrelid = ANY($1::oid[]) AND a.attrelid >= 16384 AND a.attnum > 0 AND NOT a.attisdropped
+      GROUP BY a.attrelid HAVING bool_and(used.relid IS NOT NULL)
+      ORDER BY 1
+    SQL
+    private_constant :WHOLE_TABLES
+
+    # A star over a table lets a migration change this result under processes that already compiled it.
+    # One over a CTE or function with its own column list doesn't, so ask where the columns come from.
+    def self.star_warning(db, statement)
+      return if statement.columns.empty? || statement.query.hydrated? || !SQL.result_star?(statement.sql)
+      described = db.describe(statement.sql)
+      sources = Array.new(described.nfields) { |i| [described.ftable(i), described.ftablecol(i)] }
+      encoder = PG::TextEncoder::Array.new
+      tables = db.catalog(WHOLE_TABLES, sources.transpose.map { |list| encoder.encode(list) }).flatten
+      return if tables.empty?
+      "* returns every column of #{tables.join(', ')}, so a migration can change it under running processes; " \
+        "list the columns unless Active Record needs complete rows"
+    ensure
+      described&.clear
+    end
+    private_class_method :star_warning
 
     def self.seq_scans(node)
       here = node["Node Type"] == "Seq Scan" ? [[node["Schema"], node["Relation Name"]]] : []

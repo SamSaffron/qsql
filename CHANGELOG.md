@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Migrations while processes run
+
+- Keep returning the compiled columns while a migration changes the schema. Running processes ignore columns added to a `SELECT t.*` or `RETURNING *`, and read integer width and `varchar`/`text` changes as the same Ruby values. Before, warm connections failed on every call with `cached plan must not change result type` (or `ArgumentError` for unnamed statements), new connections raised `SchemaMismatch`, and optional parts first used after the migration raised `DefinitionError`. [What a running process survives](docs/operations.md#migrations-while-processes-run)
+- Prepare a stale statement again and run it, unless a transaction was open. A pipeline is sent again if no write had run. Otherwise the call raises once per statement and connection; Rails sources raise `ActiveRecord::PreparedStatementCacheExpired`, as Active Record does.
+- Check a write's columns before it first runs on a connection. An incompatible `RETURNING` could commit and then raise. This costs a round trip on first use for an unnamed write that returns columns, and for each statement in a pipeline that writes outside a transaction.
+- `qsql check` warns about a `*` that makes a result depend on a table's columns, except in queries hydrated or projected as Active Record records.
+- **Behavior change:** a database that returns extra columns, other integer widths, or `text` for `varchar` is no longer refused with `SchemaMismatch`. `qsql check` still compares columns exactly.
+
 ## 0.6.0
 
 Per-part custom query planning, mixed unprepared pipeline calls, Rails `prepared_statements` parity, first-class `--scan` support in `rake qsql:check`, same-file query module reopening, and microsecond timestamp parity with Active Record.

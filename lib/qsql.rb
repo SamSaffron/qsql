@@ -160,6 +160,7 @@ end
 require_relative "qsql/version"
 require_relative "qsql/instrumentation"
 require_relative "qsql/db"
+require_relative "qsql/layout"
 require_relative "qsql/pipeline"
 require_relative "qsql/pool"
 require_relative "qsql/sql"

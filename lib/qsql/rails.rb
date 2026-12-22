@@ -268,6 +268,9 @@ module Qsql
     def self.translate_pg_error(adapter, error, statement = nil, params = nil)
       translated = if error.is_a?(PG::ReadOnlySqlTransaction)
         ActiveRecord::ReadOnlyError.new(error.message)
+      elsif DB.stale_plan?(error)
+        # What Active Record raises when it can't prepare and retry either, e.g. in a transaction.
+        ActiveRecord::PreparedStatementCacheExpired.new(error.message, sql: statement&.sql, binds: params, connection_pool: adapter.pool)
       else
         adapter.send(:translate_exception_class, error, statement&.sql, params)
       end

@@ -396,6 +396,7 @@ module Qsql
         unknown = @mapping.keys - @associations.map { |edge| edge.name.to_sym }
         @statement.fail!("hydration maps unloaded association #{unknown.first.inspect}; include it in .with") unless unknown.empty?
         @statement.register_hydration(self)
+        @associations.each { |edge| edge.child.query.hydrated! }
       end
 
       # CLI audit metadata only: do not resolve the model name or prepare a projection.

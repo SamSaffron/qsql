@@ -234,6 +234,27 @@ class QsqlRailsHydrationTest < Minitest::Test
     assert hydrated.prepared?
   end
 
+  def test_running_hydration_ignores_added_columns_and_check_accepts_its_stars
+    parents = declare(:StarParents, :many, "SELECT * FROM #{@schema}.parents ORDER BY id")
+    children = declare(:StarChildren, :many, "SELECT * FROM #{@schema}.children WHERE parent_id = ANY(:ids) ORDER BY id")
+    parents.has_many(:children, children, foreign_key: :parent_id)
+    check = -> { Qsql::Check.run(@db, [parents, children]).map(&:status) }
+    assert_equal %i[warn warn], check.call
+    hydrated = Qsql::Rails.hydrate(parents.with(:children), @parent).prepare!(@db)
+    assert_equal %i[ok ok], check.call
+
+    read = -> { hydrated.call(@db).map { |record| [record.attributes, record.children.map(&:attributes)] } }
+    before = read.call
+    assert_equal [2, 0], before.map { |_, loaded| loaded.size }
+    PG.connect(@pg.conninfo_hash.compact) do |deploy|
+      deploy.exec(<<~SQL).clear
+        ALTER TABLE #{@schema}.parents ADD COLUMN pinned bool NOT NULL DEFAULT true;
+        ALTER TABLE #{@schema}.children ADD COLUMN pinned bool NOT NULL DEFAULT true;
+      SQL
+    end
+    2.times { assert_equal before, read.call }
+  end
+
   def test_hydration_checks_rails_pool_provenance_when_db_policy_exposes_rails_pool
     parent = declare(:ProvenanceParent, :one, "SELECT * FROM #{@schema}.parents WHERE id = :id")
     hydrated = Qsql::Rails.hydrate(parent, @parent).prepare!(@db)
