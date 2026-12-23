@@ -43,9 +43,9 @@ module RailsBenchmark
         abort "Unexpected Qsql notification bridge" unless Qsql.subscribers.to_a.size == (bridge ? 1 : 0)
         abort "Unexpected preinstalled Rails listener" if ActiveSupport::Notifications.notifier.listening?(EVENT_NAME)
 
+        adapter = pool.lease_connection
         held = Qsql.with { |db| db }
-        adapter = pool.active_connection?
-        abort "Qsql.with did not lease the Active Record connection" unless adapter && held.pg.equal?(adapter.raw_connection)
+        abort "Qsql.with did not use the leased Active Record connection" unless held.pg.equal?(adapter.raw_connection)
         ForumMeasurement.check_fixture(held.pg)
         metadata = ForumMeasurement.metadata(held.pg).merge("rails" => Rails.version, "rails_env" => Rails.env.to_s)
         run_cases(pool, adapter, held, bridge, metadata)
@@ -68,12 +68,7 @@ module RailsBenchmark
     listener = ->(event) { events << event if events }
     snapshot = nil
 
-    checkout_page = lambda do
-      Qsql.with { |db| ForumMeasurement.page(db) }
-    ensure
-      pool.release_connection
-    end
-    work_for = { DIRECT => direct_page, DISABLED => with_page, BRIDGE => with_page, LISTENER => with_page, CHECKOUT => checkout_page }
+    work_for = { DIRECT => direct_page, DISABLED => with_page, BRIDGE => with_page, LISTENER => with_page, CHECKOUT => with_page }
 
     names.each do |name|
       with_case(name, pool, adapter, held, listener) do
@@ -110,6 +105,7 @@ module RailsBenchmark
       abort "Expected no leased adapter before the checkout case" if pool.active_connection?
       work.call
       abort "Checkout case did not release the adapter" if pool.active_connection?
+      pool.lease_connection
       Qsql.with { |db| abort "Checkout case did not reuse the cached Qsql DB" unless db.equal?(held) }
     when LISTENER
       ActiveSupport::Notifications.subscribed(listener, EVENT_NAME, &work)
@@ -141,7 +137,7 @@ module RailsBenchmark
     metadata = default.fetch("metadata")
     abort "Rails workers disagree" unless disabled.fetch("metadata") == metadata && disabled.fetch("snapshot") == default.fetch("snapshot")
     metadata = metadata.merge("rounds" => rounds,
-      "scope" => "30 topics and their tags, with prepared statements on one cached Active Record adapter per worker. Only checkout + release includes those pool operations on every call; no case includes HTTP, Rails boot, warm-up or validation.",
+      "scope" => "30 topics and their tags, with prepared statements on one cached Active Record adapter per worker. Only checkout + release, the default outside a transaction, includes those pool operations on every call; the others run inside a lease. No case includes HTTP, Rails boot, warm-up or validation.",
       "isolation" => "Separate production Rails workers for notifications disabled and the default bridge. The listener is installed only for its case; its callback does not retain events during timing.",
       "diagnostics scope" => "QSQL_DIAGNOSTICS=1 affects standalone workloads such as lifecycle; the default production Railtie sets diagnostics off regardless.")
     samples = disabled.fetch("samples").merge(default.fetch("samples"))

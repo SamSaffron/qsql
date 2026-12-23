@@ -81,6 +81,64 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_with_gives_the_connection_back_when_the_block_ends
+    boot <<~RUBY, "QSQL_RAILS_TEST_DIRECT_POOL_SIZE" => "1" # one Active Record connection, 0.05s checkout timeout
+      base = ActiveRecord::Base
+      pool = base.connection_pool
+      assert_equal 1, pool.db_config.max_connections
+      first = Qsql.with { |db| [db, ItemQueries::First.call(db)] }
+      assert_equal "primary", first.last
+      refute pool.active_connection?, "Qsql.with must not hold the connection for the rest of the request"
+
+      # So another thread can use it while this one gets on with something else. One at a time: they
+      # would otherwise race each other against the short checkout timeout.
+      2.times { assert_equal "primary", Thread.new { Qsql.with { |db| ItemQueries::First.call(db) } }.value }
+      assert_same first.first, Qsql.with { |db| db }, "the pooled connection keeps its qsql handle"
+
+      # However the block ends, even if it leaves a dead connection behind.
+      [
+        -> { assert_raises(RuntimeError) { Qsql.with { raise "boom" } } },
+        -> { assert_raises(ActiveRecord::NotNullViolation) { Qsql.with { |db| ItemQueries::Insert.call(db, label: nil) } } },
+        -> { catch(:done) { Qsql.with { throw :done } } },
+        -> { Qsql.with { |db| db.retire! } }
+      ].each do |leave|
+        leave.call
+        refute pool.active_connection?
+        assert_equal "primary", Thread.new { Qsql.with { |db| ItemQueries::First.call(db) } }.value
+      end
+    RUBY
+  end
+
+  def test_with_leaves_a_connection_that_something_else_holds
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      pool = base.connection_pool
+      raw = -> { Qsql.with { |db| db.pg } }
+
+      # A transaction or with_connection around the block.
+      base.transaction do
+        assert_same raw.call, raw.call
+        Qsql.with { |db| ItemQueries::Insert.call(db, label: "undone") }
+        assert_equal 2, base.with_connection { |adapter| adapter.select_value("SELECT count(*) FROM widgets") }
+        raise ActiveRecord::Rollback
+      end
+      refute pool.active_connection?, "the transaction's connection must go back when the transaction ends"
+      assert_equal "1", Qsql.with { |db| db.catalog("SELECT count(*) FROM widgets").dig(0, 0) }
+      base.with_connection { |adapter| 2.times { assert_same adapter.raw_connection, raw.call } }
+      refute pool.active_connection?
+      Qsql.with { |outer| assert_same outer, Qsql.with { |inner| inner } }
+      refute pool.active_connection?
+
+      # An explicit lease, made before the block or inside it.
+      adapter = base.lease_connection
+      assert_same adapter.raw_connection, raw.call
+      assert_same adapter, pool.active_connection?
+      pool.release_connection
+      inside = Qsql.with { base.lease_connection }
+      assert_same inside, pool.active_connection?, "code that asked for a permanent lease must keep it"
+    RUBY
+  end
+
   def test_direct_pools_route_on_the_current_rails_role_without_checking_out_active_record
     FileUtils.mkdir_p(File.join(@root, "app/models"))
     File.write(File.join(@root, "app/models/application_record.rb"), <<~RUBY)
@@ -1039,6 +1097,69 @@ class QsqlRailsTest < Minitest::Test
     RUBY
   end
 
+  def test_hydration_rejects_a_db_that_another_thread_is_using
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/widget.rb"), "class Widget < ActiveRecord::Base; end\n")
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Widgets = many("SELECT id, label FROM widgets ORDER BY id")
+          Models = Qsql::Rails.hydrate(Widgets, "Widget")
+        end
+      RUBY
+    end
+    boot <<~RUBY
+      Qsql.with do |theirs|
+        Thread.new do
+          Qsql.with do |mine|
+            refute_same theirs, mine
+            assert_equal 1, ItemQueries::Models.call(mine).size
+            assert_match(/no active Rails lease/, assert_raises(Qsql::Error) { ItemQueries::Models.call(theirs) }.message)
+          end
+        end.join
+        assert_equal 1, ItemQueries::Models.call(theirs).size
+      end
+    RUBY
+  end
+
+  def test_other_threads_share_and_hydrate_from_a_pinned_connection
+    FileUtils.mkdir_p(File.join(@root, "app/models"))
+    File.write(File.join(@root, "app/models/widget.rb"), "class Widget < ActiveRecord::Base; end\n")
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write <<~RUBY
+        module ItemQueries
+          Widgets = many("SELECT id, label FROM widgets ORDER BY id")
+          Models = Qsql::Rails.hydrate(Widgets, "Widget")
+        end
+      RUBY
+    end
+    boot <<~RUBY
+      pool = ActiveRecord::Base.connection_pool
+      pool.pin_connection!(true) # as transactional system tests do
+      begin
+        adapter = ActiveRecord::Base.lease_connection
+        adapter.execute("INSERT INTO widgets (label) VALUES ('uncommitted')")
+        seen = Thread.new { 2.times.map { Qsql.with { |db| ItemQueries::Models.call(db).map(&:label) } } }.value
+        assert_equal [%w[primary uncommitted]] * 2, seen
+
+        # This thread holds the same connection, but only the other one is in a Qsql.with block.
+        entered, leave = Queue.new, Queue.new
+        worker = Thread.new { Qsql.with { |db| entered << db; leave.pop } }
+        begin
+          theirs = entered.pop
+          assert_match(/no active Rails lease/, assert_raises(Qsql::Error) { ItemQueries::Models.call(theirs) }.message)
+        ensure
+          leave << true
+          worker.join
+        end
+        assert_same adapter, ActiveRecord::Base.lease_connection
+        assert_equal 2, adapter.select_value("SELECT count(*) FROM widgets")
+      ensure
+        pool.unpin_connection!
+      end
+    RUBY
+  end
+
   def test_qsql_write_shares_the_transaction_without_running_model_callbacks
     boot <<~RUBY
       committed = []
@@ -1223,6 +1344,110 @@ class QsqlRailsTest < Minitest::Test
       end
       assert_equal "primary", result
       assert_equal :pure_commit, events.last
+    RUBY
+  end
+
+  def test_only_transactions_that_qsql_took_part_in_are_checked_at_commit
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      forgetting = %i[reset! disconnect! reconnect!]
+      labels = -> { Qsql.with { |db| db.catalog("SELECT label FROM widgets").flatten } }
+      insert = ->(label) { Qsql.with { |db| ItemQueries::Insert.call(db, label:) } }
+      # Rails commits after a rescued database error, although PostgreSQL then rolls back.
+      rescued_error = lambda do |*|
+        base.with_connection { |adapter| adapter.execute("SELECT 1 / 0") }
+      rescue ActiveRecord::StatementInvalid
+        :rescued
+      end
+      assert_equal :rescued, base.transaction(&rescued_error)
+
+      # Rails forgot the transaction that qsql was in.
+      forgetting.product([nil, :repeatable_read]).each do |forget, isolation|
+        base.with_connection do |adapter|
+          adapter.begin_transaction(joinable: false)
+          insert.call("forgotten")
+          adapter.public_send(forget)
+        end
+        assert_equal :rescued, base.transaction(isolation:, &rescued_error), "\#{forget}, isolation: \#{isolation.inspect}"
+      end
+      assert_equal ["primary"], labels.call
+
+      # Committed early, as strong_migrations does, so nothing is lost.
+      commit_early = -> { base.with_connection(&:commit_db_transaction) }
+      base.transaction { insert.call("before an early commit"); commit_early.call }
+      base.transaction { commit_early.call; insert.call("after an early commit") }
+      assert_equal ["primary", "before an early commit", "after an early commit"], labels.call
+    RUBY
+  end
+
+  def test_lost_transactions_that_qsql_took_part_in_never_look_committed
+    File.open(File.join(@root, "app/queries/item_queries.rb"), "a") do |file|
+      file.write "ItemQueries::Terminate = ItemQueries.value(\"SELECT pg_terminate_backend(pg_backend_pid()) AS stopped\")\n"
+    end
+    boot <<~RUBY
+      base = ActiveRecord::Base
+      labels = -> { Qsql.with { |db| db.catalog("SELECT label FROM widgets").flatten } }
+      insert = ->(label) { Qsql.with { |db| ItemQueries::Insert.call(db, label:) } }
+      before_commit = ->(&callback) { base.with_connection { |adapter| adapter.current_transaction.before_commit(&callback) } }
+      committed = []
+      lost = lambda do |message, &work|
+        assert_raises(Qsql::TransactionRolledBack, message) do
+          base.transaction do |tx|
+            tx.after_commit { committed << message }
+            before_commit.call { insert.call("before commit") } # as belongs_to touch: true writes
+            work.call
+          end
+        end
+        assert_equal ["primary"], labels.call, message
+      end
+
+      %i[reset! disconnect! reconnect!].each do |forget|
+        lost.("\#{forget}") { insert.call("lost"); base.with_connection(&forget) }
+        # Another transaction on the same connection must not hide it.
+        lost.("\#{forget}, then another transaction") do
+          insert.call("lost")
+          base.with_connection(&forget)
+          base.transaction { base.with_connection { |adapter| adapter.execute("SELECT 1") } }
+        end
+      end
+      # Transactions around the one that used qsql count too, however that one ended.
+      in_outer = ->(sql) { base.with_connection { |adapter| adapter.execute(sql) } }
+      failure = -> { assert_raises(ActiveRecord::StatementInvalid) { in_outer.call("SELECT 1 / 0") } }
+      [nil, ActiveRecord::Rollback].each do |ending|
+        lost.("after a nested \#{ending || "commit"}") do
+          base.transaction(requires_new: true) { insert.call("lost"); raise ending if ending }
+          failure.call
+        end
+      end
+      # before_commit callbacks can lose the work, too.
+      [failure, -> { base.with_connection(&:reset!) }].each_with_index do |lose, i|
+        lost.("before_commit loss \#{i}") { insert.call("lost"); before_commit.call(&lose) }
+      end
+      lost.("early commit of a failed transaction") do
+        insert.call("lost")
+        failure.call
+        base.with_connection { |adapter| adapter.commit_db_transaction; adapter.begin_db_transaction }
+      end
+      nested_losses = %i[reset! disconnect! reconnect!].map { |forget| -> { base.with_connection(&forget) } }
+      nested_losses << -> { Qsql.with { |db| ItemQueries::Terminate.call(db) } }
+      nested_losses.each_with_index do |lose, i|
+        lost.("nested loss \#{i}, rescued outside") do
+          in_outer.call("INSERT INTO widgets (label) VALUES ('Rails only')")
+          assert_raises(StandardError) { base.transaction(requires_new: true) { insert.call("lost"); lose.call } }
+        end
+      end
+
+      # A transaction opened after a reset in the same block has to begin before qsql writes in it.
+      Qsql.with do |db|
+        base.with_connection(&:reset!)
+        base.transaction { ItemQueries::Insert.call(db, label: "undone"); raise ActiveRecord::Rollback }
+        lost.("opened after a reset") do
+          base.with_connection { |adapter| adapter.execute("SELECT 1") }
+          assert_raises(ActiveRecord::NotNullViolation) { ItemQueries::Insert.call(db, label: nil) }
+        end
+      end
+      assert_equal ["primary"], labels.call
+      assert_empty committed
     RUBY
   end
 
@@ -2337,7 +2562,6 @@ class QsqlRailsTest < Minitest::Test
       end
       fake_adapter = fake_adapter_class.new
       fake_owner = Class.new do
-        define_singleton_method(:lease_connection) { fake_adapter }
         define_singleton_method(:with_connection) { |**, &blk| blk.call(fake_adapter) }
       end
 
@@ -2748,6 +2972,7 @@ class QsqlRailsTest < Minitest::Test
       # 3. Inside an open Rails transaction, sync_session! failure must NOT kill the connection;
       #    rolling back SET LOCAL leaves the same connection healthy.
       tx_pg = Qsql.with { |db| db.pg }
+      ActiveRecord::Base.release_connection # so the transaction checks it out again
       error = assert_raises(Qsql::Error) do
         ActiveRecord::Base.transaction do
           ActiveRecord::Base.connection.execute("SET LOCAL standard_conforming_strings = off")
@@ -2761,6 +2986,14 @@ class QsqlRailsTest < Minitest::Test
         assert_equal "on", after_tx.pg.parameter_status("standard_conforming_strings")
         assert_equal "primary", ItemQueries::First.call(after_tx)
       end
+
+      # 4. Checked once each time the connection leaves Active Record's pool, not in every block.
+      ActiveRecord::Base.connection.execute("SET standard_conforming_strings = off")
+      Qsql.with { |held| assert_same tx_pg, held.pg }
+      ActiveRecord::Base.release_connection
+      error = assert_raises(Qsql::Error) { Qsql.with { flunk "must refuse a setting left by an earlier checkout" } }
+      assert_includes error.message, "standard_conforming_strings"
+      assert tx_pg.finished?
     RUBY
   end
 
@@ -2877,11 +3110,18 @@ class QsqlRailsTest < Minitest::Test
           end
         end
 
-        leaked_direct = Qsql.direct_source.with(connection_owner: ApplicationRecord) { |db| db }
-        before = events.size
-        error = assert_raises(Qsql::Error) { ItemQueries::Models.call(leaked_direct) }
-        assert_includes error.message, "no active Rails lease"
-        assert_equal before, events.size
+        rejected = lambda do |db|
+          before = events.size
+          error = assert_raises(Qsql::Error) { ItemQueries::Models.call(db) }
+          assert_includes error.message, "no active Rails lease"
+          assert_equal before, events.size
+        end
+        [Qsql.source, Qsql.direct_source].each do |source|
+          leaked = source.with(connection_owner: ApplicationRecord) { |db| db }
+          rejected.call(leaked)
+          # Holding the same connection again doesn't bring the block's transaction or lock back.
+          ApplicationRecord.transaction { rejected.call(leaked) }
+        end
       ensure
         Qsql.unsubscribe(listener)
         Qsql.direct_source.disconnect!

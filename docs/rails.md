@@ -6,13 +6,15 @@ In the Gemfile, use `gem "qsql", require: "qsql/rails"`. Put standalone query de
 
 | Mode | Call | Connection and transaction |
 |---|---|---|
-| Default (`config.qsql.pools = :rails`) | `Qsql.with` | Active Record's `Base` lease; shares Rails transactions and fixtures |
+| Default (`config.qsql.pools = :rails`) | `Qsql.with` | Active Record's `Base` connection for the block; shares Rails transactions and fixtures |
 | Global direct (`config.qsql.pools = :direct`) | `Qsql.with` | Separate qsql-owned pool; no shared Rails transaction or cache |
 | Explicit sidecar (`config.qsql.direct_pool_size = n`) | `Qsql.direct_source.with` | Separate, capped pool for opt-in call sites; the default source is unchanged |
 
 All Rails sources respect Rails' `prepared_statements: false` database configuration and `ActiveRecord.disable_prepared_statements`. The default source also yields `db.unprepared` inside Active Record `unprepared_statement` blocks without changing the underlying connection wrapper.
 
-On the default source, `Qsql.with` follows switches scoped to `ActiveRecord::Base`. If your abstract class owns the switch, use the same owner for the lease:
+On the default source, the connection goes back to Active Record's pool when the block ends, as it does after Active Record's own queries. A transaction, `with_connection` or `lease_connection` around the block keeps it. Two blocks can therefore get different connections: keep work that depends on the session (temporary tables, advisory locks, `SET`) in one block or transaction, and don't use `db` after its block.
+
+`Qsql.with` follows switches scoped to `ActiveRecord::Base`. If your abstract class owns the switch, use the same owner for the lease:
 
 ```ruby
 ApplicationRecord.connected_to(role: :reading) do

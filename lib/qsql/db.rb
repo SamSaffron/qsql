@@ -123,7 +123,8 @@ module Qsql
 
     # libpq's startup PID/cancel key identifies the frontend, not a PgBouncer backend.
     # Sources check it on lease, never on each query. Also verifies standard_conforming_strings
-    # from libpq's cached parameter status (no network round trip).
+    # from libpq's cached parameter status (no network round trip); the Rails source does that part
+    # once per checkout.
     def sync_session!
       if @state[:frontend_pid] != @pg.backend_pid
         session_reset!
@@ -132,8 +133,8 @@ module Qsql
       end
     end
 
-    # Internal: Qsql::Pool verifies standard_conforming_strings in its checkin snapshot,
-    # so warm pool checkouts only need to detect a replaced frontend.
+    # Internal: Qsql::Pool verifies standard_conforming_strings in its checkin snapshot, and the Rails
+    # source on the first lease of a checkout. After that, only detect a replaced frontend.
     def sync_pooled_session!
       session_reset! if @state[:frontend_pid] != @pg.backend_pid
     end

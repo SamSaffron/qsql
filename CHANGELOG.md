@@ -10,6 +10,16 @@
 - `qsql check` warns about a `*` that makes a result depend on a table's columns, except in queries hydrated or projected as Active Record records.
 - **Behavior change:** a database that returns extra columns, other integer widths, or `text` for `varchar` is no longer refused with `SchemaMismatch`. `qsql check` still compares columns exactly.
 
+### Rails connections
+
+- **Behavior change:** on the default Rails source, `Qsql.with` gives the connection back when the block ends, as Active Record's own queries do. It used to hold it for the rest of the request, so a pool smaller than the number of threads could run out. A surrounding transaction, `with_connection` or `lease_connection` still keeps the connection. Without one, two blocks can get different connections: don't use `db` after its block, and keep temporary tables, advisory locks and `SET` in one block or transaction. [Choose a connection source](docs/rails.md#choose-a-connection-source)
+- **Behavior change:** `Qsql.with` on the default Rails source checks `standard_conforming_strings` once each time the connection leaves Active Record's pool, not in every block. If something turns it off while the connection stays held, later blocks can miss that until the next checkout. A block on a held connection now takes about a fifth less work, which helps wrappers that open one for every query. [Sessions](docs/operations.md#sessions-and-runtime-boundaries)
+- Track which Rails transactions used qsql, not which connections. After `reset!`, `disconnect!` or `reconnect!` in a transaction, a later one that never used qsql could raise `Qsql::TransactionRolledBack`, or another one in between could hide that the work was lost and let commit callbacks run.
+- Begin a transaction right away if it is opened inside a `Qsql.with` block after a reset. qsql's writes in it could survive a rollback.
+- Don't run `before_commit` callbacks, or Rails' `touch: true` updates, for a transaction that used qsql and has already lost its work. After a reset, their writes were committed on their own.
+- Accept qsql calls after a transaction is committed early with `commit_db_transaction`, as strong_migrations does. They raised `Qsql::TransactionRolledBack` at the end although nothing was lost.
+- Reject a `db` whose `Qsql.with` block has ended in hydrated queries on the default Rails source, as documented and as direct pools already did.
+
 ## 0.6.0
 
 Per-part custom query planning, mixed unprepared pipeline calls, Rails `prepared_statements` parity, first-class `--scan` support in `rake qsql:check`, same-file query module reopening, and microsecond timestamp parity with Active Record.
